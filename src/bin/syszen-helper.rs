@@ -439,6 +439,7 @@ fn read_mm_stat() -> io::Result<(u64, u64)> {
 }
 
 fn handle_zram_compact(req: &HelperRequest) -> HelperResponse {
+    // Caller authorization is checked in handle_request.
     let (compr_data_size, mem_used_total) = match read_mm_stat() {
         Ok(values) => values,
         Err(error) => return HelperResponse::err(req.cmd, errno(&error)),
@@ -506,6 +507,9 @@ fn handle_set_gaming_hw(
     cred_uid: u32,
     guard: &mut HwBoostGuard,
 ) -> HelperResponse {
+    if cred_uid != 0 && cred_uid < 1000 {
+        return HelperResponse::err(req.cmd, EPERM);
+    }
     if guard.owner_conflict(cred_uid) {
         return HelperResponse::err(req.cmd, EPERM);
     }
@@ -523,6 +527,21 @@ fn handle_set_gaming_hw(
     }
 }
 
+fn authorize_global_action(guard: &mut HwBoostGuard, cred_uid: u32) -> bool {
+    if cred_uid != 0 && cred_uid < 1000 {
+        return false;
+    }
+    if guard.owner_conflict(cred_uid) {
+        return false;
+    }
+    // Zram maintenance must not claim gaming-hardware ownership. Only the
+    // current hardware owner refreshes its heartbeat through this path.
+    if guard.active_owner_uid == Some(cred_uid) {
+        guard.last_heartbeat = Instant::now();
+    }
+    true
+}
+
 fn handle_request(
     req: &HelperRequest,
     cred_uid: u32,
@@ -538,9 +557,17 @@ fn handle_request(
     } else if req.cmd == HelperCmd::MadvPageout as u16 {
         handle_madv(req, cred_uid, attached_fd, MADV_PAGEOUT)
     } else if req.cmd == HelperCmd::ZramCompact as u16 {
-        handle_zram_compact(req)
+        if authorize_global_action(guard, cred_uid) {
+            handle_zram_compact(req)
+        } else {
+            HelperResponse::err(req.cmd, EPERM)
+        }
     } else if req.cmd == HelperCmd::ZramRecompress as u16 {
-        handle_zram_recompress(req)
+        if authorize_global_action(guard, cred_uid) {
+            handle_zram_recompress(req)
+        } else {
+            HelperResponse::err(req.cmd, EPERM)
+        }
     } else if req.cmd == HelperCmd::SetGamingHw as u16 {
         handle_set_gaming_hw(req, cred_uid, guard)
     } else {

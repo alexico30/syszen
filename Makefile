@@ -2,6 +2,11 @@ CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
+ifeq ($(DESTDIR),)
+SYSTEMD_SYSTEM_DIR ?= /etc/systemd/system
+else
+SYSTEMD_SYSTEM_DIR ?= /usr/lib/systemd/system
+endif
 OPT_NATIVE ?= 0
 
 ifeq ($(OPT_NATIVE),1)
@@ -22,7 +27,8 @@ test:
 	$(CARGO) test --all-targets --locked
 
 check:
-	$(CARGO) fmt --all -- --check || true
+	$(CARGO) fmt --all -- --check
+	$(CARGO) clippy --all-targets --locked -- -D warnings
 	$(CARGO) test --all-targets --locked
 
 install: install-user
@@ -45,8 +51,15 @@ install-system:
 	@test -x "$(BIN_SYSZEN)" && test -x "$(BIN_HELPER)" || (echo "Run 'make build' as user first" && exit 1)
 	install -Dm755 $(BIN_SYSZEN) $(DESTDIR)$(BINDIR)/syszen
 	install -Dm755 $(BIN_HELPER) $(DESTDIR)$(BINDIR)/syszen-helper
-	install -Dm644 systemd/syszen-helper.socket $(DESTDIR)/etc/systemd/system/syszen-helper.socket
-	install -Dm644 systemd/syszen-helper.service $(DESTDIR)/etc/systemd/system/syszen-helper.service
+	install -Dm644 systemd/syszen-helper.socket $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket
+	install -d $(DESTDIR)$(SYSTEMD_SYSTEM_DIR) $(DESTDIR)/usr/lib/systemd/user
+	sed 's|/usr/local/bin/syszen-helper|$(BINDIR)/syszen-helper|' systemd/syszen-helper.service > $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service
+	sed 's|%h/.local/bin/syszen|$(BINDIR)/syszen|' systemd/syszen.service > $(DESTDIR)/usr/lib/systemd/user/syszen.service
+	chmod 644 $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service $(DESTDIR)/usr/lib/systemd/user/syszen.service
+	install -Dm644 config/syszen.conf.example $(DESTDIR)/etc/syszen.conf.example
+	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/syszen/LICENSE
+	install -Dm644 README.md $(DESTDIR)$(PREFIX)/share/doc/syszen/README.md
+	install -Dm644 CHANGELOG.md $(DESTDIR)$(PREFIX)/share/doc/syszen/CHANGELOG.md
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
 	@echo "Installed system binaries. Enable with: sudo systemctl enable --now syszen-helper.socket"
 
@@ -61,8 +74,11 @@ uninstall-user:
 uninstall-system:
 	rm -f $(DESTDIR)$(BINDIR)/syszen
 	rm -f $(DESTDIR)$(BINDIR)/syszen-helper
-	rm -f $(DESTDIR)/etc/systemd/system/syszen-helper.socket
-	rm -f $(DESTDIR)/etc/systemd/system/syszen-helper.service
+	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket
+	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service
+	rm -f $(DESTDIR)/usr/lib/systemd/user/syszen.service
+	rm -f $(DESTDIR)/etc/syszen.conf.example
+	rm -rf $(DESTDIR)$(PREFIX)/share/licenses/syszen $(DESTDIR)$(PREFIX)/share/doc/syszen
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
 	@echo "Removed system binaries & units (config preserved)."
 

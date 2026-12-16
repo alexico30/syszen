@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Coalesce chronic IO PSI wakeups and rate-limit incident recording so the idle daemon does not repeatedly perform full process scans or flood `incidents.jsonl`.
+- Exclude the foreground application scope from stutter CPU/IO/reclaim actions, cache heavy `/proc` enrichment briefly, and make verified rollbacks reliably teach Policy Memory.
+- Honor `game_whitelist` and `protect_whitelist` on Linux with the same config keys as Windows; warn on duplicate or unreadable config entries.
+- Require an interactive-user UID for helper zram/gaming-hardware actions without letting zram maintenance claim hardware ownership.
+- Sandbox the user systemd service, make `make check` enforce formatting and clippy, and align CI/release handling for `main`, `my-pc`, and `windows` branches.
+
 ## v1.0.0 (2026-12-16)
 
 First stable public release of `syszen` — built from the ground up in **zero-dependency pure-std Rust** (`0` external crates, `--offline --locked`).
