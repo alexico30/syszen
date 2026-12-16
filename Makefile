@@ -11,7 +11,7 @@ endif
 BIN_SYSZEN = target/release/syszen
 BIN_HELPER = target/release/syszen-helper
 
-.PHONY: all build test check install install-user install-system uninstall uninstall-user uninstall-system clean
+.PHONY: all build test check install install-user install-system uninstall uninstall-user uninstall-system deploy-my-pc clean
 
 all: build
 
@@ -57,6 +57,9 @@ uninstall-system:
 	rm -f $(DESTDIR)/etc/systemd/system/syszen-helper.service
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
 	@echo "Removed system binaries & units (config preserved)."
+
+deploy-my-pc:
+	./scripts/deploy-my-pc.sh
 
 clean:
 	$(CARGO) clean
