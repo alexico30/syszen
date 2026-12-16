@@ -152,6 +152,7 @@ struct StutterActionVerify {
     action: StutterActionKind,
     pre_stalls: Vec<f64>,
     post_stalls: Vec<f64>,
+    triggered_at_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +456,33 @@ impl StutterTracker {
         std::mem::take(&mut self.pending_flush_incidents)
     }
 
+    pub fn to_live_json(&self) -> String {
+        let sh = &self.last_shares;
+        let shares_arr = format!(
+            "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
+            sh.shares[0], sh.shares[1], sh.shares[2], sh.shares[3],
+            sh.shares[4], sh.shares[5], sh.shares[6]
+        );
+        let mut series = String::from("[");
+        for (i, pt) in self.ring.iter().enumerate() {
+            if i > 0 {
+                series.push(',');
+            }
+            series.push_str(&format!(
+                r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
+                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
+            ));
+        }
+        series.push(']');
+        format!(
+            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":{shares_arr},"unknown":{:.4},"series":{series}}}"#,
+            sh.stall_ms,
+            sh.dominant_label(),
+            sh.confidence,
+            sh.unknown
+        )
+    }
+
     pub fn record_action_with_verify(
         &mut self,
         scope: &str,
@@ -485,13 +513,21 @@ impl StutterTracker {
             action,
             pre_stalls: pre,
             post_stalls: Vec::with_capacity(3),
+            triggered_at_ms: now_ms,
         });
+    }
+
+    pub fn cancel_pending_verify(&mut self) {
+        self.pending_verify = None;
     }
 
     fn advance_verification(&mut self, stall_ms: f64, now_ms: u64) {
         let Some(mut v) = self.pending_verify.take() else {
             return;
         };
+        if now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+            return;
+        }
         v.post_stalls.push(stall_ms);
         if v.post_stalls.len() < 3 {
             self.pending_verify = Some(v);
