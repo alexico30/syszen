@@ -13,8 +13,8 @@ use crate::state::{
     StateSnapshot, ThermalSnapshot, ZramSnapshot,
 };
 use crate::stutter::{
-    read_target_schedstat_ns, read_vmstat_stutter_raw, StutterSample, StutterShares,
-    StutterTracker,
+    read_target_schedstat_ns, read_vmstat_stutter_raw, StutterActionKind, StutterIncident,
+    StutterSample, StutterShares, StutterTracker, CAUSES,
 };
 use crate::sys::{
     current_pid, current_uid, disk_free_bytes, fadvise_willneed_path, ioprio_set_tid,
@@ -319,6 +319,10 @@ impl PolicyEngine {
         &self.stutter.last_shares
     }
 
+    pub fn drain_stutter_incidents(&mut self) -> Vec<StutterIncident> {
+        self.stutter.drain_closed_incidents()
+    }
+
     pub fn stutter_live_json(&self) -> String {
         let sh = &self.stutter.last_shares;
         let shares_arr = format!(
@@ -404,10 +408,31 @@ impl PolicyEngine {
             quality: if metrics.psi_mem.present && metrics.psi_cpu.present { 0.95 } else { 0.6 },
         };
         let _shares = self.stutter.observe(sample, now_ms);
-        if let Some(cause_idx) = self.stutter.triggered_cause() {
-            let cause = crate::stutter::CAUSES[cause_idx];
-            if cause_idx == 1 && !self.cfg.dry_run {
-                // Direct reclaim stall confirmed over 3 EWMA windows: accelerate level2 trim on top background scope
+        if let Some(rb) = self.stutter.take_rollback() {
+            if !self.cfg.dry_run {
+                match rb.action {
+                    StutterActionKind::CpuClamp => {
+                        let _ = self.cgroup_mgr.set_cpu_weight(&rb.scope, None);
+                    }
+                    StutterActionKind::IoClamp => {
+                        let _ = self.cgroup_mgr.set_io_weight(&rb.scope, None);
+                    }
+                    StutterActionKind::DirectReclaim => {}
+                }
+            }
+            eprintln!(
+                "syszen stutter-verify: rolled back {} on {} ({} median stall {:.1}ms -> {:.1}ms)",
+                rb.action.as_str(),
+                rb.scope,
+                rb.cause,
+                rb.pre_stall_ms,
+                rb.post_stall_ms
+            );
+            return;
+        }
+        if !self.stutter.is_verifying() && !self.cfg.dry_run {
+            if let Some(cause_idx) = self.stutter.triggered_cause() {
+                let cause = CAUSES[cause_idx];
                 if let Some((cg, _)) = self
                     .active_roles
                     .iter()
@@ -415,8 +440,38 @@ impl PolicyEngine {
                     .cloned()
                 {
                     if self.stutter.can_act(&cg, cause, now_ms) {
-                        self.stutter.record_action(&cg, now_ms);
-                        self.try_reclaim(&cg, 64 * MIB);
+                        match cause_idx {
+                            0 => {
+                                if self.cgroup_mgr.set_cpu_weight(&cg, Some(15)).is_ok() {
+                                    self.stutter.record_action_with_verify(
+                                        &cg,
+                                        cause,
+                                        StutterActionKind::CpuClamp,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                            1 => {
+                                self.stutter.record_action_with_verify(
+                                    &cg,
+                                    cause,
+                                    StutterActionKind::DirectReclaim,
+                                    now_ms,
+                                );
+                                self.try_reclaim(&cg, 64 * MIB);
+                            }
+                            4 => {
+                                if self.cgroup_mgr.set_io_weight(&cg, Some(15)).is_ok() {
+                                    self.stutter.record_action_with_verify(
+                                        &cg,
+                                        cause,
+                                        StutterActionKind::IoClamp,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

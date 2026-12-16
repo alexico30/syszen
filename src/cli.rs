@@ -6,7 +6,10 @@ use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
 use crate::render;
-use crate::state::{find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot};
+use crate::state::{
+    find_array, find_f64, find_i64, find_str, find_u64, parse_shares_7, split_objects,
+    state_path, StateSnapshot,
+};
 use crate::sys::{
     clock_nanosleep_abstime, current_uid, disk_free_bytes, is_flock_held, now_monotonic_ms,
     now_monotonic_ns, poll_stdin_key, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
@@ -332,8 +335,10 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
             _ => ("offline".to_string(), "-".to_string(), "1.00x".to_string(), 0.0),
         };
         let stutter_json = fs::read_to_string(stutter_state_path()).unwrap_or_default();
-        let cur_stall = find_u64(&stutter_json, "stall_ms").unwrap_or(0) as f64;
+        let cur_stall = find_f64(&stutter_json, "stall_ms").unwrap_or(0.0);
         let cur_cause = find_str(&stutter_json, "dominant").unwrap_or_else(|| "clean".into());
+        let cur_shares = parse_shares_7(&stutter_json);
+        let cur_unknown = find_f64(&stutter_json, "unknown").unwrap_or(1.0);
         psi_hist.push(m.psi_mem.some10);
         if psi_hist.len() > 24 { psi_hist.remove(0); }
         stall_hist.push(cur_stall);
@@ -361,9 +366,17 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
             format!("PSI : {} mem={:.2}%  GPU: {}",
                 render::sparkline(&psi_hist, 15.0, 16, style.unicode),
                 m.psi_mem.some10, gpu_line),
-            format!("DNA : {} stall={:.0}ms cause={} thr={:.2}",
+            format!("DNA : {} stall={:.1}ms cause={} thr={:.2}{}",
                 render::sparkline(&stall_hist, 25.0, 16, style.unicode),
-                cur_stall, cur_cause, cfg.psi_memory_some10_threshold),
+                cur_stall, cur_cause, cfg.psi_memory_some10_threshold,
+                cur_shares.map_or_else(String::new, |arr| {
+                    let s = crate::stutter::StutterShares {
+                        shares: arr,
+                        unknown: cur_unknown,
+                        ..Default::default()
+                    };
+                    format!(" [{}]", render::dna_bar(&s, 14, style.color, style.unicode))
+                })),
         ];
         let mut frame = String::new();
         for row in render::panel("syszen watch", &hdr_lines, box_w, style.color, style.unicode) {
@@ -900,6 +913,41 @@ pub fn cmd_history(json: bool) -> i32 {
 }
 
 pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
+    if target == Some("live") {
+        let raw = match fs::read_to_string(stutter_state_path()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("syszen explain: cannot read live stutter state: {e}");
+                return 1;
+            }
+        };
+        if json {
+            println!("{}", raw.trim());
+            return 0;
+        }
+        let style = render::UiStyle::detect();
+        let shares = parse_shares_7(&raw).unwrap_or([0.0; 7]);
+        let unknown = find_f64(&raw, "unknown").unwrap_or(1.0);
+        let conf = find_f64(&raw, "confidence").unwrap_or(0.0);
+        let stall = find_f64(&raw, "stall_ms").unwrap_or(0.0);
+        let dom = find_str(&raw, "dominant").unwrap_or_else(|| "clean".to_string());
+        let mut lines = vec![
+            format!("Dominant : {}  (stall={:.2} ms)", paint(style.color, "1", &dom), stall),
+        ];
+        lines.extend(render::stutter_breakdown_lines(
+            &shares,
+            unknown,
+            conf,
+            28,
+            style.color,
+            style.unicode,
+        ));
+        for row in render::panel("syszen explain [live]", &lines, style.width.clamp(68, 96), style.color, style.unicode) {
+            println!("{row}");
+        }
+        return 0;
+    }
+
     let path = daemon::incidents_path();
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
@@ -915,7 +963,7 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
         return 0;
     }
     let chosen_line = match target {
-        None | Some("last") => lines.last().copied(),
+        None | Some("last") | Some("summary") => lines.last().copied(),
         Some(q) => lines.iter().rev().find(|l| l.contains(q)).copied(),
     };
     let Some(raw) = chosen_line else {
@@ -926,34 +974,116 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
         println!("{}", raw.trim());
         return 0;
     }
-    let Some(rec) = parse_incident_line(raw) else {
-        println!("raw: {raw}");
-        return 1;
-    };
-    println!("syszen incident explain [ts={}]", rec.ts);
-    println!("  Mode      : {}", rec.mode);
-    println!("  Trigger   : {}", rec.reason);
-    println!("  PSI Stall : mem_full_total={}us  io_full_total={}us", rec.mem_full_us, rec.io_full_us);
-    println!(
-        "  Memory    : avail={:.1} MiB  zram_used={:.1} MiB  disk_swap={:.1} MiB  refault_anon={}",
-        rec.mem_avail_kb as f64 / 1024.0,
-        rec.zram_used_kb as f64 / 1024.0,
-        rec.swap_disk_kb as f64 / 1024.0,
-        rec.refault_anon,
-    );
-    println!("  GPU       : busy={}%  vram={} MiB", rec.gpu_busy, rec.gpu_vram_mb);
-    println!("  Diagnosis :");
-    if rec.swap_disk_kb > 256 * 1024 {
-        println!("    - Heavy disk swap spill detected; consider closing idle browsers or raising zram capacity.");
-    } else if rec.mem_avail_kb < 2048 * 1024 {
-        println!("    - Available RAM tight (<2 GiB); syszen sheds background scopes via MADV_COLD/PAGEOUT.");
+    let style = render::UiStyle::detect();
+    let box_w = style.width.clamp(68, 96);
+    if find_str(raw, "type").as_deref() == Some("stutter_dna") || parse_shares_7(raw).is_some() {
+        let ts = find_u64(raw, "ts").unwrap_or(0);
+        let mode = find_str(raw, "mode").unwrap_or_else(|| "unknown".into());
+        let top = find_str(raw, "top_cause").unwrap_or_else(|| "unattributed".into());
+        let dur_ms = find_u64(raw, "dur_ms").unwrap_or(0);
+        let peak = find_f64(raw, "peak_stall_ms").unwrap_or(0.0);
+        let conf = find_f64(raw, "confidence").unwrap_or(0.0);
+        let tname = find_str(raw, "target_name").unwrap_or_default();
+        let tpid = find_i64(raw, "target_pid").unwrap_or(0);
+        let action = find_str(raw, "action");
+        let outcome = find_f64(raw, "outcome_pct");
+        let shares = parse_shares_7(raw).unwrap_or([0.0; 7]);
+        let unk = find_f64(raw, "unknown").unwrap_or(0.0);
+
+        let mut panel_lines = vec![
+            format!("Timestamp: {ts}   Mode: {mode}   Target: {} (pid={tpid})", if tname.is_empty() { "-" } else { &tname }),
+            format!("Top Cause: {}   Duration: {dur_ms} ms   Peak Stall: {peak:.2} ms", paint(style.color, "1;33", &top)),
+        ];
+        if let Some(act) = action {
+            let outcome_str = match outcome {
+                Some(pct) if pct >= 0.0 => paint(style.color, "32", &format!("improved -{pct:.1}% stall")),
+                Some(pct) => paint(style.color, "31", &format!("worsened +{:.1}% (rolled back)", -pct)),
+                None => "verifying".to_string(),
+            };
+            panel_lines.push(format!("Action   : {act}  [{outcome_str}]"));
+        }
+        panel_lines.extend(render::stutter_breakdown_lines(&shares, unk, conf, 28, style.color, style.unicode));
+        for row in render::panel("Stutter DNA Incident", &panel_lines, box_w, style.color, style.unicode) {
+            println!("{row}");
+        }
     } else {
-        println!("    - Event recorded under healthy headroom (likely transition or transient PSI burst).");
+        let Some(rec) = parse_incident_line(raw) else {
+            println!("raw: {raw}");
+            return 1;
+        };
+        println!("syszen incident explain [ts={}]", rec.ts);
+        println!("  Mode      : {}", rec.mode);
+        println!("  Trigger   : {}", rec.reason);
+        println!("  PSI Stall : mem_full_total={}us  io_full_total={}us", rec.mem_full_us, rec.io_full_us);
+        println!(
+            "  Memory    : avail={:.1} MiB  zram_used={:.1} MiB  disk_swap={:.1} MiB  refault_anon={}",
+            rec.mem_avail_kb as f64 / 1024.0,
+            rec.zram_used_kb as f64 / 1024.0,
+            rec.swap_disk_kb as f64 / 1024.0,
+            rec.refault_anon,
+        );
+        println!("  GPU       : busy={}%  vram={} MiB", rec.gpu_busy, rec.gpu_vram_mb);
+        println!("  Diagnosis :");
+        if rec.swap_disk_kb > 256 * 1024 {
+            println!("    - Heavy disk swap spill detected; consider closing idle browsers or raising zram capacity.");
+        } else if rec.mem_avail_kb < 2048 * 1024 {
+            println!("    - Available RAM tight (<2 GiB); syszen sheds background scopes via MADV_COLD/PAGEOUT.");
+        } else {
+            println!("    - Event recorded under healthy headroom (likely transition or transient PSI burst).");
+        }
+        if !rec.top_procs.is_empty() {
+            println!("  Top Processes:");
+            for (pid, comm, rss) in &rec.top_procs {
+                println!("    - {:<18} pid={:<7} rss={:.1} MiB", comm, pid, *rss as f64 / 1024.0);
+            }
+        }
     }
-    if !rec.top_procs.is_empty() {
-        println!("  Top Processes:");
-        for (pid, comm, rss) in &rec.top_procs {
-            println!("    - {:<18} pid={:<7} rss={:.1} MiB", comm, pid, *rss as f64 / 1024.0);
+
+    // Time-weighted Stutter DNA rollup across matching recorded Stutter DNA incidents
+    let filter_q = match target {
+        None | Some("last") | Some("summary") => None,
+        Some(q) => Some(q),
+    };
+    let mut agg = [0.0f64; 7];
+    let mut agg_unk = 0.0f64;
+    let mut agg_conf = 0.0f64;
+    let mut total_w = 0.0f64;
+    let mut dna_count = 0usize;
+    for l in &lines {
+        if let Some(q) = filter_q {
+            if !l.contains(q) {
+                continue;
+            }
+        }
+        if let Some(sh) = parse_shares_7(l) {
+            let dur = find_u64(l, "dur_ms").unwrap_or(100).max(1) as f64;
+            let peak = find_f64(l, "peak_stall_ms").unwrap_or(1.0).max(1.0);
+            let w = dur * peak;
+            for i in 0..7 {
+                agg[i] += sh[i] * w;
+            }
+            agg_unk += find_f64(l, "unknown").unwrap_or(0.0) * w;
+            agg_conf += find_f64(l, "confidence").unwrap_or(0.5) * w;
+            total_w += w;
+            dna_count += 1;
+        }
+    }
+    if dna_count >= 2 && total_w > 0.0 {
+        for i in 0..7 {
+            agg[i] /= total_w;
+        }
+        let mut rollup = render::stutter_breakdown_lines(
+            &agg,
+            agg_unk / total_w,
+            agg_conf / total_w,
+            28,
+            style.color,
+            style.unicode,
+        );
+        rollup.insert(0, format!("Time-weighted across {dna_count} Stutter DNA incidents"));
+        println!();
+        for row in render::panel("Session Stutter DNA Rollup", &rollup, box_w, style.color, style.unicode) {
+            println!("{row}");
         }
     }
     0

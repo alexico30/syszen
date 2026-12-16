@@ -96,6 +96,10 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
         ));
     }
     line.push_str("]}\n");
+    append_incident_line(&line);
+}
+
+fn append_incident_line(line: &str) {
     let path = incidents_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -111,6 +115,44 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
         Ok(mut f) => { let _ = f.write_all(line.as_bytes()); }
         Err(e) => eprintln!("syszen: cannot write incident log {}: {e}", path.display()),
     }
+}
+
+fn write_stutter_incident(mode: Mode, inc: &crate::stutter::StutterIncident) {
+    let mode_str = match mode {
+        Mode::Desktop => "desktop",
+        Mode::Gaming => "gaming",
+        Mode::Build => "build",
+    };
+    let action_json = match &inc.action_taken {
+        Some(a) => format!(r#""{}""#, esc(a)),
+        None => "null".to_string(),
+    };
+    let outcome_json = match inc.outcome_pct {
+        Some(pct) if pct.is_finite() => format!("{pct:.2}"),
+        _ => "null".to_string(),
+    };
+    let line = format!(
+        r#"{{"type":"stutter_dna","ts":{},"mode":"{}","reason":"stutter_dna","top_cause":"{}","dur_ms":{},"peak_stall_ms":{:.2},"confidence":{:.3},"target_pid":{},"target_name":"{}","shares":[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}],"unknown":{:.4},"action":{},"outcome_pct":{},"psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":0,"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0}}"#,
+        now_unix_secs(),
+        mode_str,
+        esc(&inc.top_cause),
+        inc.dur_ms,
+        inc.peak_stall_ms,
+        inc.confidence,
+        inc.target_pid,
+        esc(&inc.target_name),
+        inc.weighted_shares[0],
+        inc.weighted_shares[1],
+        inc.weighted_shares[2],
+        inc.weighted_shares[3],
+        inc.weighted_shares[4],
+        inc.weighted_shares[5],
+        inc.weighted_shares[6],
+        inc.weighted_unknown,
+        action_json,
+        outcome_json,
+    );
+    append_incident_line(&(line + "\n"));
 }
 
 fn doctor_issues(m: &SystemMetrics) -> Vec<(&'static str, String)> {
@@ -235,6 +277,10 @@ fn tick_once(
         write_incident(&m, &mut procs, mode, reason);
     }
     *prev_full = Some(cur);
+
+    for inc in policy.drain_stutter_incidents() {
+        write_stutter_incident(mode, &inc);
+    }
 
     if force_doctor || mode_changed || now_ms.saturating_sub(*last_state_write_ms) >= 200 {
         *state_seq = state_seq.saturating_add(1);

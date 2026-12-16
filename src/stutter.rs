@@ -119,6 +119,41 @@ pub struct StutterPoint {
     pub confidence: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StutterActionKind {
+    CpuClamp,
+    IoClamp,
+    DirectReclaim,
+}
+
+impl StutterActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuClamp => "cpu_weight_clamp",
+            Self::IoClamp => "io_weight_clamp",
+            Self::DirectReclaim => "direct_reclaim_trim",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StutterRollback {
+    pub scope: String,
+    pub cause: String,
+    pub action: StutterActionKind,
+    pub pre_stall_ms: f64,
+    pub post_stall_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+struct StutterActionVerify {
+    scope: String,
+    cause: String,
+    action: StutterActionKind,
+    pre_stalls: Vec<f64>,
+    post_stalls: Vec<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StutterIncident {
     pub t_start_ms: u64,
@@ -132,6 +167,20 @@ pub struct StutterIncident {
     pub top_cause: String,
     pub action_taken: Option<String>,
     pub outcome_pct: Option<f64>,
+}
+
+fn median_f64(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = s.len() / 2;
+    if s.len() % 2 == 1 {
+        s[mid]
+    } else {
+        (s[mid - 1] + s[mid]) * 0.5
+    }
 }
 
 fn s_delta(cur: u64, prev: u64) -> u64 {
@@ -300,6 +349,9 @@ pub struct StutterTracker {
     pub ring: VecDeque<StutterPoint>,
     pub incidents: VecDeque<StutterIncident>,
     active_incident: Option<(StutterIncident, f64, u64)>, // (inc, weight_sum, last_hot_ms)
+    pending_flush_incidents: Vec<StutterIncident>,
+    pending_verify: Option<StutterActionVerify>,
+    last_rollback: Option<StutterRollback>,
     consec_mild: u8,
     enter_streak: [u8; 7],
     exit_streak: [u8; 7],
@@ -318,6 +370,9 @@ impl Default for StutterTracker {
             ring: VecDeque::with_capacity(64),
             incidents: VecDeque::with_capacity(32),
             active_incident: None,
+            pending_flush_incidents: Vec::new(),
+            pending_verify: None,
+            last_rollback: None,
             consec_mild: 0,
             enter_streak: [0; 7],
             exit_streak: [0; 7],
@@ -377,6 +432,7 @@ impl StutterTracker {
             self.ring.pop_front();
         }
 
+        self.advance_verification(shares.stall_ms, now_ms);
         self.update_incident(&sample, &shares, now_ms, dt_s);
         self.last_shares = shares.clone();
         self.prev_sample = Some(sample);
@@ -385,6 +441,99 @@ impl StutterTracker {
 
     pub fn triggered_cause(&self) -> Option<usize> {
         (0..7).find(|&i| self.enter_streak[i] >= 3)
+    }
+
+    pub fn is_verifying(&self) -> bool {
+        self.pending_verify.is_some()
+    }
+
+    pub fn take_rollback(&mut self) -> Option<StutterRollback> {
+        self.last_rollback.take()
+    }
+
+    pub fn drain_closed_incidents(&mut self) -> Vec<StutterIncident> {
+        std::mem::take(&mut self.pending_flush_incidents)
+    }
+
+    pub fn record_action_with_verify(
+        &mut self,
+        scope: &str,
+        cause: &str,
+        action: StutterActionKind,
+        now_ms: u64,
+    ) {
+        self.record_action(scope, now_ms);
+        let pre_stalls: Vec<f64> = self
+            .ring
+            .iter()
+            .rev()
+            .take(3)
+            .map(|p| p.stall_ms)
+            .collect();
+        let pre = if pre_stalls.is_empty() {
+            vec![self.last_shares.stall_ms]
+        } else {
+            pre_stalls
+        };
+        let label = format!("{}:{scope}", action.as_str());
+        if let Some((ref mut inc, _, _)) = self.active_incident {
+            inc.action_taken = Some(label.clone());
+        }
+        self.pending_verify = Some(StutterActionVerify {
+            scope: scope.to_string(),
+            cause: cause.to_string(),
+            action,
+            pre_stalls: pre,
+            post_stalls: Vec::with_capacity(3),
+        });
+    }
+
+    fn advance_verification(&mut self, stall_ms: f64, now_ms: u64) {
+        let Some(mut v) = self.pending_verify.take() else {
+            return;
+        };
+        v.post_stalls.push(stall_ms);
+        if v.post_stalls.len() < 3 {
+            self.pending_verify = Some(v);
+            return;
+        }
+        let pre_med = median_f64(&v.pre_stalls);
+        let post_med = median_f64(&v.post_stalls);
+        let denom = pre_med.max(0.5);
+        let improvement_pct = ((pre_med - post_med) / denom) * 100.0;
+        let expected_tag = format!("{}:{}", v.action.as_str(), v.scope);
+        if let Some((ref mut inc, _, _)) = self.active_incident {
+            if inc.action_taken.as_deref() == Some(&expected_tag) {
+                inc.outcome_pct = Some(improvement_pct);
+            }
+        } else {
+            if let Some(inc) = self
+                .incidents
+                .iter_mut()
+                .rev()
+                .find(|i| i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none())
+            {
+                inc.outcome_pct = Some(improvement_pct);
+            }
+            if let Some(inc) = self
+                .pending_flush_incidents
+                .iter_mut()
+                .rev()
+                .find(|i| i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none())
+            {
+                inc.outcome_pct = Some(improvement_pct);
+            }
+        }
+        if post_med > pre_med * 1.20 && post_med >= 4.0 {
+            self.record_rollback(&v.scope, &v.cause, now_ms);
+            self.last_rollback = Some(StutterRollback {
+                scope: v.scope,
+                cause: v.cause,
+                action: v.action,
+                pre_stall_ms: pre_med,
+                post_stall_ms: post_med,
+            });
+        }
     }
 
     pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
@@ -474,6 +623,7 @@ impl StutterTracker {
                         inc.top_cause = CAUSES[idx].to_string();
                     }
                 }
+                self.pending_flush_incidents.push(inc.clone());
                 self.incidents.push_back(inc);
                 while self.incidents.len() > 64 {
                     self.incidents.pop_front();
@@ -640,5 +790,93 @@ mod tests {
         tracker.record_rollback("bg.scope", "io_wait_contention", 20_000);
         assert!(!tracker.can_act("bg.scope", "io_wait_contention", 25_000));
         assert!(!tracker.can_act("bg.scope", "io_wait_contention", 60_000));
+    }
+
+    #[test]
+    fn closed_loop_verify_triggers_rollback_on_worsening_stall() {
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            let s = StutterSample {
+                t_mono_ns: (i + 1) * 250_000_000,
+                target_pid: 42,
+                psi_io_full_us: i * 5_000, // 5ms stall/tick
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (i + 1) * 250);
+        }
+        tracker.record_action_with_verify(
+            "bg.scope",
+            "io_wait_contention",
+            StutterActionKind::IoClamp,
+            1_000,
+        );
+        assert!(tracker.is_verifying());
+        // Post-action stalls jump from 5ms to 15ms (>20% worse)
+        for i in 0..3 {
+            let base = 4 + i;
+            let s = StutterSample {
+                t_mono_ns: (base + 1) * 250_000_000,
+                target_pid: 42,
+                psi_io_full_us: 15_000 + (i + 1) * 15_000,
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (base + 1) * 250);
+        }
+        assert!(!tracker.is_verifying());
+        let rb = tracker.take_rollback().expect("worsened stall must roll back");
+        assert_eq!(rb.scope, "bg.scope");
+        assert_eq!(rb.action, StutterActionKind::IoClamp);
+        assert!(!tracker.can_act("bg.scope", "io_wait_contention", 5_000));
+    }
+
+    #[test]
+    fn closed_loop_verify_records_improvement_pct() {
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            let s = StutterSample {
+                t_mono_ns: (i + 1) * 250_000_000,
+                target_pid: 42,
+                psi_mem_full_us: i * 12_000, // 12ms stall
+                pgsteal_direct: i * 600,
+                allocstall: i * 5,
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (i + 1) * 250);
+        }
+        tracker.record_action_with_verify(
+            "bg.scope",
+            "direct_reclaim_stall",
+            StutterActionKind::DirectReclaim,
+            1_000,
+        );
+        // Post-action stall drops from 12ms to 2ms (~83% improvement)
+        for i in 0..3 {
+            let base = 4 + i;
+            let s = StutterSample {
+                t_mono_ns: (base + 1) * 250_000_000,
+                target_pid: 42,
+                psi_mem_full_us: 36_000 + (i + 1) * 2_000,
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (base + 1) * 250);
+        }
+        assert!(tracker.take_rollback().is_none());
+        // Wait >1s idle to close incident and drain
+        let tail = StutterSample {
+            t_mono_ns: 4_000_000_000,
+            target_pid: 42,
+            psi_mem_full_us: 42_000,
+            quality: 0.95,
+            ..Default::default()
+        };
+        tracker.observe(tail, 4_000);
+        let closed = tracker.drain_closed_incidents();
+        assert_eq!(closed.len(), 1);
+        let pct = closed[0].outcome_pct.expect("outcome_pct recorded");
+        assert!(pct > 50.0, "expected >50% improvement, got {pct}");
     }
 }

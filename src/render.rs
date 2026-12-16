@@ -177,6 +177,43 @@ pub fn dna_bar(shares: &StutterShares, width: usize, color: bool, unicode: bool)
     out
 }
 
+pub fn stutter_breakdown_lines(
+    shares: &[f64; 7],
+    unknown: f64,
+    confidence: f64,
+    bar_width: usize,
+    color: bool,
+    unicode: bool,
+) -> Vec<String> {
+    let mut sh = StutterShares {
+        shares: *shares,
+        unknown: unknown.clamp(0.0, 1.0),
+        confidence: confidence.clamp(0.0, 1.0),
+        ..Default::default()
+    };
+    let codes = ["36", "33", "35", "34", "31", "93", "91"];
+    let mut out = Vec::new();
+    let dna = dna_bar(&sh, bar_width.clamp(16, 48), color, unicode);
+    out.push(format!("DNA Bar  : [{dna}]  conf={:.0}%", sh.confidence * 100.0));
+    let mut order: Vec<(usize, f64)> = (0..7).map(|i| (i, sh.shares[i])).collect();
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    for (idx, val) in order {
+        if val < 0.01 {
+            continue;
+        }
+        sh.dominant_idx = sh.dominant_idx.or(Some(idx));
+        let lbl = paint(color, codes[idx], &format!("{:<24}", crate::stutter::CAUSES[idx]));
+        let mini = bar(val, 14, color, unicode);
+        out.push(format!("  {lbl} {mini}"));
+    }
+    if sh.unknown >= 0.01 {
+        let lbl = paint(color, "90", &format!("{:<24}", "unattributed"));
+        let mini = bar(sh.unknown, 14, color, unicode);
+        out.push(format!("  {lbl} {mini}"));
+    }
+    out
+}
+
 pub fn panel(title: &str, lines: &[String], width: usize, color: bool, unicode: bool) -> Vec<String> {
     let w = width.max(24);
     let inner = w.saturating_sub(4);

@@ -485,6 +485,43 @@ pub fn find_i64(json: &str, key: &str) -> Option<i64> {
     s.parse().ok()
 }
 
+pub fn find_f64(json: &str, key: &str) -> Option<f64> {
+    let rest = find_key_value_slice(json, key)?;
+    let mut s = String::new();
+    let mut seen_dot = false;
+    for (idx, c) in rest.chars().enumerate() {
+        if (idx == 0 && c == '-') || c.is_ascii_digit() {
+            s.push(c);
+        } else if c == '.' && !seen_dot {
+            seen_dot = true;
+            s.push(c);
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() || s == "-" || s == "." {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+pub fn parse_shares_7(json: &str) -> Option<[f64; 7]> {
+    let arr = find_array(json, "shares")?;
+    let inner = arr.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = [0.0; 7];
+    let mut count = 0usize;
+    for tok in inner.split(',') {
+        if count >= 7 {
+            break;
+        }
+        let trimmed = tok.trim();
+        let val = trimmed.parse::<f64>().ok().filter(|v| v.is_finite())?;
+        out[count] = val.clamp(0.0, 1.0);
+        count += 1;
+    }
+    if count == 7 { Some(out) } else { None }
+}
+
 pub fn find_bool(json: &str, key: &str) -> Option<bool> {
     let rest = find_key_value_slice(json, key)?;
     if rest.starts_with("true") {
@@ -666,5 +703,16 @@ mod tests {
         s.tick_ms = 1_000;
         assert!(!s.is_stale(14_000));
         assert!(s.is_stale(16_000));
+    }
+
+    #[test]
+    fn find_f64_and_shares_work() {
+        let line = r#"{"stall_ms":16.25,"outcome_pct":-24.1,"shares":[0.10,0.06,0.02,0.02,0.68,0.02,0.00]}"#;
+        assert_eq!(find_f64(line, "stall_ms"), Some(16.25));
+        assert_eq!(find_f64(line, "outcome_pct"), Some(-24.1));
+        let sh = parse_shares_7(line).expect("shares parsed");
+        assert!((sh[0] - 0.10).abs() < 1e-9);
+        assert!((sh[4] - 0.68).abs() < 1e-9);
+        assert!((sh[6] - 0.00).abs() < 1e-9);
     }
 }
