@@ -1,2 +1,2 @@
-# Generic portable target on `main` (prevents SIGILL on non-Zen4 CPUs).
-# For host-specific native optimization, pass `OPT_NATIVE=1 make` or use the `my-pc` branch.
+[build]
+rustflags = ["-C", "target-cpu=znver4"]

@@ -1,0 +1,30 @@
+pkgname=syszen
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Autonomous zero-dependency Rust Linux optimizer and diagnostics toolkit"
+arch=('x86_64')
+license=('MIT')
+depends=('systemd')
+makedepends=('rust' 'cargo')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked --offline
+}
+
+check() {
+  cd "$startdir/../.."
+  cargo test --all-targets --locked --offline
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/syszen "$pkgdir/usr/local/bin/syszen"
+  install -Dm755 target/release/syszen-helper "$pkgdir/usr/local/bin/syszen-helper"
+  install -Dm644 systemd/syszen-helper.socket "$pkgdir/etc/systemd/system/syszen-helper.socket"
+  install -Dm644 systemd/syszen-helper.service "$pkgdir/etc/systemd/system/syszen-helper.service"
+  install -Dm644 systemd/syszen.service "$pkgdir/usr/lib/systemd/user/syszen.service"
+  install -Dm644 config/syszen.conf.example "$pkgdir/etc/syszen.conf.example"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

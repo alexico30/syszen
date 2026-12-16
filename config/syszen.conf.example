@@ -1,32 +1,25 @@
-# syszen configuration (/etc/syszen.conf or ~/.config/syszen/config)
-# Hot-reload changes without restart: systemctl --user reload syszen.service (SIGHUP)
+# syszen workstation overlay (Ryzen 7 7800X3D + RX 6700 + CachyOS, 16 GiB RAM)
 
-# Polling intervals (milliseconds)
 active_poll_ms = 1000
 idle_poll_ms = 15000
 helper_timeout_ms = 1500
 
-# Memory reclaim / pageout budgets (MiB)
 madv_batch_mb = 128
 madv_pregame_mb = 256
 madv_max_mb = 512
 min_rss_kb = 204800
 
-# RAM availability thresholds (MiB)
-# 0 = auto-scale cleanly from MemTotal (~34% cold, ~22% pageout, ~44% pregame)
-low_mem_cold_mb = 0
-low_mem_pageout_mb = 0
-pregame_flush_avail_mb = 0
+low_mem_cold_mb = 5632
+low_mem_pageout_mb = 3584
+pregame_flush_avail_mb = 7168
 psi_memory_some10_threshold = 5.0
 
-# ZRAM maintenance
 zram_min_waste_mb = 128
 enable_zram_compact = true
 enable_zram_recompress = true
 
-# Gaming hardware boost (applied via syszen-helper with RAII rollback)
-# gpu_profile (amdgpu only): 0 = off/read-only, 1 = 3D_FULL_SCREEN, 4 = VR
-gpu_profile = 0
+# AMDGPU RX 6700 (3D_FULL_SCREEN = 1)
+gpu_profile = 1
 dma_latency_us = 18
 gaming_watermark_scale = 50
 
@@ -38,10 +31,7 @@ enable_dma_latency = true
 enable_cgroup_freeze = true
 enable_notify = true
 
-# Optional: comma-separated doctor checks to promote to strict [FAIL]
-# e.g. doctor_require = sched_ext, zram, mglru
-doctor_require =
+doctor_require = daemon, helper_ping, sched_ext, zram, mglru
 
-# Disk housekeeping
 clean_max_age_days = 14
 dry_run = false
