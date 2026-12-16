@@ -62,10 +62,12 @@
 
 ```text
 ◈ syszen 1.0.0 — pure-std causal governor
-Daemon: running  mode=desktop  phase=MenuIdle  dwell=412s  tick=500ms  (live)  profiles=14
-Advised: cold=128.4 MiB  pageout=42.0 MiB  5m_net=+38.5 MiB  refault_health=nominal (0.012/GiB)
-Memory:  31.2 GiB total | 22.8 GiB avail | ZRAM ratio=3.42x (lzo-rle -> zstd) | Risk=8/100
-Stutter DNA [live]: cpu_runq 14% · reclaim 0% · thrash 0% · vram_gtt 0% · io 4% · irq 2% · thermal 0%
+Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
+Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
+Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT
+Telemetry: risk=8/100 (clean) | phase=desktop | FrameTime: unavailable (MangoHud log inactive) | PolicyMemory: 4 cells (2 trusted, 0 suppressed)
+Governors: pred_psi=0.0ms/s refault_halt=false thermal_tier=0 bg_cpuset=auto
+Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 ```
 
 ---

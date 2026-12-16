@@ -100,15 +100,9 @@ pub struct ITimerSpec {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SigSet {
     pub val: [u64; 16],
-}
-
-impl Default for SigSet {
-    fn default() -> Self {
-        Self { val: [0; 16] }
-    }
 }
 
 #[repr(C)]
@@ -299,12 +293,7 @@ extern "C" {
     fn geteuid() -> u32;
     fn getpid() -> i32;
     fn clock_gettime(clk_id: i32, tp: *mut TimeSpec) -> i32;
-    fn clock_nanosleep(
-        clk_id: i32,
-        flags: i32,
-        req: *const TimeSpec,
-        rem: *mut TimeSpec,
-    ) -> i32;
+    fn clock_nanosleep(clk_id: i32, flags: i32, req: *const TimeSpec, rem: *mut TimeSpec) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn isatty(fd: i32) -> i32;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
@@ -391,7 +380,8 @@ pub fn clock_nanosleep_abstime(target_ns: u64) -> io::Result<()> {
         tv_nsec: (target_ns % 1_000_000_000) as i64,
     };
     loop {
-        let rc = unsafe { clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req, core::ptr::null_mut()) };
+        let rc =
+            unsafe { clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req, core::ptr::null_mut()) };
         if rc == 0 {
             return Ok(());
         }
@@ -419,7 +409,11 @@ pub fn disk_free_bytes(path: &str) -> io::Result<(u64, u64)> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let bsize = if sv.frsize() != 0 { sv.frsize() } else { sv.bsize() };
+    let bsize = if sv.frsize() != 0 {
+        sv.frsize()
+    } else {
+        sv.bsize()
+    };
     Ok((sv.blocks() * bsize, sv.bavail() * bsize))
 }
 
@@ -531,10 +525,21 @@ pub fn process_madvise_slices(
 }
 
 pub fn ioprio_set_tid(tid: i32, idle: bool) -> io::Result<()> {
-    let cls = if idle { IOPRIO_CLASS_IDLE } else { IOPRIO_CLASS_BE };
+    let cls = if idle {
+        IOPRIO_CLASS_IDLE
+    } else {
+        IOPRIO_CLASS_BE
+    };
     let data = if idle { 0 } else { 7 };
     let ioprio = (cls << 13) | data;
-    let rc = unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS as i64, tid as i64, ioprio as i64) };
+    let rc = unsafe {
+        syscall(
+            SYS_IOPRIO_SET,
+            IOPRIO_WHO_PROCESS as i64,
+            tid as i64,
+            ioprio as i64,
+        )
+    };
     if rc == 0 {
         Ok(())
     } else {
@@ -546,7 +551,9 @@ pub fn acquire_flock(path: &Path) -> io::Result<OwnedFd> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let s = path.to_str().ok_or_else(|| io::Error::from_raw_os_error(22))?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| io::Error::from_raw_os_error(22))?;
     let fd = open_raw_fd(s, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)?;
     let rc = unsafe { flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) };
     if rc != 0 {
@@ -558,8 +565,12 @@ pub fn acquire_flock(path: &Path) -> io::Result<OwnedFd> {
 }
 
 pub fn is_flock_held(path: &Path) -> bool {
-    let Some(s) = path.to_str() else { return false; };
-    let Ok(fd) = open_raw_fd(s, O_RDONLY | O_CLOEXEC, 0) else { return false; };
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let Ok(fd) = open_raw_fd(s, O_RDONLY | O_CLOEXEC, 0) else {
+        return false;
+    };
     let rc = unsafe { flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) };
     if rc == 0 {
         false
@@ -569,7 +580,9 @@ pub fn is_flock_held(path: &Path) -> bool {
 }
 
 pub fn sd_notify(msg: &str) {
-    let Ok(sock_path) = std::env::var("NOTIFY_SOCKET") else { return; };
+    let Ok(sock_path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
     if sock_path.is_empty() {
         return;
     }
@@ -626,7 +639,10 @@ impl Epoll {
     }
 
     pub fn add(&self, target_fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = EpollEvent { events, data: token };
+        let mut ev = EpollEvent {
+            events,
+            data: token,
+        };
         let rc = unsafe { epoll_ctl(self.fd.as_raw_fd(), EPOLL_CTL_ADD, target_fd, &mut ev) };
         if rc == 0 {
             Ok(())
@@ -677,8 +693,14 @@ impl TimerFd {
         let sec = (ms / 1000) as i64;
         let nsec = ((ms % 1000) * 1_000_000) as i64;
         let spec = ITimerSpec {
-            it_interval: TimeSpec { tv_sec: sec, tv_nsec: nsec },
-            it_value: TimeSpec { tv_sec: sec, tv_nsec: nsec },
+            it_interval: TimeSpec {
+                tv_sec: sec,
+                tv_nsec: nsec,
+            },
+            it_value: TimeSpec {
+                tv_sec: sec,
+                tv_nsec: nsec,
+            },
         };
         let rc = unsafe { timerfd_settime(self.fd.as_raw_fd(), 0, &spec, core::ptr::null_mut()) };
         if rc == 0 {
@@ -931,7 +953,11 @@ pub fn seqpacket_accept(listen_fd: RawFd, timeout: Duration) -> io::Result<Optio
 }
 
 pub fn peer_cred(fd: RawFd) -> io::Result<UCred> {
-    let mut cred = UCred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut cred = UCred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
     let mut len = core::mem::size_of::<UCred>() as u32;
     let rc = unsafe {
         getsockopt(
@@ -974,7 +1000,10 @@ impl RawTermGuard {
                 t.c_cc[VMIN] = 0;
                 t.c_cc[VTIME] = 0;
                 let _ = unsafe { tcsetattr(fd, TCSANOW, &t) };
-                return Self { fd, saved: Some(saved) };
+                return Self {
+                    fd,
+                    saved: Some(saved),
+                };
             }
         }
         Self { fd, saved: None }
@@ -1039,9 +1068,13 @@ impl Inotify {
     pub fn add_watch_create_delete(&self, path: &Path) -> io::Result<()> {
         const IN_CREATE: u32 = 0x100;
         const IN_DELETE: u32 = 0x200;
-        let s = path.to_str().ok_or_else(|| io::Error::from_raw_os_error(22))?;
+        let s = path
+            .to_str()
+            .ok_or_else(|| io::Error::from_raw_os_error(22))?;
         let cpath = CString::new(s).map_err(|_| io::Error::from_raw_os_error(22))?;
-        let wd = unsafe { inotify_add_watch(self.fd.as_raw_fd(), cpath.as_ptr(), IN_CREATE | IN_DELETE) };
+        let wd = unsafe {
+            inotify_add_watch(self.fd.as_raw_fd(), cpath.as_ptr(), IN_CREATE | IN_DELETE)
+        };
         if wd < 0 {
             Err(io::Error::last_os_error())
         } else {

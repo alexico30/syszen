@@ -32,7 +32,7 @@ SyszenApplet.prototype = {
     },
 
     _refresh: function() {
-        let state = this._readJson("syszen.state.json");
+        let state = this._readJson("syszen-state.json");
         let tel = this._readJson("syszen-telemetry.json");
         let st = this._readJson("syszen-stutter.json");
         if (!state) {
@@ -61,7 +61,7 @@ SyszenApplet.prototype = {
     },
 
     on_applet_clicked: function() {
-        Util.spawnCommandLine("x-terminal-emulator -e syszen ui");
+        Util.spawnCommandLine("sh -c 'for t in x-terminal-emulator ghostty gnome-terminal xfce4-terminal konsole alacritty kitty xterm; do command -v \"$t\" >/dev/null && exec \"$t\" -e syszen ui; done'");
     },
 
     on_applet_removed_from_panel: function() {

@@ -385,67 +385,161 @@ impl StateSnapshot {
         if v == 0 {
             return None;
         }
-        let mut s = StateSnapshot::default();
-        s.v = v;
-        if let Some(x) = find_u64(trimmed, "seq") { s.seq = x; }
-        if let Some(x) = find_i64(trimmed, "pid") { s.pid = x as i32; }
-        if let Some(x) = find_u64(trimmed, "ts_mono_ms") { s.ts_mono_ms = x; }
-        if let Some(x) = find_u64(trimmed, "ts_wall_s") { s.ts_wall_s = x; }
-        if let Some(x) = find_str(trimmed, "mode") { s.mode = x; }
-        if let Some(x) = find_u64(trimmed, "mode_since_mono_ms") { s.mode_since_mono_ms = x; }
-        if let Some(x) = find_u64(trimmed, "tick_ms") { s.tick_ms = x; }
-        if let Some(x) = find_u64(trimmed, "psi_mem_some_avg10_x1000") { s.psi_mem_some_avg10_x1000 = x; }
-        if let Some(x) = find_u64(trimmed, "psi_mem_full_avg10_x1000") { s.psi_mem_full_avg10_x1000 = x; }
-        if let Some(x) = find_u64(trimmed, "psi_mem_full_stall_ms_s") { s.psi_mem_full_stall_ms_s = x; }
-        if let Some(x) = find_u64(trimmed, "psi_cpu_some_avg10_x1000") { s.psi_cpu_some_avg10_x1000 = x; }
-        if let Some(x) = find_u64(trimmed, "psi_io_some_avg10_x1000") { s.psi_io_some_avg10_x1000 = x; }
-        if let Some(x) = find_u64(trimmed, "mem_total_kb") { s.mem_total_kb = x; }
-        if let Some(x) = find_u64(trimmed, "mem_available_kb") { s.mem_available_kb = x; }
-        if let Some(x) = find_u64(trimmed, "swap_disk_used_kb") { s.swap_disk_used_kb = x; }
-        if let Some(x) = find_u64(trimmed, "learned_profiles") { s.learned_profiles = x as usize; }
+        let mut s = StateSnapshot {
+            v,
+            ..StateSnapshot::default()
+        };
+        if let Some(x) = find_u64(trimmed, "seq") {
+            s.seq = x;
+        }
+        if let Some(x) = find_i64(trimmed, "pid") {
+            s.pid = x as i32;
+        }
+        if let Some(x) = find_u64(trimmed, "ts_mono_ms") {
+            s.ts_mono_ms = x;
+        }
+        if let Some(x) = find_u64(trimmed, "ts_wall_s") {
+            s.ts_wall_s = x;
+        }
+        if let Some(x) = find_str(trimmed, "mode") {
+            s.mode = x;
+        }
+        if let Some(x) = find_u64(trimmed, "mode_since_mono_ms") {
+            s.mode_since_mono_ms = x;
+        }
+        if let Some(x) = find_u64(trimmed, "tick_ms") {
+            s.tick_ms = x;
+        }
+        if let Some(x) = find_u64(trimmed, "psi_mem_some_avg10_x1000") {
+            s.psi_mem_some_avg10_x1000 = x;
+        }
+        if let Some(x) = find_u64(trimmed, "psi_mem_full_avg10_x1000") {
+            s.psi_mem_full_avg10_x1000 = x;
+        }
+        if let Some(x) = find_u64(trimmed, "psi_mem_full_stall_ms_s") {
+            s.psi_mem_full_stall_ms_s = x;
+        }
+        if let Some(x) = find_u64(trimmed, "psi_cpu_some_avg10_x1000") {
+            s.psi_cpu_some_avg10_x1000 = x;
+        }
+        if let Some(x) = find_u64(trimmed, "psi_io_some_avg10_x1000") {
+            s.psi_io_some_avg10_x1000 = x;
+        }
+        if let Some(x) = find_u64(trimmed, "mem_total_kb") {
+            s.mem_total_kb = x;
+        }
+        if let Some(x) = find_u64(trimmed, "mem_available_kb") {
+            s.mem_available_kb = x;
+        }
+        if let Some(x) = find_u64(trimmed, "swap_disk_used_kb") {
+            s.swap_disk_used_kb = x;
+        }
+        if let Some(x) = find_u64(trimmed, "learned_profiles") {
+            s.learned_profiles = x as usize;
+        }
 
         if let Some(obj) = find_object(trimmed, "zram") {
-            if let Some(b) = find_bool(obj, "present") { s.zram.present = b; }
-            if let Some(x) = find_u64(obj, "orig_kb") { s.zram.orig_kb = x; }
-            if let Some(x) = find_u64(obj, "compr_kb") { s.zram.compr_kb = x; }
-            if let Some(x) = find_u64(obj, "mem_used_kb") { s.zram.mem_used_kb = x; }
-            if let Some(x) = find_u64(obj, "ratio_x1000") { s.zram.ratio_x1000 = x; }
-            if let Some(x) = find_u64(obj, "huge_pages") { s.zram.huge_pages = x; }
-            if let Some(x) = find_u64(obj, "huge_pages_since") { s.zram.huge_pages_since = x; }
-            if let Some(x) = find_str(obj, "comp_alg") { s.zram.comp_alg = x; }
-            if let Some(x) = find_str(obj, "recomp_alg") { s.zram.recomp_alg = x; }
+            if let Some(b) = find_bool(obj, "present") {
+                s.zram.present = b;
+            }
+            if let Some(x) = find_u64(obj, "orig_kb") {
+                s.zram.orig_kb = x;
+            }
+            if let Some(x) = find_u64(obj, "compr_kb") {
+                s.zram.compr_kb = x;
+            }
+            if let Some(x) = find_u64(obj, "mem_used_kb") {
+                s.zram.mem_used_kb = x;
+            }
+            if let Some(x) = find_u64(obj, "ratio_x1000") {
+                s.zram.ratio_x1000 = x;
+            }
+            if let Some(x) = find_u64(obj, "huge_pages") {
+                s.zram.huge_pages = x;
+            }
+            if let Some(x) = find_u64(obj, "huge_pages_since") {
+                s.zram.huge_pages_since = x;
+            }
+            if let Some(x) = find_str(obj, "comp_alg") {
+                s.zram.comp_alg = x;
+            }
+            if let Some(x) = find_str(obj, "recomp_alg") {
+                s.zram.recomp_alg = x;
+            }
             if let Some(x) = find_u64(obj, "recompressed_saved_kb_total") {
                 s.zram.recompressed_saved_kb_total = x;
             }
         }
         if let Some(obj) = find_object(trimmed, "refault") {
-            if let Some(x) = find_u64(obj, "total_anon") { s.refault.total_anon = x; }
-            if let Some(x) = find_u64(obj, "per_gib_advised_x1000") { s.refault.per_gib_advised_x1000 = x; }
-            if let Some(x) = find_u64(obj, "calibrated_factor_x1000") { s.refault.calibrated_factor_x1000 = x; }
-            if let Some(x) = find_str(obj, "health") { s.refault.health = x; }
+            if let Some(x) = find_u64(obj, "total_anon") {
+                s.refault.total_anon = x;
+            }
+            if let Some(x) = find_u64(obj, "per_gib_advised_x1000") {
+                s.refault.per_gib_advised_x1000 = x;
+            }
+            if let Some(x) = find_u64(obj, "calibrated_factor_x1000") {
+                s.refault.calibrated_factor_x1000 = x;
+            }
+            if let Some(x) = find_str(obj, "health") {
+                s.refault.health = x;
+            }
         }
         if let Some(obj) = find_object(trimmed, "advised") {
-            if let Some(x) = find_u64(obj, "cold_bytes_total") { s.advised.cold_bytes_total = x; }
-            if let Some(x) = find_u64(obj, "pageout_bytes_total") { s.advised.pageout_bytes_total = x; }
-            if let Some(x) = find_u64(obj, "cold_bytes_5m") { s.advised.cold_bytes_5m = x; }
-            if let Some(x) = find_u64(obj, "pageout_bytes_5m") { s.advised.pageout_bytes_5m = x; }
-            if let Some(x) = find_i64(obj, "est_net_saved_kb_5m") { s.advised.est_net_saved_kb_5m = x; }
+            if let Some(x) = find_u64(obj, "cold_bytes_total") {
+                s.advised.cold_bytes_total = x;
+            }
+            if let Some(x) = find_u64(obj, "pageout_bytes_total") {
+                s.advised.pageout_bytes_total = x;
+            }
+            if let Some(x) = find_u64(obj, "cold_bytes_5m") {
+                s.advised.cold_bytes_5m = x;
+            }
+            if let Some(x) = find_u64(obj, "pageout_bytes_5m") {
+                s.advised.pageout_bytes_5m = x;
+            }
+            if let Some(x) = find_i64(obj, "est_net_saved_kb_5m") {
+                s.advised.est_net_saved_kb_5m = x;
+            }
         }
         if let Some(obj) = find_object(trimmed, "helper") {
-            if let Some(b) = find_bool(obj, "connected") { s.helper.connected = b; }
-            if let Some(b) = find_bool(obj, "hw_boost") { s.helper.hw_boost = b; }
-            if let Some(x) = find_str(obj, "pp_profile") { s.helper.pp_profile = x; }
-            if let Some(x) = find_u64(obj, "watermark_scale_factor") { s.helper.watermark_scale_factor = x as u32; }
-            if let Some(x) = find_i64(obj, "dma_latency_us") { s.helper.dma_latency_us = x as i32; }
-            if let Some(x) = find_u64(obj, "calls_ok") { s.helper.calls_ok = x; }
-            if let Some(x) = find_u64(obj, "calls_err") { s.helper.calls_err = x; }
-            if let Some(x) = find_str(obj, "last_error") { s.helper.last_error = x; }
+            if let Some(b) = find_bool(obj, "connected") {
+                s.helper.connected = b;
+            }
+            if let Some(b) = find_bool(obj, "hw_boost") {
+                s.helper.hw_boost = b;
+            }
+            if let Some(x) = find_str(obj, "pp_profile") {
+                s.helper.pp_profile = x;
+            }
+            if let Some(x) = find_u64(obj, "watermark_scale_factor") {
+                s.helper.watermark_scale_factor = x as u32;
+            }
+            if let Some(x) = find_i64(obj, "dma_latency_us") {
+                s.helper.dma_latency_us = x as i32;
+            }
+            if let Some(x) = find_u64(obj, "calls_ok") {
+                s.helper.calls_ok = x;
+            }
+            if let Some(x) = find_u64(obj, "calls_err") {
+                s.helper.calls_err = x;
+            }
+            if let Some(x) = find_str(obj, "last_error") {
+                s.helper.last_error = x;
+            }
         }
         if let Some(obj) = find_object(trimmed, "thermal") {
-            if let Some(x) = find_i64(obj, "gpu_edge_c_x10") { s.thermal.gpu_edge_c_x10 = x as i32; }
-            if let Some(x) = find_i64(obj, "gpu_junc_c_x10") { s.thermal.gpu_junc_c_x10 = x as i32; }
-            if let Some(x) = find_i64(obj, "cpu_temp_c_x10") { s.thermal.cpu_temp_c_x10 = x as i32; }
-            if let Some(b) = find_bool(obj, "throttled") { s.thermal.throttled = b; }
+            if let Some(x) = find_i64(obj, "gpu_edge_c_x10") {
+                s.thermal.gpu_edge_c_x10 = x as i32;
+            }
+            if let Some(x) = find_i64(obj, "gpu_junc_c_x10") {
+                s.thermal.gpu_junc_c_x10 = x as i32;
+            }
+            if let Some(x) = find_i64(obj, "cpu_temp_c_x10") {
+                s.thermal.cpu_temp_c_x10 = x as i32;
+            }
+            if let Some(b) = find_bool(obj, "throttled") {
+                s.thermal.throttled = b;
+            }
         }
         if let Some(obj) = find_object(trimmed, "last_action") {
             s.last_action = Some(LastActionSnapshot {
@@ -556,7 +650,11 @@ pub fn parse_shares_7(json: &str) -> Option<[f64; 7]> {
         out[count] = val.clamp(0.0, 1.0);
         count += 1;
     }
-    if count == 7 { Some(out) } else { None }
+    if count == 7 {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 pub fn find_bool(json: &str, key: &str) -> Option<bool> {
@@ -661,13 +759,11 @@ pub fn split_objects(array_slice: &str) -> Vec<&str> {
                 }
                 depth += 1;
             }
-            '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Some(s) = start.take() {
-                            items.push(&array_slice[s..=idx]);
-                        }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        items.push(&array_slice[s..=idx]);
                     }
                 }
             }
@@ -683,11 +779,13 @@ mod tests {
 
     #[test]
     fn roundtrip_snapshot_json() {
-        let mut s = StateSnapshot::default();
-        s.seq = 42;
-        s.mode = "gaming".to_string();
-        s.mem_total_kb = 15_445_000;
-        s.mem_available_kb = 8_100_000;
+        let mut s = StateSnapshot {
+            seq: 42,
+            mode: "gaming".to_string(),
+            mem_total_kb: 15_445_000,
+            mem_available_kb: 8_100_000,
+            ..StateSnapshot::default()
+        };
         s.zram.present = true;
         s.zram.comp_alg = "lzo-rle".to_string();
         s.zram.recomp_alg = "zstd".to_string();
@@ -735,9 +833,11 @@ mod tests {
 
     #[test]
     fn staleness_check() {
-        let mut s = StateSnapshot::default();
-        s.ts_mono_ms = 10_000;
-        s.tick_ms = 1_000;
+        let s = StateSnapshot {
+            ts_mono_ms: 10_000,
+            tick_ms: 1_000,
+            ..StateSnapshot::default()
+        };
         assert!(!s.is_stale(14_000));
         assert!(s.is_stale(16_000));
     }

@@ -21,25 +21,25 @@ This document captures the production systems design developed for **syszen** wh
 
 ---
 
-## Phase 2: Five Big Tech Breakthroughs
+## Phase 2: Five Big Tech Breakthroughs (Implemented in v1.0.0)
 
-### Innovation 1: Counterfactual Canary Difference-in-Differences
-Pair every policy intervention with unaffected control signals (daemon timer jitter canary, whole-system non-target PSI, secondary background scope latency):
+### Innovation 1: Counterfactual Canary Difference-in-Differences ([`src/stutter.rs`](../src/stutter.rs))
+Pair every policy intervention with unaffected control signals (`psi_irq` baseline channel):
 $$\Delta_{\text{causal}} = (\text{target}_{\text{post}} - \text{target}_{\text{pre}}) - (\text{control}_{\text{post}} - \text{control}_{\text{pre}})$$
-When background noise drops across the entire host equally, control-adjusted quality weights prevent false credit assignment in causal policy memory.
+When background noise drops across the entire host equally, control-adjusted quality weights prevent false credit assignment in causal policy memory (`PolicyMemory`).
 
-### Innovation 2: Predictive PSI + MGLRU Refault PID Memory Controller
-Combine memory PSI slope, foreground RSS velocity, `workingset_refault_anon`, ZRAM ratio, and cgroup `memory.events` to forecast reclaim pressure 30–120 seconds ahead and trickle-reclaim cold background pages *before* the game triggers direct reclaim, dynamically halting batch size when refaults spike.
+### Innovation 2: Predictive PSI + MGLRU Refault PD Memory Controller ([`src/policy.rs`](../src/policy.rs))
+Combine memory PSI slope, foreground RSS velocity, `workingset_refault_anon`, ZRAM ratio, and cgroup `memory.events` to forecast reclaim pressure and trickle-reclaim cold background pages *before* the game triggers direct reclaim, immediately halting batches when `workingset_refault_anon > 100 pages/s`.
 
-### Innovation 3: Real-Time Application Workload-Phase State Machine
-Classify the active process's current phase (`loading` -> `menu/idle` -> `gameplay` -> `shader_compile` -> `background_render`) with dwell hysteresis from CPU/IO/DRM utilization slopes:
-- **Loading:** maximize I/O weight & CPU burst.
-- **Gameplay:** lock latency headroom, hold cold background trim.
+### Innovation 3: Real-Time Application Workload-Phase State Machine ([`src/policy.rs`](../src/policy.rs))
+Classify the active process's current phase (`Gameplay`, `Loading`, `ShaderCompile`, `MenuIdle`) with dwell hysteresis from CPU/IO/DRM utilization slopes:
+- **Loading:** maximize I/O weight & CPU burst, halt background trim.
+- **Gameplay:** lock latency headroom and apply causal governors.
 - **Menu / Idle:** gently catch up background ZRAM recompression and clean caches.
 - **Shader compilation:** temporarily protect compiler/shader memory from aggressive trim even when CPU utilization saturates.
 
-### Innovation 4: Core / SMT / IRQ Topology & Hybrid-Core Steering
-Parse `/sys/devices/system/cpu` cache/SMT topology and `/proc/interrupts` NVMe/GPU/NIC IRQ hotspots on Linux (and hybrid Performance/Efficiency Core groupings + CPU Sets on Windows) so managed background scopes and syszen itself step off the active game's hot L3/SMT siblings without brittle hard core-pinning.
+### Innovation 4: Core / SMT / IRQ Topology & Hybrid-Core Steering ([`src/topology.rs`](../src/topology.rs), [`src/cgroup.rs`](../src/cgroup.rs))
+Parse `/sys/devices/system/cpu` cache/SMT/capacity topology (`OnceLock<CpuTopology>`) and `/proc/interrupts` NVMe/GPU/NIC IRQ hotspots on Linux (and hybrid Performance/Efficiency Core groupings on Windows) so managed background scopes (`cpuset.cpus`) step off hot L3/SMT/IRQ CPUs with RAII restore that never clobbers foreign limits.
 
-### Innovation 5: Thermal-Trajectory Horizon Governor
-Track EWMA thermal derivative $dT/dt$ on GPU junction/edge and CPU package sensors to estimate `time_to_throttle_s` (already initialized as telemetry signal in `PolicyEngine::update_thermal_backoff`): when throttling is projected within 45–90 seconds, gradually shed background work and defer ZRAM recompression smoothly before hitting hard thermal frequency cliffs.
+### Innovation 5: Thermal-Trajectory Horizon Governor ([`src/policy.rs`](../src/policy.rs))
+Track EWMA thermal derivative $dT/dt$ on GPU junction/edge and CPU sensors to estimate `time_to_throttle_s`: when throttling is projected within `TTL <= 60s / 30s / 15s`, apply graduated pre-emptive shedding and defer ZRAM recompression smoothly before hitting the hard `83°C` thermal latch.

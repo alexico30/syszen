@@ -266,7 +266,11 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     let r_c = (d_allocstall / 4.0).min(2.0);
     let nonzero_terms = usize::from(r_a > 0.05) + usize::from(r_b > 0.05) + usize::from(r_c > 0.05);
     let raw_reclaim = (r_a + r_b + r_c).clamp(0.0, 3.0);
-    let z1 = if nonzero_terms >= 2 { raw_reclaim } else { raw_reclaim * 0.5 };
+    let z1 = if nonzero_terms >= 2 {
+        raw_reclaim
+    } else {
+        raw_reclaim * 0.5
+    };
 
     // 2: swap_thrash_refault
     let z2 = ((d_refault_anon / 128.0).min(2.0)
@@ -282,7 +286,8 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     };
     let d_gtt_mib = s_delta(cur.gtt_used, prev.gtt_used) as f64 / 1_048_576.0;
     let g_rate = (d_gtt_mib / dt_s).max(0.0);
-    let mut z3 = finite_clamp((occ - 0.85) / 0.10, 0.0, 1.5) * (0.5 + finite_clamp(g_rate / 64.0, 0.0, 1.0));
+    let mut z3 =
+        finite_clamp((occ - 0.85) / 0.10, 0.0, 1.5) * (0.5 + finite_clamp(g_rate / 64.0, 0.0, 1.0));
     if cur.mem_busy_pct > 90.0 && occ > 0.90 {
         z3 += 0.5;
     }
@@ -519,7 +524,13 @@ impl StutterTracker {
             let _ = write!(
                 out,
                 r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
-                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
+                pt.t_mono_ms,
+                pt.stall_ms,
+                pt.runq_ms,
+                pt.mem_full_ms,
+                pt.io_full_ms,
+                pt.vram_pct,
+                pt.confidence
             );
         }
         out.push_str("]}");
@@ -535,20 +546,8 @@ impl StutterTracker {
         now_ms: u64,
     ) {
         self.record_action(scope, now_ms);
-        let pre_stalls: Vec<f64> = self
-            .ring
-            .iter()
-            .rev()
-            .take(3)
-            .map(|p| p.stall_ms)
-            .collect();
-        let pre_ctrls: Vec<f64> = self
-            .ring
-            .iter()
-            .rev()
-            .take(3)
-            .map(|p| p.irq_ms)
-            .collect();
+        let pre_stalls: Vec<f64> = self.ring.iter().rev().take(3).map(|p| p.stall_ms).collect();
+        let pre_ctrls: Vec<f64> = self.ring.iter().rev().take(3).map(|p| p.irq_ms).collect();
         let pre_q: Vec<f64> = self
             .ring
             .iter()
@@ -611,12 +610,20 @@ impl StutterTracker {
 
         let c_lim = 5.0_f64.max(2.0 * pre_ctrl);
         let dc = (post_ctrl - pre_ctrl).clamp(-c_lim, c_lim);
-        let beta_cap = if v.cause == "io_wait_contention" { 0.5 } else { 1.0 };
+        let beta_cap = if v.cause == "io_wait_contention" {
+            0.5
+        } else {
+            1.0
+        };
         let beta = (pre_med / pre_ctrl.max(0.2)).clamp(0.0, beta_cap);
         let dt_raw = post_med - pre_med;
         let did = dt_raw - beta * dc;
 
-        let floor_t = if v.cause == "cpu_runqueue_contention" { 1.0 } else { 0.5 };
+        let floor_t = if v.cause == "cpu_runqueue_contention" {
+            1.0
+        } else {
+            0.5
+        };
         let reward_pct = ((-did) / pre_med.max(5.0) * 100.0).clamp(-100.0, 100.0);
         let improvement_pct = ((pre_med - post_med) / pre_med.max(0.5)) * 100.0;
 
@@ -625,9 +632,14 @@ impl StutterTracker {
         let scale = 1.4826 * ((mad_pre + mad_post) * 0.5) + 0.15 * pre_med.max(floor_t) + 0.1;
         let snr = did.abs() / scale;
         let ctrl_stab = 1.0 / (1.0 + dc.abs() / pre_ctrl.max(0.2));
-        let io_mul = if v.cause == "io_wait_contention" { 0.85 } else { 1.0 };
+        let io_mul = if v.cause == "io_wait_contention" {
+            0.85
+        } else {
+            1.0
+        };
         let q_snr = (0.25 + 0.75 * (snr / (1.0 + snr)) * ctrl_stab) * io_mul;
-        let q_sensor = (median_f64(&v.pre_quality).max(0.35) * median_f64(&v.post_quality).max(0.35)).sqrt();
+        let q_sensor =
+            (median_f64(&v.pre_quality).max(0.35) * median_f64(&v.post_quality).max(0.35)).sqrt();
         let quality = (q_snr * q_sensor).clamp(0.25, 1.0);
 
         let expected_tag = format!("{}:{}", v.action.as_str(), v.scope);
@@ -636,20 +648,14 @@ impl StutterTracker {
                 inc.outcome_pct = Some(improvement_pct);
             }
         } else {
-            if let Some(inc) = self
-                .incidents
-                .iter_mut()
-                .rev()
-                .find(|i| i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none())
-            {
+            if let Some(inc) = self.incidents.iter_mut().rev().find(|i| {
+                i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none()
+            }) {
                 inc.outcome_pct = Some(improvement_pct);
             }
-            if let Some(inc) = self
-                .pending_flush_incidents
-                .iter_mut()
-                .rev()
-                .find(|i| i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none())
-            {
+            if let Some(inc) = self.pending_flush_incidents.iter_mut().rev().find(|i| {
+                i.action_taken.as_deref() == Some(&expected_tag) && i.outcome_pct.is_none()
+            }) {
                 inc.outcome_pct = Some(improvement_pct);
             }
         }
@@ -708,7 +714,11 @@ impl StutterTracker {
                 break;
             }
         }
-        let count = self.action_bucket.iter().filter(|(s, _)| s == scope).count();
+        let count = self
+            .action_bucket
+            .iter()
+            .filter(|(s, _)| s == scope)
+            .count();
         count < 6
     }
 
@@ -946,7 +956,9 @@ mod tests {
             tracker.observe(s, (base + 1) * 250);
         }
         assert!(!tracker.is_verifying());
-        let rb = tracker.take_rollback().expect("worsened stall must roll back");
+        let rb = tracker
+            .take_rollback()
+            .expect("worsened stall must roll back");
         assert_eq!(rb.scope, "bg.scope");
         assert_eq!(rb.action, StutterActionKind::IoClamp);
         assert!(!tracker.can_act("bg.scope", "io_wait_contention", 5_000));
@@ -1038,7 +1050,11 @@ mod tests {
             tracker.observe(s, (base + 1) * 250);
         }
         if let Some(out) = tracker.take_outcome() {
-            assert!(out.reward_pct.abs() < 10.0, "false credit on global quietdown: {}", out.reward_pct);
+            assert!(
+                out.reward_pct.abs() < 10.0,
+                "false credit on global quietdown: {}",
+                out.reward_pct
+            );
         }
     }
 }

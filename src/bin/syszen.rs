@@ -15,10 +15,17 @@ fn print_help() {
         paint(ui.color, "1;36", mark),
         paint(ui.color, "1;37", "sys"),
         paint(ui.color, "1;36", "zen"),
-        paint(ui.color, "2", &format!("v{ver} — autonomous causal latency & memory governor"))
+        paint(
+            ui.color,
+            "2",
+            &format!("v{ver} — autonomous causal latency & memory governor")
+        )
     );
     println!();
-    println!("{}  syszen [command] [args] [flags]", paint(ui.color, "1", "Usage:"));
+    println!(
+        "{}  syszen [command] [args] [flags]",
+        paint(ui.color, "1", "Usage:")
+    );
     println!();
     println!("{}", paint(ui.color, "1;36", "Telemetry & Cockpit"));
     println!("  status              one-shot system + live daemon status (default)");
@@ -74,13 +81,18 @@ fn run() -> i32 {
                 );
                 return 0;
             }
-            "--help" | "-h" => { print_help(); return 0; }
+            "--help" | "-h" => {
+                print_help();
+                return 0;
+            }
             "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "config"
-            | "completions" | "report" | "ui" | "export-html" | "bench" | "clean"
-            | "daemon" | "help" => {
+            | "completions" | "report" | "ui" | "export-html" | "bench" | "clean" | "daemon"
+            | "help" => {
                 if command.is_some() {
-                    if matches!(command.as_deref(), Some("explain" | "config" | "completions" | "export-html"))
-                        && extra_arg.is_none()
+                    if matches!(
+                        command.as_deref(),
+                        Some("explain" | "config" | "completions" | "export-html")
+                    ) && extra_arg.is_none()
                     {
                         extra_arg = Some(arg);
                     } else {
@@ -92,8 +104,10 @@ fn run() -> i32 {
                 }
             }
             other => {
-                if matches!(command.as_deref(), Some("explain" | "config" | "completions" | "export-html"))
-                    && !other.starts_with('-')
+                if matches!(
+                    command.as_deref(),
+                    Some("explain" | "config" | "completions" | "export-html")
+                ) && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
                     extra_arg = Some(arg);

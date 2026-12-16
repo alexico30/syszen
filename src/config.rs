@@ -60,7 +60,7 @@ impl Default for Config {
             low_mem_cold_mb: 0,        // 0 = auto (~34% of total RAM)
             low_mem_pageout_mb: 0,     // 0 = auto (~22% of total RAM)
             pregame_flush_avail_mb: 0, // 0 = auto (~44% of total RAM)
-            gpu_profile: 0,            // 0 = auto/read-only unless configured (1 = 3D_FULL_SCREEN, 4 = VR)
+            gpu_profile: 0, // 0 = auto/read-only unless configured (1 = 3D_FULL_SCREEN, 4 = VR)
             dma_latency_us: 18,
             gaming_watermark_scale: 50,
             enable_madv_cold: true,
@@ -269,7 +269,9 @@ impl Config {
                 _ => warnings.push(format!("{source}:{line_no}: unknown key '{key}'")),
             }
             if bad {
-                warnings.push(format!("{source}:{line_no}: invalid value '{val}' for '{key}'"));
+                warnings.push(format!(
+                    "{source}:{line_no}: invalid value '{val}' for '{key}'"
+                ));
             }
         }
     }
@@ -280,7 +282,10 @@ impl Config {
             if value != 0 {
                 value
             } else {
-                total.saturating_mul(pct).saturating_div(100).clamp(min, max)
+                total
+                    .saturating_mul(pct)
+                    .saturating_div(100)
+                    .clamp(min, max)
             }
         }
         let cold = auto(self.low_mem_cold_mb, 34, 768, 12_288, total);
