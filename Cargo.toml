@@ -1,6 +1,6 @@
 [package]
 name = "syszen"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Zero-dependency Rust autonomous Linux desktop/gaming resource optimizer and diagnostics toolkit"
 repository = "https://github.com/alexico30/syszen"

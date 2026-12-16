@@ -1,82 +1,151 @@
 name: Release
 
+# One public GitHub Release per version. Push the branch marker tags first
+# (mypc-vX.Y.Z, windows-vX.Y.Z), then vX.Y.Z last: this workflow builds the
+# Linux artifact from vX.Y.Z (main), the znver4 artifact from mypc-vX.Y.Z
+# and the Windows artifact from windows-vX.Y.Z, and publishes them together
+# with .github/release-notes/vX.Y.Z.md as the patch notes.
 on:
   push:
     tags:
       - "v*"
-      - "windows-v*"
-      - "mypc-v*"
 
 permissions:
   contents: write
 
 jobs:
-  release-linux:
-    if: ${{ !startsWith(github.ref, 'refs/tags/windows-') }}
+  build-linux:
+    name: Linux x86_64 (main)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check tag matches Cargo version
+        shell: bash
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
-      - name: Build release
+      - name: Build release (portable x86-64)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+        run: cargo build --release --locked
+      - name: Package Linux archive
         shell: bash
         run: |
-          if [[ "${{ github.ref_name }}" != mypc-* ]]; then
-            export RUSTFLAGS="-C target-cpu=x86-64"
-          fi
-          cargo build --release --locked
-      - name: Package Linux release archive
-        shell: bash
-        run: |
-          suffix=x86_64-unknown-linux-gnu
-          if [[ "${{ github.ref_name }}" == mypc-* ]]; then
-            suffix=znver4-unknown-linux-gnu
-          fi
-          mkdir -p dist/syszen-${{ github.ref_name }}
-          cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile dist/syszen-${{ github.ref_name }}/
-          cp -r systemd config assets docs packaging dist/syszen-${{ github.ref_name }}/
-          tar -czf dist/syszen-${{ github.ref_name }}-${suffix}.tar.gz -C dist syszen-${{ github.ref_name }}
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS-linux.txt)
-      - uses: softprops/action-gh-release@v2
+          stage="dist/syszen-${GITHUB_REF_NAME}"
+          mkdir -p "$stage"
+          cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp -r systemd config assets docs packaging "$stage/"
+          tar -czf "dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}"
+      - uses: actions/upload-artifact@v4
         with:
-          draft: true
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS-linux.txt
+          name: linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
-  release-windows:
-    if: ${{ startsWith(github.ref, 'refs/tags/windows-') }}
-    runs-on: windows-latest
+  build-my-pc:
+    name: Linux znver4 (my-pc)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: "mypc-${{ github.ref_name }}"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check tag matches Cargo version
+        shell: bash
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Tests run with a portable target-cpu: the runner is not guaranteed
+      # to execute znver4 code. The shipped binary uses the branch overlay
+      # (.cargo/config.toml, target-cpu=znver4).
+      - name: Run tests (portable CPU target)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+        run: cargo test --all-targets --locked
+      - name: Build release (znver4 overlay)
+        run: cargo build --release --locked
+      - name: Package my-pc archive
+        shell: bash
+        run: |
+          stage="dist/syszen-${GITHUB_REF_NAME}-my-pc"
+          mkdir -p "$stage"
+          cp target/release/syszen target/release/syszen-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp -r systemd config assets docs packaging scripts "$stage/"
+          tar -czf "dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}-my-pc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-pc
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x86_64 (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "windows-${{ github.ref_name }}"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check tag matches Cargo version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          if (-not (Select-String -Path Cargo.toml -Pattern "^version = `\"$version`\"$" -Quiet)) {
+            throw "Cargo.toml version does not match tag ${{ github.ref_name }}"
+          }
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
-      - name: Package Windows release archive
+      - name: Package Windows archive
         shell: pwsh
         run: |
-          $stage = "dist/syszen-${{ github.ref_name }}"
+          $version = "${{ github.ref_name }}"
+          $stage = "dist/syszen-$version-windows"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/release/syszen.exe, README.md, CHANGELOG.md, LICENSE $stage/
-          if (Test-Path README.windows.md) { Copy-Item README.windows.md $stage/ }
-          if (Test-Path packaging/windows) { Copy-Item -Recurse packaging/windows $stage/packaging-windows }
-          if (Test-Path assets) { Copy-Item -Recurse assets $stage/assets }
-          Compress-Archive -Path $stage -DestinationPath "dist/syszen-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
-          $hash = (Get-FileHash "dist/*.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  syszen-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip" | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt
+          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, LICENSE $stage/
+          Copy-Item config/syszen.conf.example "$stage/syszen.conf.example"
+          Copy-Item -Recurse packaging/windows "$stage/packaging-windows"
+          Copy-Item -Recurse assets "$stage/assets"
+          Compress-Archive -Path $stage -DestinationPath "dist/syszen-$version-x86_64-pc-windows-msvc.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-my-pc, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        shell: bash
+        run: |
+          ls -la dist
+          (cd dist && sha256sum syszen-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
-          draft: true
-          generate_release_notes: true
+          name: "syszen ${{ github.ref_name }}"
+          body_path: "source/.github/release-notes/${{ github.ref_name }}.md"
+          draft: false
+          fail_on_unmatched_files: true
           files: |
-            dist/*.zip
-            dist/SHA256SUMS-windows.txt
+            dist/syszen-*.tar.gz
+            dist/syszen-*.zip
+            dist/SHA256SUMS.txt
