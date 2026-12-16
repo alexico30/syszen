@@ -39,6 +39,10 @@ enable_thp_tuning = true
 enable_cgroup_freeze = true
 enable_battery_guard = true
 enable_shader_warmup = true
+# Ready Room: bounded shader-cache warmup on entering Gaming mode
+enable_ready_room = true
+# Janitor: periodic safe cache housekeeping outside Gaming mode
+enable_janitor = true
 enable_notify = true
 enable_topology_steering = true
 

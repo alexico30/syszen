@@ -1,5 +1,7 @@
 use crate::cgroup::{CgroupManager, ClampSource, IoLimits, ScopeCounters, ScopeRole};
-use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem};
+use crate::clean::{
+    clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem, CleanStats,
+};
 use crate::config::Config;
 use crate::metrics::SystemMetrics;
 use crate::procfs::{enrich_proc, list_tids, ProcEntry};
@@ -50,6 +52,7 @@ const LEVEL1_MS: u64 = 60_000;
 const LEVEL2_MS: u64 = 30_000;
 const LEVEL3_MS: u64 = 45_000;
 const CLEAN_MS: u64 = 6 * 60 * 60 * 1_000;
+const READY_ROOM_COOLDOWN_MS: u64 = 10 * 60 * 1_000;
 const ZRAM_MS: u64 = 30 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +238,7 @@ pub struct PolicyEngine {
     last_level2_ms: Option<u64>,
     last_level3_ms: Option<u64>,
     last_clean_ms: Option<u64>,
+    last_ready_room_ms: Option<u64>,
     last_zram_ms: Option<u64>,
     last_zram_recomp_ms: Option<u64>,
     zram_recomp_skip_until_ms: u64,
@@ -338,6 +342,7 @@ impl PolicyEngine {
             last_level2_ms: None,
             last_level3_ms: None,
             last_clean_ms: None,
+            last_ready_room_ms: None,
             last_zram_ms: None,
             last_zram_recomp_ms: None,
             zram_recomp_skip_until_ms: 0,
@@ -1501,17 +1506,46 @@ impl PolicyEngine {
                 let batch = self.cfg.madv_pregame_mb.saturating_mul(MIB);
                 self.run_pageout(procs, batch, 30_000);
                 self.last_level3_ms = Some(self.current_now_ms);
-            } else if self.cfg.enable_shader_warmup && !self.cfg.dry_run {
-                warm_shader_caches(64 * MIB);
             }
+            self.run_ready_room(avail_mb, eff.low_mem_pageout_mb, eff.pregame_flush_avail_mb);
             if !self.cfg.dry_run {
                 self.apply_oomd_avoid_games();
             }
         }
         if old_mode == Mode::Gaming && new_mode != Mode::Gaming {
             self.oomd_avoid_applied.clear();
-            self.clean_all();
-            self.last_clean_ms = Some(self.current_now_ms);
+            let _ = self.clean_all();
+            if self.cfg.enable_janitor {
+                self.last_clean_ms = Some(self.current_now_ms);
+            }
+        }
+    }
+
+    fn run_ready_room(&mut self, avail_mb: u64, pageout_mb: u64, pregame_mb: u64) {
+        if !self.cfg.enable_ready_room || !self.cfg.enable_shader_warmup || self.cfg.dry_run {
+            return;
+        }
+        if self
+            .last_ready_room_ms
+            .is_some_and(|last| self.current_now_ms.saturating_sub(last) < READY_ROOM_COOLDOWN_MS)
+        {
+            return;
+        }
+        let budget = ready_room_budget_bytes(avail_mb, pageout_mb, pregame_mb);
+        if budget == 0 {
+            return;
+        }
+        self.last_ready_room_ms = Some(self.current_now_ms);
+        let warmed = warm_shader_caches(budget);
+        if warmed > 0 {
+            eprintln!("syszen ready-room: warmed {warmed} shader-cache bytes (budget {budget})");
+            self.last_action = Some(LastActionSnapshot {
+                ts_mono_ms: self.current_now_ms,
+                kind: "ready_room".to_string(),
+                target: "shader_caches".to_string(),
+                bytes: warmed,
+                result: "ok".to_string(),
+            });
         }
     }
 
@@ -2618,25 +2652,40 @@ impl PolicyEngine {
     }
 
     fn periodic_clean(&mut self, now_ms: u64) {
+        // Janitor work is deferrable: never compete with a game for I/O.
+        // Leaving the timestamp untouched defers a due run until Desktop.
+        if !self.cfg.enable_janitor || self.mode == Mode::Gaming {
+            return;
+        }
         match self.last_clean_ms {
             None => self.last_clean_ms = Some(now_ms),
             Some(last) if now_ms.saturating_sub(last) >= CLEAN_MS => {
                 self.last_clean_ms = Some(now_ms);
-                self.clean_all();
+                let _ = self.clean_all();
             }
             Some(_) => {}
         }
     }
 
-    fn clean_all(&self) {
+    fn clean_all(&mut self) -> CleanStats {
+        let mut stats = CleanStats::default();
+        if !self.cfg.enable_janitor {
+            return stats;
+        }
         let dry_run = self.cfg.dry_run;
         let max_age_sec = self.cfg.clean_max_age_days.saturating_mul(86_400);
-        let _ = clean_user_tmp_top(current_uid(), max_age_sec.max(3 * 86_400), dry_run);
+        stats.absorb(clean_user_tmp_top(
+            current_uid(),
+            max_age_sec.max(3 * 86_400),
+            dry_run,
+        ));
         let Some(home) = home_dir() else {
-            return;
+            return stats;
         };
         let thumbnails = home.join(".cache").join("thumbnails");
-        let _ = clean_dir_max_bytes(&thumbnails, 128 * MIB, 3 * 86_400, dry_run);
+        if let Ok(s) = clean_dir_max_bytes(&thumbnails, 128 * MIB, 3 * 86_400, dry_run) {
+            stats.absorb(s);
+        }
         for relative in [
             ".cache/yay",
             ".cache/paru",
@@ -2645,24 +2694,67 @@ impl PolicyEngine {
             ".config/Discord/logs",
             ".var/app/com.discordapp.Discord/config/discord/logs",
         ] {
-            let _ = clean_dir_safe(&home.join(relative), max_age_sec, dry_run);
+            if let Ok(s) = clean_dir_safe(&home.join(relative), max_age_sec, dry_run) {
+                stats.absorb(s);
+            }
         }
-        clean_crashpad_dirs(&home, max_age_sec.min(3 * 86_400), dry_run);
+        stats.absorb(clean_crashpad_dirs(
+            &home,
+            max_age_sec.min(3 * 86_400),
+            dry_run,
+        ));
 
         let home_str = home.to_string_lossy();
         let home_free = disk_free_bytes(&home_str)
             .map(|(_, a)| a)
             .unwrap_or(u64::MAX);
         if home_free < 4 * GIB {
-            clean_named_caches(&home.join(".config"), 0, max_age_sec, dry_run);
-            clean_named_caches(&home.join(".cache"), 0, max_age_sec, dry_run);
-            clean_named_caches(&home.join(".var/app"), 0, max_age_sec, dry_run);
+            stats.absorb(clean_named_caches(
+                &home.join(".config"),
+                0,
+                max_age_sec,
+                dry_run,
+            ));
+            stats.absorb(clean_named_caches(
+                &home.join(".cache"),
+                0,
+                max_age_sec,
+                dry_run,
+            ));
+            stats.absorb(clean_named_caches(
+                &home.join(".var/app"),
+                0,
+                max_age_sec,
+                dry_run,
+            ));
         }
         let root = Path::new("/");
         let root_free = disk_free_bytes("/").map(|(_, a)| a).unwrap_or(u64::MAX);
         if root_free < 4 * GIB || (same_filesystem(root, &home) && home_free < 4 * GIB) {
-            let _ = clean_dir_safe(Path::new("/tmp/helium-cache"), max_age_sec, dry_run);
+            if let Ok(s) = clean_dir_safe(Path::new("/tmp/helium-cache"), max_age_sec, dry_run) {
+                stats.absorb(s);
+            }
         }
+        if stats.files_removed > 0 || stats.dirs_removed > 0 || stats.errors > 0 {
+            eprintln!(
+                "syszen janitor: {} files, {} dirs, {} bytes, {} errors (dry_run={dry_run})",
+                stats.files_removed, stats.dirs_removed, stats.bytes_freed, stats.errors
+            );
+            if !dry_run {
+                self.last_action = Some(LastActionSnapshot {
+                    ts_mono_ms: self.current_now_ms,
+                    kind: "janitor".to_string(),
+                    target: "caches".to_string(),
+                    bytes: stats.bytes_freed,
+                    result: if stats.errors == 0 {
+                        "ok".to_string()
+                    } else {
+                        "partial".to_string()
+                    },
+                });
+            }
+        }
+        stats
     }
 
     fn hardware_flags(&self) -> u32 {
@@ -2978,6 +3070,17 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn ready_room_budget_bytes(avail_mb: u64, pageout_mb: u64, pregame_mb: u64) -> u64 {
+    if avail_mb < pageout_mb {
+        // Memory is already scarce: page cache warmup would fight reclaim.
+        0
+    } else if avail_mb < pregame_mb {
+        16 * MIB
+    } else {
+        64 * MIB
+    }
+}
+
 fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
     let Some(home) = home_dir() else {
         return 0;
@@ -2996,11 +3099,22 @@ fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten().take(48) {
+        // Bounded scan, newest first: recent shaders are the ones a game
+        // is about to need, and the cap keeps a huge cache dir cheap.
+        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
+            .flatten()
+            .take(512)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| {
+                let modified = entry.metadata().and_then(|m| m.modified()).ok();
+                (modified, entry.path())
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+        for (_, p) in candidates.into_iter().take(48) {
             if budget_bytes == 0 {
                 break;
             }
-            let p = entry.path();
             let got = fadvise_willneed_path(&p, budget_bytes.min(8 * MIB));
             warmed = warmed.saturating_add(got);
             budget_bytes = budget_bytes.saturating_sub(got);
@@ -3009,10 +3123,11 @@ fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
     warmed
 }
 
-fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) {
+fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) -> CleanStats {
+    let mut stats = CleanStats::default();
     let config = home.join(".config");
     let Ok(entries) = fs::read_dir(config) else {
-        return;
+        return stats;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -3022,13 +3137,17 @@ fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) {
         for leaf in ["reports", "completed"] {
             let crashpad = path.join("Crashpad").join(leaf);
             if crashpad.is_dir() {
-                let _ = clean_dir_safe(&crashpad, max_age_sec, dry_run);
+                if let Ok(s) = clean_dir_safe(&crashpad, max_age_sec, dry_run) {
+                    stats.absorb(s);
+                }
             }
         }
     }
+    stats
 }
 
-fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool) {
+fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool) -> CleanStats {
+    let mut stats = CleanStats::default();
     const CACHE_NAMES: [&str; 6] = [
         "Cache",
         "Code Cache",
@@ -3038,10 +3157,10 @@ fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool)
         "GPUPersistentCache",
     ];
     if depth > 4 {
-        return;
+        return stats;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return stats;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -3053,11 +3172,14 @@ fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool)
         }
         let name = entry.file_name();
         if CACHE_NAMES.iter().any(|cache| name == *cache) {
-            let _ = clean_dir_safe(&path, max_age_sec, dry_run);
+            if let Ok(s) = clean_dir_safe(&path, max_age_sec, dry_run) {
+                stats.absorb(s);
+            }
         } else {
-            clean_named_caches(&path, depth + 1, max_age_sec, dry_run);
+            stats.absorb(clean_named_caches(&path, depth + 1, max_age_sec, dry_run));
         }
     }
+    stats
 }
 
 fn eq_ascii(value: &str, expected: &str) -> bool {

@@ -30,6 +30,8 @@ pub struct Config {
     pub enable_cgroup_freeze: bool,
     pub enable_battery_guard: bool,
     pub enable_shader_warmup: bool,
+    pub enable_ready_room: bool,
+    pub enable_janitor: bool,
     pub enable_topology_steering: bool,
     pub enable_notify: bool,
     pub dry_run: bool,
@@ -76,6 +78,8 @@ impl Default for Config {
             enable_cgroup_freeze: true,
             enable_battery_guard: true,
             enable_shader_warmup: true,
+            enable_ready_room: true,
+            enable_janitor: true,
             enable_topology_steering: true,
             enable_notify: true,
             dry_run: false,
@@ -253,6 +257,14 @@ impl Config {
                     Some(b) => self.enable_shader_warmup = b,
                     None => bad = true,
                 },
+                "enable_ready_room" => match parse_bool(val) {
+                    Some(b) => self.enable_ready_room = b,
+                    None => bad = true,
+                },
+                "enable_janitor" => match parse_bool(val) {
+                    Some(b) => self.enable_janitor = b,
+                    None => bad = true,
+                },
                 "enable_topology_steering" => match parse_bool(val) {
                     Some(b) => self.enable_topology_steering = b,
                     None => bad = true,
@@ -413,6 +425,8 @@ impl Config {
                 "enable_cgroup_freeze = {}\n",
                 "enable_battery_guard = {}\n",
                 "enable_shader_warmup = {}\n",
+                "enable_ready_room = {}\n",
+                "enable_janitor = {}\n",
                 "enable_topology_steering = {}\n",
                 "enable_notify = {}\n",
                 "dry_run = {}\n",
@@ -448,6 +462,8 @@ impl Config {
             self.enable_cgroup_freeze,
             self.enable_battery_guard,
             self.enable_shader_warmup,
+            self.enable_ready_room,
+            self.enable_janitor,
             self.enable_topology_steering,
             self.enable_notify,
             self.dry_run,
@@ -498,6 +514,8 @@ mod tests {
             dma_latency_us = 18
             enable_cgroup_freeze = false
             enable_thp_tuning = false
+            enable_ready_room = false
+            enable_janitor = false
             unknown_key = 123
             gaming_watermark_scale = 9999
             game_whitelist = My Game, foo#bar
@@ -511,6 +529,8 @@ mod tests {
         assert_eq!(cfg.dma_latency_us, 18);
         assert!(!cfg.enable_cgroup_freeze);
         assert!(!cfg.enable_thp_tuning);
+        assert!(!cfg.enable_ready_room);
+        assert!(!cfg.enable_janitor);
         assert_eq!(cfg.gaming_watermark_scale, 50); // untouched on invalid range
         assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
         assert_eq!(cfg.protect_whitelist, ["helium", "discord"]);
