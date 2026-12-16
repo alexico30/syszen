@@ -91,6 +91,19 @@ fn run() -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn reset_sigpipe() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // SIGPIPE = 13, SIG_DFL = 0: avoid panicking when piped into `head` or `grep -q`
+    unsafe {
+        signal(13, 0);
+    }
+}
+
 fn main() {
+    #[cfg(unix)]
+    reset_sigpipe();
     std::process::exit(run());
 }
