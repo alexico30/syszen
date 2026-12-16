@@ -21,7 +21,9 @@ use crate::sys::{
     notify_desktop, now_monotonic_ms, now_unix_secs, pidfd_open, seqpacket_connect,
     seqpacket_recv_fd, seqpacket_send_fd,
 };
-use crate::topology::{cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask, IrqMonitor};
+use crate::topology::{
+    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask, IrqMonitor,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -448,12 +450,22 @@ impl PolicyEngine {
         }
     }
 
-    fn observe_stutter_sample(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+    fn observe_stutter_sample(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+    ) {
         let target = procs
             .iter()
             .filter(|p| is_game_process(p))
             .max_by_key(|p| p.rss_kb)
-            .or_else(|| procs.iter().filter(|p| classify_role(p) != Role::Protected).max_by_key(|p| p.utime_ticks + p.stime_ticks));
+            .or_else(|| {
+                procs
+                    .iter()
+                    .filter(|p| classify_role(p) != Role::Protected)
+                    .max_by_key(|p| p.utime_ticks + p.stime_ticks)
+            });
         let (target_pid, target_name, fg_majflt) = match target {
             Some(p) => (p.pid, p.comm.clone(), p.majflt),
             None => (0, String::new(), 0),
@@ -470,17 +482,25 @@ impl PolicyEngine {
             metrics.vmstat.nr_writeback,
             metrics.vmstat.nr_dirty,
         );
-        let gpu = metrics
-            .gpus
-            .iter()
-            .max_by_key(|g| g.vram_total_b);
-        let (vram_used, vram_total, gtt_used, gpu_busy, edge_c) = gpu.map_or((0, 0, 0, 0.0, 0.0), |g| {
-            (g.vram_used_b, g.vram_total_b, g.gtt_used_b, g.gpu_busy_pct as f64, g.temp_edge_c)
-        });
+        let gpu = metrics.gpus.iter().max_by_key(|g| g.vram_total_b);
+        let (vram_used, vram_total, gtt_used, gpu_busy, edge_c) =
+            gpu.map_or((0, 0, 0, 0.0, 0.0), |g| {
+                (
+                    g.vram_used_b,
+                    g.vram_total_b,
+                    g.gtt_used_b,
+                    g.gpu_busy_pct as f64,
+                    g.temp_edge_c,
+                )
+            });
         let temp_c = metrics.k10temp_c.unwrap_or(0.0).max(edge_c);
         let fg_app_key = {
             let k = normalize_app_key(&target_name);
-            if k.is_empty() { "system".to_string() } else { k }
+            if k.is_empty() {
+                "system".to_string()
+            } else {
+                k
+            }
         };
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
@@ -512,7 +532,11 @@ impl PolicyEngine {
             thermal_throttle_events: u64::from(self.thermal_throttled),
             irq_rate_zscore: 0.0,
             psi_irq_supported: metrics.psi_irq.present,
-            quality: if metrics.psi_mem.present && metrics.psi_cpu.present { 0.95 } else { 0.6 },
+            quality: if metrics.psi_mem.present && metrics.psi_cpu.present {
+                0.95
+            } else {
+                0.6
+            },
         };
         let _shares = self.stutter.observe(sample, now_ms);
         if let Some(out) = self.stutter.take_outcome() {
@@ -553,7 +577,10 @@ impl PolicyEngine {
             return;
         }
         if !self.stutter.is_verifying() && !self.cfg.dry_run {
-            let phase_allows = !matches!(self.workload_phase, WorkloadPhase::Loading | WorkloadPhase::ShaderCompile);
+            let phase_allows = !matches!(
+                self.workload_phase,
+                WorkloadPhase::Loading | WorkloadPhase::ShaderCompile
+            );
             if phase_allows && self.thermal_horizon_tier <= 1 && !self.refault_halt_active() {
                 if let Some(cause_idx) = self.stutter.triggered_cause() {
                     let sh = self.stutter.last_shares.shares;
@@ -572,7 +599,8 @@ impl PolicyEngine {
                             if !p.cgroup.is_empty() {
                                 let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
                                 e.0 = e.0.saturating_add(p.rss_kb);
-                                e.1 = e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
+                                e.1 =
+                                    e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
                             }
                         }
                         if let Some((cg, _)) = self
@@ -587,14 +615,20 @@ impl PolicyEngine {
                                 match cause_idx {
                                     0 => {
                                         let act = StutterActionKind::CpuClamp;
-                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        let dec = self.profiles.policy_decision(
+                                            &fg_app_key,
+                                            cause,
+                                            act.as_str(),
+                                            now_unix,
+                                        );
                                         if dec.allow {
                                             let w = match dec.escalation_level {
                                                 0 => 20,
                                                 1 => 15,
                                                 _ => 10,
                                             };
-                                            if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok() {
+                                            if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok()
+                                            {
                                                 self.stutter.record_action_with_verify(
                                                     &fg_app_key,
                                                     &cg,
@@ -607,7 +641,12 @@ impl PolicyEngine {
                                     }
                                     1 => {
                                         let act = StutterActionKind::DirectReclaim;
-                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        let dec = self.profiles.policy_decision(
+                                            &fg_app_key,
+                                            cause,
+                                            act.as_str(),
+                                            now_unix,
+                                        );
                                         if dec.allow {
                                             let mb = match dec.escalation_level {
                                                 0 => 64,
@@ -626,7 +665,12 @@ impl PolicyEngine {
                                     }
                                     4 => {
                                         let act = StutterActionKind::IoClamp;
-                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        let dec = self.profiles.policy_decision(
+                                            &fg_app_key,
+                                            cause,
+                                            act.as_str(),
+                                            now_unix,
+                                        );
                                         if dec.allow {
                                             let w = match dec.escalation_level {
                                                 0 => 40,
@@ -664,7 +708,12 @@ impl PolicyEngine {
             .iter()
             .filter(|p| is_game_process(p))
             .max_by_key(|p| p.rss_kb)
-            .or_else(|| procs.iter().filter(|p| classify_role(p) == Role::Game || self.mode == Mode::Build).max_by_key(|p| p.utime_ticks + p.stime_ticks));
+            .or_else(|| {
+                procs
+                    .iter()
+                    .filter(|p| classify_role(p) == Role::Game || self.mode == Mode::Build)
+                    .max_by_key(|p| p.utime_ticks + p.stime_ticks)
+            });
         let (fg_pid, fg_ticks, fg_rss) = fg.map_or((0, 0, 0), |p| {
             (p.pid, p.utime_ticks.saturating_add(p.stime_ticks), p.rss_kb)
         });
@@ -675,7 +724,8 @@ impl PolicyEngine {
             .map(|g| g.gpu_busy_pct.max(0) as f64)
             .fold(0.0f64, f64::max);
 
-        if let Some((prev_ms, prev_rd, prev_maj, prev_pid, prev_ticks, prev_rss)) = self.phase_prev {
+        if let Some((prev_ms, prev_rd, prev_maj, prev_pid, prev_ticks, prev_rss)) = self.phase_prev
+        {
             let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
             if dt_s >= 0.25 {
                 let alpha = (dt_s / (2.0 + dt_s)).clamp(0.05, 0.7);
@@ -693,25 +743,50 @@ impl PolicyEngine {
                 self.ewma_rss_v_mb_s += (rss_v - self.ewma_rss_v_mb_s) * alpha;
                 self.ewma_cpu_cores += (cpu_cores - self.ewma_cpu_cores) * alpha;
                 self.ewma_majflt_s += (maj_s - self.ewma_majflt_s) * alpha;
-                self.phase_prev = Some((now_ms, nvme_rd, metrics.vmstat.pgmajfault, fg_pid, fg_ticks, fg_rss));
+                self.phase_prev = Some((
+                    now_ms,
+                    nvme_rd,
+                    metrics.vmstat.pgmajfault,
+                    fg_pid,
+                    fg_ticks,
+                    fg_rss,
+                ));
             }
         } else {
-            self.phase_prev = Some((now_ms, nvme_rd, metrics.vmstat.pgmajfault, fg_pid, fg_ticks, fg_rss));
-            self.workload_phase = if self.mode == Mode::Build { WorkloadPhase::ShaderCompile } else { WorkloadPhase::Gameplay };
+            self.phase_prev = Some((
+                now_ms,
+                nvme_rd,
+                metrics.vmstat.pgmajfault,
+                fg_pid,
+                fg_ticks,
+                fg_rss,
+            ));
+            self.workload_phase = if self.mode == Mode::Build {
+                WorkloadPhase::ShaderCompile
+            } else {
+                WorkloadPhase::Gameplay
+            };
             self.phase_since_ms = now_ms;
             return;
         }
 
         let phys = cached_topology().physical_cores.max(2) as f64;
-        let loading_cond = (self.ewma_read_mb_s >= 20.0 || (self.ewma_read_mb_s >= 8.0 && self.ewma_majflt_s >= 50.0))
+        let loading_cond = (self.ewma_read_mb_s >= 20.0
+            || (self.ewma_read_mb_s >= 8.0 && self.ewma_majflt_s >= 50.0))
             && self.ewma_gpu_busy <= 70.0
             && (self.ewma_rss_v_mb_s >= 5.0 || self.ewma_majflt_s >= 20.0)
-            && !(self.workload_phase == WorkloadPhase::Gameplay && self.ewma_gpu_busy >= 80.0 && self.ewma_read_mb_s < 50.0);
+            && !(self.workload_phase == WorkloadPhase::Gameplay
+                && self.ewma_gpu_busy >= 80.0
+                && self.ewma_read_mb_s < 50.0);
         let shader_thresh = 3.5_f64.max(0.55 * phys);
         let shader_cond = self.mode == Mode::Build
-            || (self.ewma_cpu_cores >= shader_thresh && self.ewma_gpu_busy <= 40.0 && self.ewma_read_mb_s <= 10.0 && self.ewma_majflt_s < 20.0);
+            || (self.ewma_cpu_cores >= shader_thresh
+                && self.ewma_gpu_busy <= 40.0
+                && self.ewma_read_mb_s <= 10.0
+                && self.ewma_majflt_s < 20.0);
         let gameplay_cond = self.mode == Mode::Gaming
-            && (self.ewma_gpu_busy >= 65.0 || (self.ewma_gpu_busy >= 55.0 && self.ewma_cpu_cores >= 1.5))
+            && (self.ewma_gpu_busy >= 65.0
+                || (self.ewma_gpu_busy >= 55.0 && self.ewma_cpu_cores >= 1.5))
             && self.ewma_rss_v_mb_s.abs() < 20.0
             && self.ewma_majflt_s < 30.0;
         let menu_cond = self.mode == Mode::Gaming
@@ -737,7 +812,9 @@ impl PolicyEngine {
             self.phase_cand = None;
             return;
         }
-        let fast_loading = cand == WorkloadPhase::Loading && self.ewma_read_mb_s >= 100.0 && self.ewma_gpu_busy < 50.0;
+        let fast_loading = cand == WorkloadPhase::Loading
+            && self.ewma_read_mb_s >= 100.0
+            && self.ewma_gpu_busy < 50.0;
         let fast_resume = self.workload_phase == WorkloadPhase::MenuIdle
             && cand == WorkloadPhase::Gameplay
             && (self.ewma_cpu_cores > 1.5 || self.ewma_gpu_busy > 70.0);
@@ -771,12 +848,23 @@ impl PolicyEngine {
                     self.phase_cand = None;
                     self.stutter.bump_epoch();
                     if !self.cfg.dry_run && prev_ph != cand {
-                        let io_w = if cand == WorkloadPhase::Loading { 800 } else { 500 };
+                        let io_w = if cand == WorkloadPhase::Loading {
+                            800
+                        } else {
+                            500
+                        };
                         for (cg, r) in &self.active_roles {
                             if *r == Role::Game {
                                 let _ = self.cgroup_mgr.set_io_weight(cg, Some(io_w));
-                            } else if *r == Role::Background && self.thermal_horizon_tier == 0 && self.mode == Mode::Gaming {
-                                let bg_w = if cand == WorkloadPhase::MenuIdle { 40 } else { 20 };
+                            } else if *r == Role::Background
+                                && self.thermal_horizon_tier == 0
+                                && self.mode == Mode::Gaming
+                            {
+                                let bg_w = if cand == WorkloadPhase::MenuIdle {
+                                    40
+                                } else {
+                                    20
+                                };
                                 let _ = self.cgroup_mgr.set_cpu_weight(cg, Some(bg_w));
                             }
                         }
@@ -787,12 +875,18 @@ impl PolicyEngine {
         }
     }
 
-    fn update_refault_halt_and_predictive(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+    fn update_refault_halt_and_predictive(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+    ) {
         // 1. Track refault rate (pages/sec) for Refault Halt safety latch
         if let Some((p_ms, p_rf)) = self.refault_prev_rate {
             let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
             if dt_s >= 0.4 {
-                let rate = metrics.vmstat.workingset_refault_anon.saturating_sub(p_rf) as f64 / dt_s;
+                let rate =
+                    metrics.vmstat.workingset_refault_anon.saturating_sub(p_rf) as f64 / dt_s;
                 self.refault_prev_rate = Some((now_ms, metrics.vmstat.workingset_refault_anon));
                 if rate > 100.0 {
                     self.refault_cool_since_ms = None;
@@ -806,7 +900,10 @@ impl PolicyEngine {
                     }
                 } else {
                     self.refault_hot_since_ms = None;
-                    if now_ms >= self.refault_halt_until_ms && rate < 25.0 && self.refault_cool_since_ms.is_some() {
+                    if now_ms >= self.refault_halt_until_ms
+                        && rate < 25.0
+                        && self.refault_cool_since_ms.is_some()
+                    {
                         if let Some(cs) = self.refault_cool_since_ms {
                             if now_ms.saturating_sub(cs) >= 5_000 {
                                 self.refault_cool_since_ms = None;
@@ -825,7 +922,8 @@ impl PolicyEngine {
         if let Some((p_ms, p_us)) = self.pred_prev_psi {
             let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
             if dt_s >= 0.4 {
-                let rate_ms_s = (metrics.psi_mem.full_total_us.saturating_sub(p_us) as f64 / 1000.0) / dt_s;
+                let rate_ms_s =
+                    (metrics.psi_mem.full_total_us.saturating_sub(p_us) as f64 / 1000.0) / dt_s;
                 let a = (dt_s / (2.0 + dt_s)).clamp(0.05, 0.7);
                 let prev_e = self.pred_psi_ewma;
                 self.pred_psi_ewma += (rate_ms_s - self.pred_psi_ewma) * a;
@@ -854,8 +952,12 @@ impl PolicyEngine {
             || (self.on_battery && self.cfg.enable_battery_guard)
             || self.stutter.is_verifying()
             || now_ms.saturating_sub(self.pred_last_trim_ms) < 10_000
-            || self.last_level2_ms.is_some_and(|t| now_ms.saturating_sub(t) < 10_000)
-            || self.last_level3_ms.is_some_and(|t| now_ms.saturating_sub(t) < 10_000);
+            || self
+                .last_level2_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < 10_000)
+            || self
+                .last_level3_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < 10_000);
         if gated_off {
             return;
         }
@@ -888,18 +990,27 @@ impl PolicyEngine {
     }
 
     fn read_fg_hot_cpumask(procs: &[ProcEntry]) -> u128 {
-        let Some(fg) = procs.iter().filter(|p| classify_role(p) == Role::Game).max_by_key(|p| p.rss_kb) else {
+        let Some(fg) = procs
+            .iter()
+            .filter(|p| classify_role(p) == Role::Game)
+            .max_by_key(|p| p.rss_kb)
+        else {
             return 0;
         };
         let mut path = PathBuf::from(format!("/proc/{}/task", fg.pid));
-        let Ok(rd) = fs::read_dir(&path) else { return 0 };
+        let Ok(rd) = fs::read_dir(&path) else {
+            return 0;
+        };
         let mut mask = 0u128;
         let mut buf = String::with_capacity(256);
         for entry in rd.flatten().take(24) {
             path.push(entry.file_name());
             path.push("stat");
             buf.clear();
-            if fs::File::open(&path).and_then(|mut f| std::io::Read::read_to_string(&mut f, &mut buf)).is_ok() {
+            if fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read_to_string(&mut f, &mut buf))
+                .is_ok()
+            {
                 if let Some(rp) = buf.rfind(')') {
                     if let Some(after) = buf.get(rp + 2..) {
                         if let Some(cpu_tok) = after.split_ascii_whitespace().nth(36) {
@@ -940,7 +1051,11 @@ impl PolicyEngine {
         let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
         let fg_hot = Self::read_fg_hot_cpumask(procs);
 
-        let bg_sample = self.active_roles.iter().find(|(_, r)| matches!(r, Role::Background | Role::Indexer)).map(|(c, _)| c.clone());
+        let bg_sample = self
+            .active_roles
+            .iter()
+            .find(|(_, r)| matches!(r, Role::Background | Role::Indexer))
+            .map(|(c, _)| c.clone());
         let Some(sample_cg) = bg_sample else { return };
         let eff_mask = self
             .cgroup_mgr
@@ -958,10 +1073,13 @@ impl PolicyEngine {
         self.active_bg_cpuset = mask_str.clone();
         self.topo_steered_scopes.clear();
         for (cg, role) in self.active_roles.clone() {
-            if matches!(role, Role::Background | Role::Indexer) {
-                if self.cgroup_mgr.set_cpuset_cpus(&cg, Some(&mask_str)).is_ok() {
-                    self.topo_steered_scopes.push(cg);
-                }
+            if matches!(role, Role::Background | Role::Indexer)
+                && self
+                    .cgroup_mgr
+                    .set_cpuset_cpus(&cg, Some(&mask_str))
+                    .is_ok()
+            {
+                self.topo_steered_scopes.push(cg);
             }
         }
     }
@@ -1145,7 +1263,7 @@ impl PolicyEngine {
             let role = classify_role(proc_entry);
             let replace = by_cgroup
                 .get(&proc_entry.cgroup)
-                .map_or(true, |old| role.priority() > old.priority());
+                .is_none_or(|old| role.priority() > old.priority());
             if replace {
                 by_cgroup.insert(proc_entry.cgroup.clone(), role);
             }
@@ -1162,7 +1280,8 @@ impl PolicyEngine {
         for (cgroup, role) in by_cgroup {
             let game_low = if role == Role::Game {
                 let key = normalize_app_key(&cgroup);
-                self.profiles.recommended_game_low_bytes(&key, total_ram_bytes)
+                self.profiles
+                    .recommended_game_low_bytes(&key, total_ram_bytes)
             } else {
                 None
             };
@@ -1194,9 +1313,7 @@ impl PolicyEngine {
                     comm: proc_entry.comm.clone(),
                     cgroup: proc_entry.cgroup.clone(),
                     role: classify_role(proc_entry),
-                    private_pss_kb: proc_entry
-                        .pss_kb
-                        .saturating_sub(proc_entry.swap_pss_kb),
+                    private_pss_kb: proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb),
                     idle_ms,
                 }
             })
@@ -1227,11 +1344,12 @@ impl PolicyEngine {
                 self.last_level2_ms = Some(now_ms);
                 self.run_level2(now_ms, procs);
             }
-        } else if self.mode == Mode::Desktop && avail_mb < (self.last_total_mb / 2).max(eff.low_mem_cold_mb) {
-            if due(self.last_level1_ms, now_ms, LEVEL1_MS) {
-                self.last_level1_ms = Some(now_ms);
-                self.run_level1(now_ms, procs);
-            }
+        } else if self.mode == Mode::Desktop
+            && avail_mb < (self.last_total_mb / 2).max(eff.low_mem_cold_mb)
+            && due(self.last_level1_ms, now_ms, LEVEL1_MS)
+        {
+            self.last_level1_ms = Some(now_ms);
+            self.run_level1(now_ms, procs);
         }
     }
 
@@ -1240,12 +1358,10 @@ impl PolicyEngine {
             .candidates(now_ms, procs)
             .into_iter()
             .filter(|c| {
-                c.role == Role::Background
-                    && c.idle_ms >= 120_000
-                    && c.private_pss_kb >= 256 * 1024
+                c.role == Role::Background && c.idle_ms >= 120_000 && c.private_pss_kb >= 256 * 1024
             })
             .collect();
-        candidates.sort_by(|a, b| b.private_pss_kb.cmp(&a.private_pss_kb));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.private_pss_kb));
         let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
         let mut reclaimed: HashSet<String> = HashSet::new();
         for candidate in candidates {
@@ -1274,12 +1390,10 @@ impl PolicyEngine {
         let mut candidates: Vec<Candidate> = all
             .into_iter()
             .filter(|c| {
-                c.role == Role::Background
-                    && c.idle_ms >= 60_000
-                    && c.private_pss_kb >= 128 * 1024
+                c.role == Role::Background && c.idle_ms >= 60_000 && c.private_pss_kb >= 128 * 1024
             })
             .collect();
-        candidates.sort_by(|a, b| b.score().cmp(&a.score()));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
         let per_proc = self.scaled_batch_bytes(self.cfg.madv_batch_mb);
         let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
         let mut reclaimed: HashSet<String> = HashSet::new();
@@ -1320,14 +1434,16 @@ impl PolicyEngine {
                 c.role == Role::Background
                     && c.idle_ms >= min_idle_ms
                     && c.private_pss_kb >= 128 * 1024
-                    && !self.profiles.is_pageout_sensitive(&normalize_app_key(if c.cgroup.is_empty() {
-                        &c.comm
-                    } else {
-                        &c.cgroup
-                    }))
+                    && !self.profiles.is_pageout_sensitive(&normalize_app_key(
+                        if c.cgroup.is_empty() {
+                            &c.comm
+                        } else {
+                            &c.cgroup
+                        },
+                    ))
             })
             .collect();
-        candidates.sort_by(|a, b| b.score().cmp(&a.score()));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
         let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
         for candidate in candidates {
             if budget == 0 {
@@ -1389,7 +1505,9 @@ impl PolicyEngine {
                 (f, init, 0)
             };
             let _ = last_ms;
-            let target = (cur.saturating_mul(9) / 10).max(floor).clamp(256 * MIB, 4 * GIB);
+            let target = (cur.saturating_mul(9) / 10)
+                .max(floor)
+                .clamp(256 * MIB, 4 * GIB);
             if self
                 .cgroup_mgr
                 .set_memory_high(&cgroup, Some(target))
@@ -1407,8 +1525,8 @@ impl PolicyEngine {
             return;
         }
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
-        let good = avail_mb >= eff.low_mem_cold_mb.saturating_add(1024)
-            && metrics.psi_mem.some10 < 1.0;
+        let good =
+            avail_mb >= eff.low_mem_cold_mb.saturating_add(1024) && metrics.psi_mem.some10 < 1.0;
         if !good {
             self.unclamp_good_since_ms = None;
             return;
@@ -1545,19 +1663,26 @@ impl PolicyEngine {
             }
         };
         let headroom_c = (83.0 - peak_temp).max(0.0);
-        self.thermal_time_to_limit_s = if self.thermal_slope_c_s > 0.02 && headroom_c > 0.0 && headroom_c <= 15.0 {
-            let t = (headroom_c / self.thermal_slope_c_s).round();
-            if t <= 180.0 { Some(t as u32) } else { None }
-        } else {
-            None
-        };
+        self.thermal_time_to_limit_s =
+            if self.thermal_slope_c_s > 0.02 && headroom_c > 0.0 && headroom_c <= 15.0 {
+                let t = (headroom_c / self.thermal_slope_c_s).round();
+                if t <= 180.0 {
+                    Some(t as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
         let prev_tier = self.thermal_horizon_tier;
         if let Some(ttl) = self.thermal_time_to_limit_s {
             if ttl <= 15 || peak_temp >= 81.0 {
                 self.thermal_horizon_tier = 3;
                 self.thermal_cool_exit_since_ms = None;
-            } else if ttl <= 30 && (self.thermal_horizon_tier >= 1 || (peak_temp >= 74.0 && anchor_rose)) {
+            } else if ttl <= 30
+                && (self.thermal_horizon_tier >= 1 || (peak_temp >= 74.0 && anchor_rose))
+            {
                 self.thermal_horizon_tier = 2;
                 self.thermal_cool_exit_since_ms = None;
             } else if ttl <= 60 && peak_temp >= 74.0 && anchor_rose {
@@ -1681,7 +1806,10 @@ impl PolicyEngine {
             }
         }
         if let (Some(old), Some(cur)) = (self.telemetry_ring.front(), self.telemetry_ring.back()) {
-            let advised_5m = cur.1.saturating_sub(old.1).saturating_add(cur.2.saturating_sub(old.2));
+            let advised_5m = cur
+                .1
+                .saturating_sub(old.1)
+                .saturating_add(cur.2.saturating_sub(old.2));
             let refault_pages_5m = cur.3.saturating_sub(old.3);
             let refault_bytes_5m = refault_pages_5m.saturating_mul(4096);
             self.refault_per_gib_x1000 = if advised_5m >= MIB {
@@ -1741,7 +1869,10 @@ impl PolicyEngine {
         if self.cfg.enable_zram_recompress
             && self.thermal_horizon_tier < 2
             && !self.thermal_throttled
-            && !matches!(self.workload_phase, WorkloadPhase::Gameplay | WorkloadPhase::Loading)
+            && !matches!(
+                self.workload_phase,
+                WorkloadPhase::Gameplay | WorkloadPhase::Loading
+            )
             && !metrics.zram.recomp_algorithm.is_empty()
             && metrics.zram.orig_data_size >= 32 * MIB
             && now_ms >= self.zram_recomp_skip_until_ms
@@ -1755,8 +1886,9 @@ impl PolicyEngine {
                 None,
                 "zram0",
             );
-            self.zram_recompressed_saved_bytes_total =
-                self.zram_recompressed_saved_bytes_total.saturating_add(saved);
+            self.zram_recompressed_saved_bytes_total = self
+                .zram_recompressed_saved_bytes_total
+                .saturating_add(saved);
             // If saving was < 2% of original data, back off automatic recompress for 2 hours
             if saved.saturating_mul(50) < metrics.zram.orig_data_size {
                 self.zram_recomp_skip_until_ms = now_ms.saturating_add(2 * 60 * 60 * 1_000);
@@ -1797,7 +1929,9 @@ impl PolicyEngine {
         clean_crashpad_dirs(&home, max_age_sec.min(3 * 86_400), dry_run);
 
         let home_str = home.to_string_lossy();
-        let home_free = disk_free_bytes(&home_str).map(|(_, a)| a).unwrap_or(u64::MAX);
+        let home_free = disk_free_bytes(&home_str)
+            .map(|(_, a)| a)
+            .unwrap_or(u64::MAX);
         if home_free < 4 * GIB {
             clean_named_caches(&home.join(".config"), 0, max_age_sec, dry_run);
             clean_named_caches(&home.join(".cache"), 0, max_age_sec, dry_run);
@@ -1806,11 +1940,7 @@ impl PolicyEngine {
         let root = Path::new("/");
         let root_free = disk_free_bytes("/").map(|(_, a)| a).unwrap_or(u64::MAX);
         if root_free < 4 * GIB || (same_filesystem(root, &home) && home_free < 4 * GIB) {
-            let _ = clean_dir_safe(
-                Path::new("/tmp/helium-cache"),
-                max_age_sec,
-                dry_run,
-            );
+            let _ = clean_dir_safe(Path::new("/tmp/helium-cache"), max_age_sec, dry_run);
         }
     }
 
@@ -1820,7 +1950,11 @@ impl PolicyEngine {
         if self.cfg.enable_epp && !battery_guard {
             flags |= HW_FLAG_EPP_PERF;
         }
-        if self.cfg.enable_gpu_boost && self.cfg.gpu_profile > 0 && !self.thermal_throttled && !battery_guard {
+        if self.cfg.enable_gpu_boost
+            && self.cfg.gpu_profile > 0
+            && !self.thermal_throttled
+            && !battery_guard
+        {
             flags |= HW_FLAG_GPU_BOOST;
         }
         if self.cfg.enable_dma_latency {
@@ -1839,7 +1973,13 @@ impl PolicyEngine {
             };
             if self.oomd_avoid_applied.insert(unit.to_string()) {
                 if let Ok(mut child) = std::process::Command::new("systemctl")
-                    .args(["--user", "set-property", "--runtime", unit, "ManagedOOMPreference=avoid"])
+                    .args([
+                        "--user",
+                        "set-property",
+                        "--runtime",
+                        unit,
+                        "ManagedOOMPreference=avoid",
+                    ])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
@@ -1870,7 +2010,8 @@ impl PolicyEngine {
     }
 
     fn send_helper(&mut self, request: HelperRequest, pid: Option<i32>) -> bool {
-        self.send_helper_resp(request, pid, "system").is_some_and(|r| r.status == 0)
+        self.send_helper_resp(request, pid, "system")
+            .is_some_and(|r| r.status == 0)
     }
 
     fn send_helper_bytes(&mut self, request: HelperRequest, pid: Option<i32>, target: &str) -> u64 {
@@ -1879,7 +2020,12 @@ impl PolicyEngine {
             .map_or(0, |r| r.bytes)
     }
 
-    fn send_helper_resp(&mut self, request: HelperRequest, pid: Option<i32>, target: &str) -> Option<HelperResponse> {
+    fn send_helper_resp(
+        &mut self,
+        request: HelperRequest,
+        pid: Option<i32>,
+        target: &str,
+    ) -> Option<HelperResponse> {
         if self.cfg.dry_run || self.current_now_ms < self.helper_backoff_until_ms {
             return None;
         }
@@ -1955,26 +2101,24 @@ impl PolicyEngine {
         let orig_kb = metrics.zram.orig_data_size / 1024;
         let compr_kb = metrics.zram.compr_data_size / 1024;
         let mem_used_kb = metrics.zram.mem_used_total / 1024;
-        let ratio_x1000 = if metrics.zram.compr_data_size > 0 {
-            metrics
-                .zram
-                .orig_data_size
-                .saturating_mul(1000)
-                / metrics.zram.compr_data_size
+        let ratio_x1000 = metrics
+            .zram
+            .orig_data_size
+            .saturating_mul(1000)
+            .checked_div(metrics.zram.compr_data_size)
+            .unwrap_or(1000);
+        let (cold_5m, pageout_5m, est_net_5m) = if let (Some(old), Some(cur)) =
+            (self.telemetry_ring.front(), self.telemetry_ring.back())
+        {
+            let c5 = cur.1.saturating_sub(old.1);
+            let p5 = cur.2.saturating_sub(old.2);
+            let refault_kb = cur.3.saturating_sub(old.3).saturating_mul(4) as i64;
+            let dzram_kb = cur.4 as i64 - old.4 as i64;
+            let net = (p5 / 1024) as i64 - refault_kb - dzram_kb.max(0);
+            (c5, p5, net)
         } else {
-            1000
+            (0, 0, 0)
         };
-        let (cold_5m, pageout_5m, est_net_5m) =
-            if let (Some(old), Some(cur)) = (self.telemetry_ring.front(), self.telemetry_ring.back()) {
-                let c5 = cur.1.saturating_sub(old.1);
-                let p5 = cur.2.saturating_sub(old.2);
-                let refault_kb = cur.3.saturating_sub(old.3).saturating_mul(4) as i64;
-                let dzram_kb = cur.4 as i64 - old.4 as i64;
-                let net = (p5 / 1024) as i64 - refault_kb - dzram_kb.max(0);
-                (c5, p5, net)
-            } else {
-                (0, 0, 0)
-            };
         let refault_health = if self.refault_per_gib_x1000 > 80 {
             "stop_pageout"
         } else if self.refault_per_gib_x1000 >= 20 {
@@ -1999,7 +2143,7 @@ impl PolicyEngine {
                     .read_scope_snapshot(rel, kind, boosted, clamped)
             })
             .collect();
-        scopes.sort_by(|a, b| b.memory_current_kb.cmp(&a.memory_current_kb));
+        scopes.sort_by_key(|a| std::cmp::Reverse(a.memory_current_kb));
         scopes.truncate(12);
 
         let pp_profile = metrics
@@ -2013,8 +2157,16 @@ impl PolicyEngine {
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        let gpu_edge = metrics.gpus.iter().map(|g| g.temp_edge_c).fold(0.0f64, f64::max);
-        let gpu_junc = metrics.gpus.iter().map(|g| g.temp_junc_c).fold(0.0f64, f64::max);
+        let gpu_edge = metrics
+            .gpus
+            .iter()
+            .map(|g| g.temp_edge_c)
+            .fold(0.0f64, f64::max);
+        let gpu_junc = metrics
+            .gpus
+            .iter()
+            .map(|g| g.temp_junc_c)
+            .fold(0.0f64, f64::max);
         let cpu_temp = metrics.k10temp_c.unwrap_or(0.0);
 
         StateSnapshot {
@@ -2064,7 +2216,11 @@ impl PolicyEngine {
                 hw_boost: self.hardware_applied,
                 pp_profile,
                 watermark_scale_factor: watermark,
-                dma_latency_us: if self.hardware_applied { self.cfg.dma_latency_us } else { -1 },
+                dma_latency_us: if self.hardware_applied {
+                    self.cfg.dma_latency_us
+                } else {
+                    -1
+                },
                 calls_ok: self.helper_calls_ok,
                 calls_err: self.helper_calls_err,
                 last_error: self.helper_last_error.clone(),
@@ -2089,7 +2245,7 @@ impl Drop for PolicyEngine {
 }
 
 fn due(last: Option<u64>, now_ms: u64, interval_ms: u64) -> bool {
-    last.map_or(true, |value| now_ms.saturating_sub(value) >= interval_ms)
+    last.is_none_or(|value| now_ms.saturating_sub(value) >= interval_ms)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -2189,10 +2345,7 @@ fn is_game_process(proc_entry: &ProcEntry) -> bool {
     let exe = lower(&proc_entry.exe);
     let cmdline = lower(&proc_entry.cmdline);
     let cgroup = lower(&proc_entry.cgroup);
-    if comm.contains("steamwebhelper")
-        || exe.contains("steamwebhelper")
-        || comm == "gamemoded"
-    {
+    if comm.contains("steamwebhelper") || exe.contains("steamwebhelper") || comm == "gamemoded" {
         return false;
     }
     let steam_wrapper = comm == "steam"
@@ -2217,7 +2370,10 @@ fn is_game_process(proc_entry: &ProcEntry) -> bool {
         "heroic",
         "retroarch",
     ];
-    if GAME_COMMS.iter().any(|name| comm == *name || comm.contains(name)) {
+    if GAME_COMMS
+        .iter()
+        .any(|name| comm == *name || comm.contains(name))
+    {
         return true;
     }
     if comm == "sober" || exe.contains("sober") {
@@ -2307,22 +2463,8 @@ fn classify_role(proc_entry: &ProcEntry) -> Role {
 
 fn is_build_load(procs: &[ProcEntry]) -> bool {
     const BUILD_COMMS: [&str; 16] = [
-        "cargo",
-        "rustc",
-        "cc1",
-        "cc1plus",
-        "clang",
-        "clang++",
-        "gcc",
-        "g++",
-        "ld",
-        "ld.lld",
-        "mold",
-        "ninja",
-        "make",
-        "cmake",
-        "go",
-        "javac",
+        "cargo", "rustc", "cc1", "cc1plus", "clang", "clang++", "gcc", "g++", "ld", "ld.lld",
+        "mold", "ninja", "make", "cmake", "go", "javac",
     ];
     let count = procs
         .iter()
@@ -2337,15 +2479,7 @@ fn is_build_load(procs: &[ProcEntry]) -> bool {
 fn is_browser(comm: &str) -> bool {
     let comm = lower(comm);
     [
-        "helium",
-        "waterfox",
-        "firefox",
-        "chromium",
-        "chrome",
-        "brave",
-        "vivaldi",
-        "opera",
-        "zen",
+        "helium", "waterfox", "firefox", "chromium", "chrome", "brave", "vivaldi", "opera", "zen",
     ]
     .iter()
     .any(|name| comm.contains(name))
@@ -2368,9 +2502,15 @@ fn is_electron_or_chat(comm: &str) -> bool {
 
 fn is_bloated_background(comm: &str) -> bool {
     let comm = lower(comm);
-    ["helium", "waterfox", "discord", "steamwebhelper", "antigravity"]
-        .iter()
-        .any(|name| comm.contains(name))
+    [
+        "helium",
+        "waterfox",
+        "discord",
+        "steamwebhelper",
+        "antigravity",
+    ]
+    .iter()
+    .any(|name| comm.contains(name))
 }
 
 fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {
@@ -2382,9 +2522,7 @@ fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {
     }
     if is_browser(&candidate.comm) && candidate.private_pss_kb > 700 * 1024 {
         Some(600)
-    } else if is_electron_or_chat(&candidate.comm)
-        && candidate.private_pss_kb > 400 * 1024
-    {
+    } else if is_electron_or_chat(&candidate.comm) && candidate.private_pss_kb > 400 * 1024 {
         Some(400)
     } else {
         None
@@ -2396,25 +2534,26 @@ mod tests {
     use super::*;
 
     fn test_cfg() -> Config {
-        let mut cfg = Config::default();
-        cfg.active_poll_ms = 500;
-        cfg.idle_poll_ms = 2_000;
-        cfg.helper_timeout_ms = 1_000;
-        cfg.madv_batch_mb = 128;
-        cfg.madv_pregame_mb = 256;
-        cfg.madv_max_mb = 1_024;
-        cfg.zram_min_waste_mb = 512;
-        cfg.min_rss_kb = 10_000_000;
-        cfg.clean_max_age_days = 7;
-        cfg.psi_memory_some10_threshold = 10.0;
-        cfg.low_mem_cold_mb = 4_096;
-        cfg.low_mem_pageout_mb = 2_048;
-        cfg.pregame_flush_avail_mb = 8_192;
-        cfg.enable_madv_cold = true;
-        cfg.enable_madv_pageout = true;
-        cfg.enable_notify = false;
-        cfg.dry_run = true;
-        cfg
+        Config {
+            active_poll_ms: 500,
+            idle_poll_ms: 2_000,
+            helper_timeout_ms: 1_000,
+            madv_batch_mb: 128,
+            madv_pregame_mb: 256,
+            madv_max_mb: 1_024,
+            zram_min_waste_mb: 512,
+            min_rss_kb: 10_000_000,
+            clean_max_age_days: 7,
+            psi_memory_some10_threshold: 10.0,
+            low_mem_cold_mb: 4_096,
+            low_mem_pageout_mb: 2_048,
+            pregame_flush_avail_mb: 8_192,
+            enable_madv_cold: true,
+            enable_madv_pageout: true,
+            enable_notify: false,
+            dry_run: true,
+            ..Config::default()
+        }
     }
 
     fn metrics(avail_mb: u64) -> SystemMetrics {
@@ -2453,26 +2592,22 @@ mod tests {
     #[test]
     fn gaming_hysteresis_cinnamon_steam_and_sober() {
         let mut engine = PolicyEngine::new(test_cfg());
-        let game = proc_entry(
-            101,
-            "game.exe",
-            "app-cinnamon-steam-123.scope",
-            1_000_000,
+        let game = proc_entry(101, "game.exe", "app-cinnamon-steam-123.scope", 1_000_000);
+        assert_eq!(
+            engine.tick_at(0, &metrics(16_384), std::slice::from_ref(&game)),
+            Mode::Desktop
         );
-        assert_eq!(engine.tick_at(0, &metrics(16_384), &[game.clone()]), Mode::Desktop);
-        assert_eq!(engine.tick_at(1_000, &metrics(16_384), &[game]), Mode::Gaming);
+        assert_eq!(
+            engine.tick_at(1_000, &metrics(16_384), &[game]),
+            Mode::Gaming
+        );
         assert_eq!(engine.tick_at(2_000, &metrics(16_384), &[]), Mode::Gaming);
         assert_eq!(engine.tick_at(10_000, &metrics(16_384), &[]), Mode::Desktop);
 
         let mut sober_engine = PolicyEngine::new(test_cfg());
-        let sober = proc_entry(
-            102,
-            "sober",
-            "app-org.vinegarhq.sober.scope",
-            1_000_000,
-        );
+        let sober = proc_entry(102, "sober", "app-org.vinegarhq.sober.scope", 1_000_000);
         assert_eq!(
-            sober_engine.tick_at(0, &metrics(16_384), &[sober.clone()]),
+            sober_engine.tick_at(0, &metrics(16_384), std::slice::from_ref(&sober)),
             Mode::Desktop
         );
         assert_eq!(
@@ -2484,7 +2619,12 @@ mod tests {
     #[test]
     fn steam_launcher_and_idle_gamemoded_are_not_gaming() {
         let mut engine = PolicyEngine::new(test_cfg());
-        let helper = proc_entry(103, "steamwebhelper", "app-cinnamon-steam-24675.scope", 900_000);
+        let helper = proc_entry(
+            103,
+            "steamwebhelper",
+            "app-cinnamon-steam-24675.scope",
+            900_000,
+        );
         let steam_sh = proc_entry(104, "bash", "app-cinnamon-steam-24675.scope", 20_000);
         let srt = proc_entry(105, "srt-bwrap", "app-cinnamon-steam-24675.scope", 20_000);
         let gm = proc_entry(106, "gamemoded", "gamemoded.service", 10_000);
@@ -2495,7 +2635,10 @@ mod tests {
         assert_eq!(classify_role(&helper), Role::Background);
         let list = [helper, steam_sh, srt, gm];
         assert_eq!(engine.tick_at(0, &metrics(16_384), &list), Mode::Desktop);
-        assert_eq!(engine.tick_at(10_000, &metrics(16_384), &list), Mode::Desktop);
+        assert_eq!(
+            engine.tick_at(10_000, &metrics(16_384), &list),
+            Mode::Desktop
+        );
     }
 
     #[test]
@@ -2540,7 +2683,12 @@ mod tests {
             ..Default::default()
         };
         m.gpus = vec![gpu];
-        let game = vec![proc_entry(400, "reaper", "user.slice/user-1000.slice/app.slice/steam_app_730.scope", 1024 * 1024)];
+        let game = vec![proc_entry(
+            400,
+            "reaper",
+            "user.slice/user-1000.slice/app.slice/steam_app_730.scope",
+            1024 * 1024,
+        )];
         assert_eq!(engine.tick_at(0, &m, &game), Mode::Gaming);
         assert!(!engine.thermal_throttled());
         // After 4s hot (<5s): still not throttled
@@ -2599,15 +2747,32 @@ mod tests {
     #[test]
     fn workload_phase_transitions_loading_gameplay_shader() {
         let mut engine = PolicyEngine::new(test_cfg());
-        let game = vec![proc_entry(400, "cyberpunk2077", "user.slice/user-1000.slice/app.slice/steam_app_1091500.scope", 2_000_000)];
+        let game = vec![proc_entry(
+            400,
+            "cyberpunk2077",
+            "user.slice/user-1000.slice/app.slice/steam_app_1091500.scope",
+            2_000_000,
+        )];
         let mut m0 = metrics(16_384);
-        m0.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 70, vram_total_b: 8 * GIB, ..Default::default() }];
+        m0.gpus = vec![crate::metrics::GpuInfo {
+            gpu_busy_pct: 70,
+            vram_total_b: 8 * GIB,
+            ..Default::default()
+        }];
         assert_eq!(engine.tick_at(0, &m0, &game), Mode::Gaming);
 
         // Simulate heavy NVMe streaming + memory growth + low GPU => Loading after persist
         let mut m_load = metrics(16_384);
-        m_load.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 35, vram_total_b: 8 * GIB, ..Default::default() }];
-        m_load.nvmes = vec![crate::metrics::NvmeInfo { name: "nvme0n1".into(), read_bytes: 0, ..Default::default() }];
+        m_load.gpus = vec![crate::metrics::GpuInfo {
+            gpu_busy_pct: 35,
+            vram_total_b: 8 * GIB,
+            ..Default::default()
+        }];
+        m_load.nvmes = vec![crate::metrics::NvmeInfo {
+            name: "nvme0n1".into(),
+            read_bytes: 0,
+            ..Default::default()
+        }];
         let mut g_load = game.clone();
         engine.tick_at(1_000, &m_load, &g_load);
         for step in 2..=8 {
@@ -2644,15 +2809,33 @@ mod tests {
     fn thermal_horizon_graduated_tiers_before_83c_latch() {
         let mut engine = PolicyEngine::new(test_cfg());
         let mut m = metrics(16_384);
-        m.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 80, vram_total_b: 8 * GIB, temp_edge_c: 74.0, temp_junc_c: 85.0, ..Default::default() }];
-        let game = vec![proc_entry(400, "reaper", "user.slice/user-1000.slice/app.slice/steam_app_730.scope", 1024 * 1024)];
+        m.gpus = vec![crate::metrics::GpuInfo {
+            gpu_busy_pct: 80,
+            vram_total_b: 8 * GIB,
+            temp_edge_c: 74.0,
+            temp_junc_c: 85.0,
+            ..Default::default()
+        }];
+        let game = vec![proc_entry(
+            400,
+            "reaper",
+            "user.slice/user-1000.slice/app.slice/steam_app_730.scope",
+            1024 * 1024,
+        )];
         engine.tick_at(0, &m, &game);
         // Steadily climbing +0.5C/s -> crosses horizon tier BEFORE hard 83C latch
         for step in 1..=12 {
             m.gpus[0].temp_edge_c = 74.0 + (step as f64) * 0.5; // up to 80.0 C
             engine.tick_at(step * 1_000, &m, &game);
         }
-        assert!(!engine.thermal_throttled(), "must not latch hard 83C at 80C");
-        assert!(engine.thermal_horizon_tier() >= 1, "expected proactive horizon tier >= 1, got {}", engine.thermal_horizon_tier());
+        assert!(
+            !engine.thermal_throttled(),
+            "must not latch hard 83C at 80C"
+        );
+        assert!(
+            engine.thermal_horizon_tier() >= 1,
+            "expected proactive horizon tier >= 1, got {}",
+            engine.thermal_horizon_tier()
+        );
     }
 }

@@ -4,16 +4,16 @@ use crate::metrics::{collect_metrics, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::state::state_path;
-use crate::telemetry::{
-    compute_responsiveness_risk, read_drm_fdinfo_engine_ns, telemetry_live_json, MangoHudTailer,
-    Phase2Telemetry, ResponsivenessInput,
-};
-use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use crate::sys::{
     acquire_flock, current_uid, disk_free_bytes, now_monotonic_ms, now_unix_secs, open_psi_trigger,
     sd_notify, Epoll, EpollEvent, Inotify, SignalFd, TimerFd, EPOLLERR, EPOLLHUP, EPOLLIN,
     EPOLLPRI, SIGHUP, SIGINT, SIGTERM,
 };
+use crate::telemetry::{
+    compute_responsiveness_risk, read_drm_fdinfo_engine_ns, telemetry_live_json, MangoHudTailer,
+    Phase2Telemetry, ResponsivenessInput,
+};
+use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -44,8 +44,14 @@ fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '"' => { out.push('\\'); out.push('"'); }
-            '\\' => { out.push('\\'); out.push('\\'); }
+            '"' => {
+                out.push('\\');
+                out.push('"');
+            }
+            '\\' => {
+                out.push('\\');
+                out.push('\\');
+            }
             '\n' | '\r' | '\t' => out.push(' '),
             c if (c as u32) < 0x20 => {}
             c => out.push(c),
@@ -92,7 +98,9 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
     );
     for (i, p) in procs.iter_mut().take(5).enumerate() {
         enrich_proc(p);
-        if i > 0 { line.push(','); }
+        if i > 0 {
+            line.push(',');
+        }
         line.push_str(&format!(
             r#"{{"pid":{},"comm":"{}","exe":"{}","cmdline":"{}","rss_kb":{},"pss_kb":{},"swap_pss_kb":{},"oom_score_adj":{}}}"#,
             p.pid, esc(&p.comm), esc(&p.exe), esc(&p.cmdline), p.rss_kb, p.pss_kb,
@@ -116,7 +124,9 @@ fn append_incident_line(line: &str) {
         }
     }
     match OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(mut f) => { let _ = f.write_all(line.as_bytes()); }
+        Ok(mut f) => {
+            let _ = f.write_all(line.as_bytes());
+        }
         Err(e) => eprintln!("syszen: cannot write incident log {}: {e}", path.display()),
     }
 }
@@ -162,18 +172,36 @@ fn write_stutter_incident(mode: Mode, inc: &crate::stutter::StutterIncident) {
 fn doctor_issues(m: &SystemMetrics) -> Vec<(&'static str, String)> {
     let mut issues = Vec::new();
     if m.sched.sched_ext_state != "enabled" {
-        issues.push(("sched_ext", format!("sched_ext is '{}' (ops: {})", m.sched.sched_ext_state, m.sched.sched_ext_ops)));
+        issues.push((
+            "sched_ext",
+            format!(
+                "sched_ext is '{}' (ops: {})",
+                m.sched.sched_ext_state, m.sched.sched_ext_ops
+            ),
+        ));
     }
     if let Ok((_total, free)) = disk_free_bytes("/") {
         if free < 1_932_735_283 {
-            issues.push(("disk_root", format!("only {:.2} GiB free on /", free as f64 / 1_073_741_824.0)));
+            issues.push((
+                "disk_root",
+                format!("only {:.2} GiB free on /", free as f64 / 1_073_741_824.0),
+            ));
         }
     }
-    let non_zram_used: u64 = m.swaps.iter()
+    let non_zram_used: u64 = m
+        .swaps
+        .iter()
         .filter(|s| s.kind != "zram" && !s.path.contains("zram"))
-        .map(|s| s.used_bytes).sum();
+        .map(|s| s.used_bytes)
+        .sum();
     if non_zram_used > 256 * 1024 * 1024 {
-        issues.push(("swap_spill", format!("{:.0} MiB used in non-zram swap", non_zram_used as f64 / 1_048_576.0)));
+        issues.push((
+            "swap_spill",
+            format!(
+                "{:.0} MiB used in non-zram swap",
+                non_zram_used as f64 / 1_048_576.0
+            ),
+        ));
     }
     for g in &m.gpus {
         let t = g.temp_edge_c.max(g.temp_junc_c);
@@ -189,11 +217,20 @@ fn doctor_issues(m: &SystemMetrics) -> Vec<(&'static str, String)> {
         }
     }
     if m.psi_irq.present && m.psi_irq.some10 >= 5.0 {
-        issues.push(("irq_psi", format!("irq PSI some10 = {:.1}", m.psi_irq.some10)));
+        issues.push((
+            "irq_psi",
+            format!("irq PSI some10 = {:.1}", m.psi_irq.some10),
+        ));
     }
     let all = collect_procs_light(None);
-    if all.iter().any(|p| p.comm == "ananicy-cpp" || p.comm == "ananicy") {
-        issues.push(("ananicy", "ananicy-cpp is running and may fight syszen policy".to_string()));
+    if all
+        .iter()
+        .any(|p| p.comm == "ananicy-cpp" || p.comm == "ananicy")
+    {
+        issues.push((
+            "ananicy",
+            "ananicy-cpp is running and may fight syszen policy".to_string(),
+        ));
     }
     issues
 }
@@ -203,8 +240,11 @@ fn reap(children: &mut Vec<Child>) {
 }
 
 fn notify_issues(
-    issues: &[(&'static str, String)], mode: Mode, enable_notify: bool,
-    last: &mut HashMap<&'static str, u64>, children: &mut Vec<Child>,
+    issues: &[(&'static str, String)],
+    mode: Mode,
+    enable_notify: bool,
+    last: &mut HashMap<&'static str, u64>,
+    children: &mut Vec<Child>,
 ) {
     reap(children);
     if !enable_notify || matches!(mode, Mode::Gaming) {
@@ -216,7 +256,10 @@ fn notify_issues(
             continue;
         }
         last.insert(key, now);
-        match Command::new("notify-send").args(["-u", "normal", "syszen", msg]).spawn() {
+        match Command::new("notify-send")
+            .args(["-u", "normal", "syszen", msg])
+            .spawn()
+        {
             Ok(child) => children.push(child),
             Err(e) => eprintln!("syszen: notify-send failed: {e}"),
         }
@@ -225,19 +268,24 @@ fn notify_issues(
 
 fn run_clean(dry_run: bool) {
     let tmp = clean_user_tmp_top(current_uid(), 86_400, dry_run);
-    eprintln!("syszen: clean /tmp top: {} files, {} bytes, {} errors (dry_run={dry_run})",
-        tmp.files_removed, tmp.bytes_freed, tmp.errors);
+    eprintln!(
+        "syszen: clean /tmp top: {} files, {} bytes, {} errors (dry_run={dry_run})",
+        tmp.files_removed, tmp.bytes_freed, tmp.errors
+    );
     if let Ok(home) = std::env::var("HOME") {
         let thumbs = PathBuf::from(home).join(".cache/thumbnails");
         match clean_dir_max_bytes(&thumbs, 128 * 1024 * 1024, 3 * 86_400, dry_run) {
-            Ok(s) => eprintln!("syszen: clean thumbnails: {} files, {} bytes, {} errors",
-                s.files_removed, s.bytes_freed, s.errors),
+            Ok(s) => eprintln!(
+                "syszen: clean thumbnails: {} files, {} bytes, {} errors",
+                s.files_removed, s.bytes_freed, s.errors
+            ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("syszen: clean thumbnails failed: {e}"),
         }
     }
 }
 
+#[derive(Default)]
 struct DaemonTelemetry {
     mangohud: MangoHudTailer,
     prev_drm: Option<(i32, u64, u64, u64)>,
@@ -245,21 +293,12 @@ struct DaemonTelemetry {
     last_policy_json: String,
 }
 
-impl Default for DaemonTelemetry {
-    fn default() -> Self {
-        Self {
-            mangohud: MangoHudTailer::default(),
-            prev_drm: None,
-            prev_majflt: None,
-            last_policy_json: String::new(),
-        }
-    }
-}
-
 fn write_runtime_json(path: &PathBuf, body: &str) {
     let tmp = path.with_file_name(format!(
         "{}.tmp.{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("syszen"),
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("syszen"),
         std::process::id()
     ));
     if fs::write(&tmp, body).is_ok() {
@@ -329,29 +368,40 @@ fn tick_once(
             telemetry.last_policy_json = pjson;
         }
 
-        let fg_pid = procs
-            .iter()
-            .max_by_key(|p| p.rss_kb)
-            .map_or(0, |p| p.pid);
-        let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid).and_then(|(ns, eng)| {
-            let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
-                let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
-                if ppid == fg_pid && dt_ns >= 100_000_000 {
-                    let busy = ns.saturating_sub(pns) as f64 / (dt_ns as f64 * eng.max(1) as f64) * 100.0;
-                    Some(busy.clamp(0.0, 100.0))
+        let fg_pid = procs.iter().max_by_key(|p| p.rss_kb).map_or(0, |p| p.pid);
+        let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid)
+            .and_then(|(ns, eng)| {
+                let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
+                    let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
+                    if ppid == fg_pid && dt_ns >= 100_000_000 {
+                        let busy = ns.saturating_sub(pns) as f64
+                            / (dt_ns as f64 * eng.max(1) as f64)
+                            * 100.0;
+                        Some(busy.clamp(0.0, 100.0))
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
-            res
-        }).or_else(|| m.gpus.iter().map(|g| g.gpu_busy_pct as f64).filter(|v| *v >= 0.0).reduce(f64::max));
+                };
+                telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
+                res
+            })
+            .or_else(|| {
+                m.gpus
+                    .iter()
+                    .map(|g| g.gpu_busy_pct as f64)
+                    .filter(|v| *v >= 0.0)
+                    .reduce(f64::max)
+            });
 
         let majflt_s = telemetry.prev_majflt.map_or(0.0, |(pm, pms)| {
             let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
-            if dt >= 0.2 { m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt } else { 0.0 }
+            if dt >= 0.2 {
+                m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt
+            } else {
+                0.0
+            }
         });
         telemetry.prev_majflt = Some((m.vmstat.pgmajfault, now_ms));
 
@@ -407,16 +457,35 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let _lock = match acquire_flock(&lock_path()) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("syszen: another daemon holds {} ({e})", lock_path().display());
+            eprintln!(
+                "syszen: another daemon holds {} ({e})",
+                lock_path().display()
+            );
             return 1;
         }
     };
     let mut policy = PolicyEngine::new(cfg);
-    let epoll = match Epoll::new() { Ok(v) => v, Err(e) => { eprintln!("syszen: epoll: {e}"); return 1; } };
-    let signal = match SignalFd::new(&[SIGTERM, SIGINT, SIGHUP]) {
-        Ok(v) => v, Err(e) => { eprintln!("syszen: signalfd: {e}"); return 1; }
+    let epoll = match Epoll::new() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("syszen: epoll: {e}");
+            return 1;
+        }
     };
-    let timer = match TimerFd::new() { Ok(v) => v, Err(e) => { eprintln!("syszen: timerfd: {e}"); return 1; } };
+    let signal = match SignalFd::new(&[SIGTERM, SIGINT, SIGHUP]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("syszen: signalfd: {e}");
+            return 1;
+        }
+    };
+    let timer = match TimerFd::new() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("syszen: timerfd: {e}");
+            return 1;
+        }
+    };
     let mut cur_interval = policy.poll_interval_ms().max(50);
     let _ = timer.set_interval_ms(cur_interval);
     if epoll.add(signal.as_raw_fd(), EPOLLIN, 1).is_err()
@@ -435,13 +504,20 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         match open_psi_trigger(path, trigger) {
             Ok(fd) => {
                 let file = File::from(fd);
-                if epoll.add(file.as_raw_fd(), EPOLLPRI | EPOLLERR | EPOLLHUP, token).is_ok() {
+                if epoll
+                    .add(file.as_raw_fd(), EPOLLPRI | EPOLLERR | EPOLLHUP, token)
+                    .is_ok()
+                {
                     psi_files.push((token, file));
                 } else {
-                    eprintln!("syszen: warning: epoll add PSI {path} '{trigger}' failed; timer only");
+                    eprintln!(
+                        "syszen: warning: epoll add PSI {path} '{trigger}' failed; timer only"
+                    );
                 }
             }
-            Err(e) => eprintln!("syszen: warning: PSI trigger {path} '{trigger}' unavailable ({e}); timer only"),
+            Err(e) => eprintln!(
+                "syszen: warning: PSI trigger {path} '{trigger}' unavailable ({e}); timer only"
+            ),
         }
     }
     let uid = current_uid();
@@ -454,10 +530,16 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             && epoll.add(ino.as_raw_fd(), EPOLLIN, 6).is_ok()
     });
     if scope_watch.is_some() {
-        eprintln!("syszen: watching {} via inotify for instant game/app detection", app_slice.display());
+        eprintln!(
+            "syszen: watching {} via inotify for instant game/app detection",
+            app_slice.display()
+        );
     }
-    eprintln!("syszen daemon started{}", if foreground { " (foreground)" } else { "" });
-    let _ = sd_notify("READY=1\n");
+    eprintln!(
+        "syszen daemon started{}",
+        if foreground { " (foreground)" } else { "" }
+    );
+    sd_notify("READY=1\n");
     let mut children: Vec<Child> = Vec::new();
     let mut notify_last: HashMap<&'static str, u64> = HashMap::new();
     let mut prev_full: Option<(u64, u64)> = None;
@@ -493,7 +575,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let n = match epoll.wait(&mut events, 1000) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => { eprintln!("syszen: epoll wait: {e}"); exit_code = 1; break; }
+            Err(e) => {
+                eprintln!("syszen: epoll wait: {e}");
+                exit_code = 1;
+                break;
+            }
         };
         let mut do_tick = false;
         let mut mem_full_trigger = false;
@@ -502,35 +588,38 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 1 => {
                     while let Some(sig) = signal.read_signal() {
                         match sig {
-                            SIGHUP => {
-                                match Config::load_strict() {
-                                    Ok((new_cfg, _)) => {
-                                        dry_run = new_cfg.dry_run;
-                                        enable_notify = new_cfg.enable_notify;
-                                        policy.update_config(new_cfg);
-                                        do_tick = true;
-                                        eprintln!("syszen: config reloaded");
-                                    }
-                                    Err(errs) => {
-                                        for e in &errs {
-                                            eprintln!("syszen config error: {e}");
-                                        }
-                                        eprintln!("syszen: config reload rejected, keeping previous valid config");
-                                    }
+                            SIGHUP => match Config::load_strict() {
+                                Ok((new_cfg, _)) => {
+                                    dry_run = new_cfg.dry_run;
+                                    enable_notify = new_cfg.enable_notify;
+                                    policy.update_config(new_cfg);
+                                    do_tick = true;
+                                    eprintln!("syszen: config reloaded");
                                 }
-                            }
+                                Err(errs) => {
+                                    for e in &errs {
+                                        eprintln!("syszen config error: {e}");
+                                    }
+                                    eprintln!("syszen: config reload rejected, keeping previous valid config");
+                                }
+                            },
                             SIGTERM | SIGINT => break 'main,
                             _ => {}
                         }
                     }
                 }
-                2 => { let _ = timer.drain(); do_tick = true; }
-                3 | 4 | 5 => {
+                2 => {
+                    timer.drain();
+                    do_tick = true;
+                }
+                3..=5 => {
                     if let Some((_, f)) = psi_files.iter().find(|(t, _)| *t == ev.data) {
                         let mut buf = [0u8; 64];
                         let _ = (&*f).read(&mut buf);
                     }
-                    if ev.data == 4 { mem_full_trigger = true; }
+                    if ev.data == 4 {
+                        mem_full_trigger = true;
+                    }
                     do_tick = true;
                 }
                 6 => {
@@ -545,7 +634,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
         if do_tick {
             let tick_now = now_monotonic_ms();
-            let wake_jitter_ms = (tick_now.saturating_sub(next_expected_tick_ms) as f64).clamp(0.0, 50.0);
+            let wake_jitter_ms =
+                (tick_now.saturating_sub(next_expected_tick_ms) as f64).clamp(0.0, 50.0);
             let _ = tick_once(
                 &mut policy,
                 &mut telemetry,
@@ -573,7 +663,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let now_ms = now_monotonic_ms();
         if now_ms.saturating_sub(last_watchdog_ms) >= 10_000 {
             last_watchdog_ms = now_ms;
-            let _ = sd_notify("WATCHDOG=1\n");
+            sd_notify("WATCHDOG=1\n");
         }
     }
     policy.shutdown();
@@ -581,6 +671,6 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let _ = fs::remove_file(stutter_state_path());
     let _ = fs::remove_file(policy_state_path());
     let _ = fs::remove_file(telemetry_state_path());
-    let _ = sd_notify("STOPPING=1\n");
+    sd_notify("STOPPING=1\n");
     exit_code
 }

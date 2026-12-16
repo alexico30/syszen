@@ -94,7 +94,9 @@ fn fill_os_random(buf: &mut [u8]) -> bool {
             ) -> i32;
         }
         // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
-        let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
+        let status = unsafe {
+            BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2)
+        };
         return status == 0;
     }
     #[allow(unreachable_code)]
@@ -134,7 +136,11 @@ fn percent_decode_once(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str) -> Result<ValidatedRequest, ParseErr> {
+pub fn validate_http_request(
+    raw: &str,
+    expected_port: u16,
+    expected_token: &str,
+) -> Result<ValidatedRequest, ParseErr> {
     if raw.len() > MAX_REQ_BYTES {
         return Err(ParseErr::BadRequest("header block too large"));
     }
@@ -146,7 +152,9 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
     let mut parts = req_line.split_whitespace();
     let method = parts.next().ok_or(ParseErr::BadRequest("missing method"))?;
     let target = parts.next().ok_or(ParseErr::BadRequest("missing target"))?;
-    let version = parts.next().ok_or(ParseErr::BadRequest("missing version"))?;
+    let version = parts
+        .next()
+        .ok_or(ParseErr::BadRequest("missing version"))?;
     if parts.next().is_some() {
         return Err(ParseErr::BadRequest("extra tokens in request line"));
     }
@@ -161,7 +169,8 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
     }
 
     let raw_path = target.split('?').next().unwrap_or("/");
-    let decoded = percent_decode_once(raw_path).ok_or(ParseErr::BadRequest("invalid percent encoding"))?;
+    let decoded =
+        percent_decode_once(raw_path).ok_or(ParseErr::BadRequest("invalid percent encoding"))?;
     if decoded.contains("..") || decoded.contains('\\') || decoded.contains('\0') {
         return Err(ParseErr::Forbidden("path traversal rejected"));
     }
@@ -176,7 +185,9 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
         if count > MAX_HEADERS {
             return Err(ParseErr::BadRequest("too many headers"));
         }
-        let (k, v) = line.split_once(':').ok_or(ParseErr::BadRequest("malformed header"))?;
+        let (k, v) = line
+            .split_once(':')
+            .ok_or(ParseErr::BadRequest("malformed header"))?;
         let kl = k.trim().to_ascii_lowercase();
         let val = v.trim().to_string();
         if kl == "host" && headers.contains_key("host") {
@@ -188,7 +199,9 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
         headers.insert(kl, val);
     }
 
-    let host = headers.get("host").ok_or(ParseErr::BadRequest("missing Host header"))?;
+    let host = headers
+        .get("host")
+        .ok_or(ParseErr::BadRequest("missing Host header"))?;
     let expected_ip = format!("127.0.0.1:{expected_port}");
     let expected_lh = format!("localhost:{expected_port}");
     if host != &expected_ip && host != &expected_lh {
@@ -221,7 +234,10 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
     };
 
     if route != "/" {
-        let supplied = headers.get("x-syszen-token").map(String::as_str).unwrap_or("");
+        let supplied = headers
+            .get("x-syszen-token")
+            .map(String::as_str)
+            .unwrap_or("");
         if !constant_time_eq(supplied.as_bytes(), expected_token.as_bytes()) {
             return Err(ParseErr::Forbidden("missing or invalid X-Syszen-Token"));
         }
@@ -385,11 +401,21 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str, active_sse: &Atomi
         }
     }
     if total == 0 || total > MAX_REQ_BYTES {
-        write_http_response(&mut stream, "400 Bad Request", "text/plain", b"bad request\n");
+        write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"bad request\n",
+        );
         return;
     }
     let Ok(raw) = std::str::from_utf8(&buf[..total]) else {
-        write_http_response(&mut stream, "400 Bad Request", "text/plain", b"invalid utf8\n");
+        write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"invalid utf8\n",
+        );
         return;
     };
     match validate_http_request(raw, port, token) {
@@ -431,7 +457,10 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str, active_sse: &Atomi
                 stream_sse(&mut stream, active_sse);
             }
             "/api/doctor" => {
-                let json = format!(r#"{{"schema_version":3,"state_exists":{}}}"#, state_path().exists());
+                let json = format!(
+                    r#"{{"schema_version":3,"state_exists":{}}}"#,
+                    state_path().exists()
+                );
                 write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
             }
             _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found\n"),
@@ -442,7 +471,12 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str, active_sse: &Atomi
 fn stream_sse(stream: &mut TcpStream, active_sse: &AtomicUsize) {
     if active_sse.fetch_add(1, Ordering::Relaxed) >= 4 {
         active_sse.fetch_sub(1, Ordering::Relaxed);
-        write_http_response(stream, "503 Service Unavailable", "text/plain", b"too many sse streams\n");
+        write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"too many sse streams\n",
+        );
         return;
     }
     struct SseGuard<'a>(&'a AtomicUsize);
@@ -526,35 +560,60 @@ mod tests {
         );
         // Missing token on API route rejected
         assert_eq!(
-            validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            validate_http_request(
+                "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n",
+                7878,
+                tok
+            ),
             Err(ParseErr::Forbidden("missing or invalid X-Syszen-Token"))
         );
         // Path traversal rejected
         assert_eq!(
-            validate_http_request("GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            validate_http_request(
+                "GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n",
+                7878,
+                tok
+            ),
             Err(ParseErr::Forbidden("path traversal rejected"))
         );
         // Duplicate Host rejected
         assert_eq!(
-            validate_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nHost: localhost:7878\r\n\r\n", 7878, tok),
+            validate_http_request(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nHost: localhost:7878\r\n\r\n",
+                7878,
+                tok
+            ),
             Err(ParseErr::BadRequest("duplicate Host header"))
         );
         // Absolute URI rejected
         assert_eq!(
-            validate_http_request("GET http://127.0.0.1:7878/ HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            validate_http_request(
+                "GET http://127.0.0.1:7878/ HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n",
+                7878,
+                tok
+            ),
             Err(ParseErr::BadRequest("absolute-form URI rejected"))
         );
         // Valid API call accepted
         let ok = validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nSec-Fetch-Site: same-origin\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n", 7878, tok).unwrap();
         assert_eq!(ok.route, "/api/state");
         // Valid root HTML + mini query without token header accepted
-        let root_ok = validate_http_request("GET / HTTP/1.1\r\nHost: localhost:7878\r\n\r\n", 7878, tok).unwrap();
+        let root_ok =
+            validate_http_request("GET / HTTP/1.1\r\nHost: localhost:7878\r\n\r\n", 7878, tok)
+                .unwrap();
         assert_eq!(root_ok.route, "/");
-        let mini_ok = validate_http_request("GET /?mini=1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok).unwrap();
+        let mini_ok = validate_http_request(
+            "GET /?mini=1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n",
+            7878,
+            tok,
+        )
+        .unwrap();
         assert_eq!(mini_ok.route, "/");
         for ep in ["/api/policy", "/api/telemetry", "/api/events"] {
             let req_ok = validate_http_request(
-                &format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nX-Syszen-Token: {tok}\r\n\r\n"),
+                &format!(
+                    "GET {ep} HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nX-Syszen-Token: {tok}\r\n\r\n"
+                ),
                 7878,
                 tok,
             )

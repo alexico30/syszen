@@ -50,9 +50,11 @@ fn make_proc(pid: i32, comm: &str, cgroup: &str, rss_kb: u64, utime: u64) -> Pro
 
 #[test]
 fn end_to_end_mode_lifecycle_and_drop_restore() {
-    let mut cfg = Config::default();
-    cfg.dry_run = true;
-    cfg.enable_notify = false;
+    let cfg = Config {
+        dry_run: true,
+        enable_notify: false,
+        ..Config::default()
+    };
     let mut engine = PolicyEngine::new(cfg);
 
     let mut m = SystemMetrics::default();
@@ -60,16 +62,34 @@ fn end_to_end_mode_lifecycle_and_drop_restore() {
     m.mem.avail_kb = 10 * 1024 * 1024;
 
     let browser = make_proc(10, "helium", "app.slice/app-helium.scope", 900_000, 10);
-    let game = make_proc(11, "sober", "app.slice/app-flatpak-org.vinegarhq.Sober-1.scope", 2_000_000, 50);
+    let game = make_proc(
+        11,
+        "sober",
+        "app.slice/app-flatpak-org.vinegarhq.Sober-1.scope",
+        2_000_000,
+        50,
+    );
 
     // Desktop -> Gaming (2 ticks)
-    assert_eq!(engine.tick_at(1_000, &m, &[browser.clone(), game.clone()]), Mode::Desktop);
-    assert_eq!(engine.tick_at(2_000, &m, &[browser.clone(), game.clone()]), Mode::Gaming);
+    assert_eq!(
+        engine.tick_at(1_000, &m, &[browser.clone(), game.clone()]),
+        Mode::Desktop
+    );
+    assert_eq!(
+        engine.tick_at(2_000, &m, &[browser.clone(), game.clone()]),
+        Mode::Gaming
+    );
     assert_eq!(engine.poll_interval_ms(), 1000);
 
     // Exits Gaming after 8s absence (absent_since set at 5_000 -> exits at 13_000)
-    assert_eq!(engine.tick_at(5_000, &m, &[browser.clone()]), Mode::Gaming);
-    assert_eq!(engine.tick_at(12_999, &m, &[browser.clone()]), Mode::Gaming);
+    assert_eq!(
+        engine.tick_at(5_000, &m, std::slice::from_ref(&browser)),
+        Mode::Gaming
+    );
+    assert_eq!(
+        engine.tick_at(12_999, &m, std::slice::from_ref(&browser)),
+        Mode::Gaming
+    );
     assert_eq!(engine.tick_at(13_000, &m, &[browser]), Mode::Desktop);
 
     // Build mode when 2+ build tools active
@@ -100,18 +120,56 @@ fn cgroup_raii_drop_unfreezes_and_restores_uclamp() {
 
     {
         let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * 1024 * 1024 * 1024);
-        mgr.apply_role("app.slice/indexer.scope", ScopeRole::Indexer, true, true, 0).unwrap();
-        mgr.apply_role("app.slice/game.scope", ScopeRole::Game, true, true, 0).unwrap();
-        assert_eq!(fs::read_to_string(idx_dir.join("cgroup.freeze")).unwrap().trim(), "1");
-        assert_eq!(fs::read_to_string(idx_dir.join("cpu.idle")).unwrap().trim(), "1");
-        assert_eq!(fs::read_to_string(game_dir.join("cpu.uclamp.min")).unwrap().trim(), "25.00");
-        assert_eq!(fs::read_to_string(game_dir.join("cpu.weight")).unwrap().trim(), "600");
+        mgr.apply_role("app.slice/indexer.scope", ScopeRole::Indexer, true, true, 0)
+            .unwrap();
+        mgr.apply_role("app.slice/game.scope", ScopeRole::Game, true, true, 0)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(idx_dir.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(idx_dir.join("cpu.idle")).unwrap().trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(game_dir.join("cpu.uclamp.min"))
+                .unwrap()
+                .trim(),
+            "25.00"
+        );
+        assert_eq!(
+            fs::read_to_string(game_dir.join("cpu.weight"))
+                .unwrap()
+                .trim(),
+            "600"
+        );
     }
     // Dropped! Must automatically thaw and restore uclamp/weights.
-    assert_eq!(fs::read_to_string(idx_dir.join("cgroup.freeze")).unwrap().trim(), "0");
-    assert_eq!(fs::read_to_string(idx_dir.join("cpu.idle")).unwrap().trim(), "0");
-    assert_eq!(fs::read_to_string(game_dir.join("cpu.uclamp.min")).unwrap().trim(), "0.00");
-    assert_eq!(fs::read_to_string(game_dir.join("cpu.weight")).unwrap().trim(), "100");
+    assert_eq!(
+        fs::read_to_string(idx_dir.join("cgroup.freeze"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(idx_dir.join("cpu.idle")).unwrap().trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(game_dir.join("cpu.uclamp.min"))
+            .unwrap()
+            .trim(),
+        "0.00"
+    );
+    assert_eq!(
+        fs::read_to_string(game_dir.join("cpu.weight"))
+            .unwrap()
+            .trim(),
+        "100"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
@@ -136,7 +194,11 @@ fn clean_safe_and_max_bytes_integration() {
 #[test]
 fn helper_protocol_gaming_hw_flags_and_profile() {
     let mut req = HelperRequest::new(HelperCmd::SetGamingHw);
-    req.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF | HW_FLAG_GPU_BOOST | HW_FLAG_DMA_LATENCY | HW_FLAG_WATERMARK;
+    req.flags = HW_FLAG_ACTIVE
+        | HW_FLAG_EPP_PERF
+        | HW_FLAG_GPU_BOOST
+        | HW_FLAG_DMA_LATENCY
+        | HW_FLAG_WATERMARK;
     req.arg0 = GpuProfile::FullScreen3D as u64;
     req.dma_latency_us = 18;
     req.watermark_scale = 50;
