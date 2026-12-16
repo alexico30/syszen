@@ -152,6 +152,9 @@ pub struct PolicyEngine {
     hardware_applied: bool,
     last_hw_heartbeat_ms: u64,
     thermal_throttled: bool,
+    thermal_prev: Option<(u64, f64)>,
+    thermal_slope_c_s: f64,
+    thermal_time_to_limit_s: Option<u32>,
     on_battery: bool,
     oomd_avoid_applied: HashSet<String>,
     stutter: StutterTracker,
@@ -208,6 +211,9 @@ impl PolicyEngine {
             hardware_applied: false,
             last_hw_heartbeat_ms: 0,
             thermal_throttled: false,
+            thermal_prev: None,
+            thermal_slope_c_s: 0.0,
+            thermal_time_to_limit_s: None,
             on_battery: false,
             oomd_avoid_applied: HashSet::new(),
             stutter: StutterTracker::default(),
@@ -328,6 +334,18 @@ impl PolicyEngine {
         self.stutter.to_live_json()
     }
 
+    pub fn policy_live_json(&self) -> String {
+        self.profiles.policy_json(now_unix_secs())
+    }
+
+    pub fn policy_stats(&self) -> (usize, usize, usize) {
+        self.profiles.policy_stats(now_unix_secs())
+    }
+
+    pub fn thermal_time_to_limit_s(&self) -> Option<u32> {
+        self.thermal_time_to_limit_s
+    }
+
     fn observe_stutter_sample(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
         let target = procs
             .iter()
@@ -353,6 +371,10 @@ impl PolicyEngine {
             (g.vram_used_b, g.vram_total_b, g.gtt_used_b, g.gpu_busy_pct as f64, g.temp_edge_c)
         });
         let temp_c = metrics.k10temp_c.unwrap_or(0.0).max(edge_c);
+        let fg_app_key = {
+            let k = normalize_app_key(&target_name);
+            if k.is_empty() { "system".to_string() } else { k }
+        };
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
             target_pid,
@@ -386,6 +408,21 @@ impl PolicyEngine {
             quality: if metrics.psi_mem.present && metrics.psi_cpu.present { 0.95 } else { 0.6 },
         };
         let _shares = self.stutter.observe(sample, now_ms);
+        if let Some(out) = self.stutter.take_outcome() {
+            let key = if out.app_key.is_empty() {
+                "system"
+            } else {
+                out.app_key.as_str()
+            };
+            self.profiles.record_policy_outcome(
+                key,
+                &out.cause,
+                out.action.as_str(),
+                out.reward_pct,
+                out.quality,
+                now_unix_secs(),
+            );
+        }
         if let Some(rb) = self.stutter.take_rollback() {
             if !self.cfg.dry_run {
                 match rb.action {
@@ -427,34 +464,65 @@ impl PolicyEngine {
                     .cloned()
                 {
                     if self.stutter.can_act(&cg, cause, now_ms) {
+                        let now_unix = now_unix_secs();
                         match cause_idx {
                             0 => {
-                                if self.cgroup_mgr.set_cpu_weight(&cg, Some(15)).is_ok() {
-                                    self.stutter.record_action_with_verify(
-                                        &cg,
-                                        cause,
-                                        StutterActionKind::CpuClamp,
-                                        now_ms,
-                                    );
+                                let act = StutterActionKind::CpuClamp;
+                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                if dec.allow {
+                                    let w = match dec.escalation_level {
+                                        0 => 20,
+                                        1 => 15,
+                                        _ => 10,
+                                    };
+                                    if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok() {
+                                        self.stutter.record_action_with_verify(
+                                            &fg_app_key,
+                                            &cg,
+                                            cause,
+                                            act,
+                                            now_ms,
+                                        );
+                                    }
                                 }
                             }
                             1 => {
-                                self.stutter.record_action_with_verify(
-                                    &cg,
-                                    cause,
-                                    StutterActionKind::DirectReclaim,
-                                    now_ms,
-                                );
-                                self.try_reclaim(&cg, 64 * MIB);
-                            }
-                            4 => {
-                                if self.cgroup_mgr.set_io_weight(&cg, Some(15)).is_ok() {
+                                let act = StutterActionKind::DirectReclaim;
+                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                if dec.allow {
+                                    let mb = match dec.escalation_level {
+                                        0 => 64,
+                                        1 => 128,
+                                        _ => 192,
+                                    };
                                     self.stutter.record_action_with_verify(
+                                        &fg_app_key,
                                         &cg,
                                         cause,
-                                        StutterActionKind::IoClamp,
+                                        act,
                                         now_ms,
                                     );
+                                    self.try_reclaim(&cg, mb * MIB);
+                                }
+                            }
+                            4 => {
+                                let act = StutterActionKind::IoClamp;
+                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                if dec.allow {
+                                    let w = match dec.escalation_level {
+                                        0 => 40,
+                                        1 => 20,
+                                        _ => 10,
+                                    };
+                                    if self.cgroup_mgr.set_io_weight(&cg, Some(w)).is_ok() {
+                                        self.stutter.record_action_with_verify(
+                                            &fg_app_key,
+                                            &cg,
+                                            cause,
+                                            act,
+                                            now_ms,
+                                        );
+                                    }
                                 }
                             }
                             _ => {}
@@ -1015,6 +1083,25 @@ impl PolicyEngine {
             .map(|g| g.temp_junc_c)
             .fold(0.0f64, f64::max);
         let cpu_temp = metrics.k10temp_c.unwrap_or(0.0);
+
+        let peak_temp = gpu_edge.max(gpu_junc - 15.0).max(cpu_temp - 7.0);
+        if let Some((prev_ms, prev_t)) = self.thermal_prev {
+            let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+            if dt_s >= 0.4 {
+                let raw_slope = (peak_temp - prev_t) / dt_s;
+                self.thermal_slope_c_s = self.thermal_slope_c_s * 0.7 + raw_slope * 0.3;
+                self.thermal_prev = Some((now_ms, peak_temp));
+            }
+        } else {
+            self.thermal_prev = Some((now_ms, peak_temp));
+        }
+        let headroom_c = (83.0 - peak_temp).max(0.0);
+        self.thermal_time_to_limit_s = if self.thermal_slope_c_s > 0.05 && headroom_c > 0.0 && headroom_c <= 15.0 {
+            let t = (headroom_c / self.thermal_slope_c_s).round();
+            if t <= 180.0 { Some(t as u32) } else { None }
+        } else {
+            None
+        };
 
         let is_hot = gpu_edge >= 83.0 || gpu_junc >= 98.0 || cpu_temp >= 90.0;
         let is_cool = gpu_edge <= 78.0 && gpu_junc <= 92.0 && cpu_temp <= 85.0;

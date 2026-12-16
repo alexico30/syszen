@@ -1,9 +1,11 @@
+use crate::profile::{profiles_path, ProfileStore};
 use crate::state::state_path;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +16,14 @@ const MAX_HEADERS: usize = 32;
 pub fn stutter_state_path() -> PathBuf {
     let sp = state_path();
     sp.with_file_name("syszen-stutter.json")
+}
+
+pub fn policy_state_path() -> PathBuf {
+    state_path().with_file_name("syszen-policy.json")
+}
+
+pub fn telemetry_state_path() -> PathBuf {
+    state_path().with_file_name("syszen-telemetry.json")
 }
 
 pub fn default_incidents_path() -> PathBuf {
@@ -198,10 +208,14 @@ pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str
         }
     }
 
-    let route = match decoded.as_str() {
+    let path_only = decoded.split('?').next().unwrap_or(&decoded);
+    let route = match path_only {
         "/" | "/index.html" => "/",
         "/api/state" => "/api/state",
         "/api/stutter" => "/api/stutter",
+        "/api/policy" => "/api/policy",
+        "/api/telemetry" => "/api/telemetry",
+        "/api/events" => "/api/events",
         "/api/doctor" => "/api/doctor",
         _ => return Err(ParseErr::NotFound),
     };
@@ -273,33 +287,63 @@ fn read_recent_incidents_json(limit: usize) -> String {
     out
 }
 
-pub fn build_stutter_payload() -> String {
-    let live = fs::read_to_string(stutter_state_path())
+fn read_json_or(path: &Path, fallback: &str) -> String {
+    fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| s.starts_with('{') && s.ends_with('}'))
-        .unwrap_or_else(|| "null".to_string());
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+pub fn build_policy_payload() -> String {
+    if let Ok(s) = fs::read_to_string(policy_state_path()) {
+        let t = s.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            return t.to_string();
+        }
+    }
+    let now_u = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    ProfileStore::load_from(&profiles_path()).policy_json(now_u)
+}
+
+pub fn build_telemetry_payload() -> String {
+    read_json_or(
+        &telemetry_state_path(),
+        r#"{"risk":0,"dominant":"clean","frame_source":"unavailable","ft_median_ms":0,"ft_p95_ms":0,"ft_p99_ms":0,"fps_avg":0,"fps_1pct_low":0,"ft_samples":0,"drm_busy_pct":null,"thermal_ttl_s":null,"canary_jitter_ms":0}"#,
+    )
+}
+
+pub fn build_stutter_payload() -> String {
+    let live = read_json_or(&stutter_state_path(), "null");
     let incidents = read_recent_incidents_json(100);
     format!(r#"{{"live":{live},"incidents":{incidents}}}"#)
 }
 
+pub fn build_combined_event_payload() -> String {
+    let state_json = read_json_or(&state_path(), r#"{"v":1,"mode":"offline"}"#);
+    let stutter_json = build_stutter_payload();
+    let policy_json = build_policy_payload();
+    let telemetry_json = build_telemetry_payload();
+    format!(
+        r#"{{"state":{state_json},"stutter":{stutter_json},"policy":{policy_json},"telemetry":{telemetry_json}}}"#
+    )
+}
+
 pub fn export_cockpit_html(out_path: &Path) -> io::Result<()> {
-    let state_json = fs::read_to_string(state_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with('{') && s.ends_with('}'))
-        .unwrap_or_else(|| "{}".to_string());
-    let live_stutter = fs::read_to_string(stutter_state_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with('{') && s.ends_with('}'))
-        .unwrap_or_else(|| "null".to_string());
+    let state_json = read_json_or(&state_path(), "{}");
+    let live_stutter = read_json_or(&stutter_state_path(), "null");
+    let policy_json = build_policy_payload();
+    let telemetry_json = build_telemetry_payload();
     let incidents = read_recent_incidents_json(100);
     let bundle = format!(
-        r#"{{"version":"{}","state":{},"stutter":{},"incidents":{}}}"#,
+        r#"{{"version":"{}","state":{},"stutter":{},"policy":{},"telemetry":{},"incidents":{}}}"#,
         env!("CARGO_PKG_VERSION"),
         state_json,
         live_stutter,
+        policy_json,
+        telemetry_json,
         incidents
     );
     let safe_bundle = escape_script_json(&bundle);
@@ -323,7 +367,7 @@ fn write_http_response(stream: &mut TcpStream, status: &str, ctype: &str, body: 
     let _ = stream.write_all(body);
 }
 
-fn handle_conn(mut stream: TcpStream, port: u16, token: &str) {
+fn handle_conn(mut stream: TcpStream, port: u16, token: &str, active_sse: &AtomicUsize) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; MAX_REQ_BYTES + 1];
@@ -368,15 +412,23 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str) {
                 );
             }
             "/api/state" => {
-                let json = fs::read_to_string(state_path())
-                    .ok()
-                    .filter(|s| s.trim().starts_with('{'))
-                    .unwrap_or_else(|| r#"{"v":1,"mode":"offline"}"#.to_string());
+                let json = read_json_or(&state_path(), r#"{"v":1,"mode":"offline"}"#);
                 write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
             }
             "/api/stutter" => {
                 let json = build_stutter_payload();
                 write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            "/api/policy" => {
+                let json = build_policy_payload();
+                write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            "/api/telemetry" => {
+                let json = build_telemetry_payload();
+                write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            "/api/events" => {
+                stream_sse(&mut stream, active_sse);
             }
             "/api/doctor" => {
                 let json = format!(r#"{{"schema_version":3,"state_exists":{}}}"#, state_path().exists());
@@ -384,6 +436,39 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str) {
             }
             _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found\n"),
         },
+    }
+}
+
+fn stream_sse(stream: &mut TcpStream, active_sse: &AtomicUsize) {
+    if active_sse.fetch_add(1, Ordering::Relaxed) >= 4 {
+        active_sse.fetch_sub(1, Ordering::Relaxed);
+        write_http_response(stream, "503 Service Unavailable", "text/plain", b"too many sse streams\n");
+        return;
+    }
+    struct SseGuard<'a>(&'a AtomicUsize);
+    impl<'a> Drop for SseGuard<'a> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let _guard = SseGuard(active_sse);
+    let hdr = "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n";
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+    for _ in 0..720 {
+        let payload = build_combined_event_payload();
+        let frame = format!("event: tick\ndata: {payload}\n\n");
+        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -398,22 +483,25 @@ pub fn serve_cockpit(port: u16) -> i32 {
     };
     let actual_port = listener.local_addr().map_or(port, |a| a.port());
     let token = Arc::new(generate_token_hex());
-    println!("syszen Cockpit listening on http://127.0.0.1:{actual_port}/#token={token}");
+    println!("syszen Cockpit: http://127.0.0.1:{actual_port}/#token={token}");
+    println!("syszen Mini-HUD: http://127.0.0.1:{actual_port}/?mini=1#token={token}");
     println!("(Localhost-only, OS-RNG token required, Ctrl+C to stop)");
 
-    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let active_sse = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
-        if active_workers.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+        if active_workers.load(Ordering::Relaxed) >= 16 {
             drop(stream);
             continue;
         }
         let tok = Arc::clone(&token);
         let workers = Arc::clone(&active_workers);
-        workers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sse = Arc::clone(&active_sse);
+        workers.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            handle_conn(stream, actual_port, &tok);
-            workers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            handle_conn(stream, actual_port, &tok, &sse);
+            workers.fetch_sub(1, Ordering::Relaxed);
         });
     }
     0
@@ -459,9 +547,20 @@ mod tests {
         // Valid API call accepted
         let ok = validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nSec-Fetch-Site: same-origin\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n", 7878, tok).unwrap();
         assert_eq!(ok.route, "/api/state");
-        // Valid root HTML without token header accepted (HTML reads fragment client-side)
+        // Valid root HTML + mini query without token header accepted
         let root_ok = validate_http_request("GET / HTTP/1.1\r\nHost: localhost:7878\r\n\r\n", 7878, tok).unwrap();
         assert_eq!(root_ok.route, "/");
+        let mini_ok = validate_http_request("GET /?mini=1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok).unwrap();
+        assert_eq!(mini_ok.route, "/");
+        for ep in ["/api/policy", "/api/telemetry", "/api/events"] {
+            let req_ok = validate_http_request(
+                &format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nX-Syszen-Token: {tok}\r\n\r\n"),
+                7878,
+                tok,
+            )
+            .unwrap();
+            assert_eq!(req_ok.route, ep);
+        }
     }
 
     #[test]

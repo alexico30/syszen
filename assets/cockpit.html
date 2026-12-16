@@ -116,6 +116,23 @@
     background: rgba(7, 11, 20, 0.65); border: 1px solid var(--border);
     font-size: 12px; color: var(--text); white-space: pre-wrap;
   }
+  .btn-mini {
+    cursor: pointer; background: rgba(56, 189, 248, 0.14); color: var(--cyan);
+    border: 1px solid var(--border-bright); border-radius: 999px;
+    padding: 4px 12px; font-size: 12px; font-weight: 600;
+  }
+  .btn-mini:hover { background: rgba(56, 189, 248, 0.25); }
+  body.mini { padding: 10px; }
+  body.mini header { padding: 8px 12px; margin-bottom: 8px; }
+  body.mini .hide-mini { display: none !important; }
+  body.mini .grid-4 { grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 8px; }
+  body.mini .kpi { font-size: 18px; }
+  body.mini .grid-2 { grid-template-columns: 1fr; gap: 8px; margin-bottom: 8px; }
+  body.mini canvas.chart { height: 76px; }
+  .chip.trusted { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+  .chip.suppressed { background: rgba(251, 113, 133, 0.18); color: var(--rose); }
+  .chip.restricted { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+  .chip.probation { background: rgba(167, 139, 250, 0.18); color: var(--violet); }
 </style>
 </head>
 <body>
@@ -129,9 +146,10 @@
     </div>
     <div class="pills mono">
       <span class="pill desktop" id="pill-mode">mode: --</span>
-      <span class="pill" id="pill-hw">hw_boost: --</span>
-      <span class="pill" id="pill-refault">refault: --</span>
+      <span class="pill hide-mini" id="pill-hw">hw_boost: --</span>
+      <span class="pill hide-mini" id="pill-refault">refault: --</span>
       <span class="pill" id="pill-thermal">temp: --</span>
+      <button type="button" class="btn-mini hide-mini" id="btn-mini">Mini-HUD</button>
     </div>
   </header>
 
@@ -142,19 +160,19 @@
       <div class="kpi-sub mono" id="mem-sub">advised 5m: --</div>
     </div>
     <div class="card">
-      <div class="card-title"><span>ZRAM Efficiency</span><span class="mono" id="zram-alg">--</span></div>
-      <div class="kpi mono" id="zram-kpi">--x</div>
-      <div class="kpi-sub mono" id="zram-sub">disk swap: -- MiB</div>
+      <div class="card-title"><span>Responsiveness Risk</span><span class="mono" id="risk-dom">clean</span></div>
+      <div class="kpi mono" id="risk-kpi">-- / 100</div>
+      <div class="kpi-sub mono" id="risk-sub">frame: checking...</div>
     </div>
     <div class="card">
       <div class="card-title"><span>Stutter DNA Peak</span><span class="mono" id="dna-conf">conf --</span></div>
       <div class="kpi mono" id="dna-kpi">-- ms</div>
       <div class="kpi-sub mono" id="dna-sub">cause: unattributed</div>
     </div>
-    <div class="card">
-      <div class="card-title"><span>Helper &amp; Profiles</span><span class="mono" id="helper-calls">0 ok</span></div>
-      <div class="kpi mono" id="profiles-kpi">-- apps</div>
-      <div class="kpi-sub mono" id="helper-sub">watermark: -- | dma: --us</div>
+    <div class="card hide-mini">
+      <div class="card-title"><span>ZRAM &amp; Policy Memory</span><span class="mono" id="zram-alg">--</span></div>
+      <div class="kpi mono" id="zram-kpi">--x</div>
+      <div class="kpi-sub mono" id="zram-sub">disk swap: -- MiB | policy: --</div>
     </div>
   </section>
 
@@ -165,19 +183,34 @@
       <div class="legend mono" id="dna-legend"></div>
       <canvas class="chart" id="chart-stalls"></canvas>
     </div>
-    <div class="card">
+    <div class="card hide-mini">
       <div class="card-title"><span>Memory / PSI Pressure Timeline (60s)</span><span class="mono" id="psi-lbl">mem some10: --</span></div>
       <canvas class="chart" id="chart-mem"></canvas>
     </div>
   </section>
 
-  <section class="grid-2">
+  <section class="grid-2 hide-mini">
     <div class="card">
       <div class="card-title"><span>Active Cgroup / Process Isolation</span><span class="mono" id="scope-count">0 tracked</span></div>
       <table>
         <thead><tr><th>Scope / Process</th><th>Role</th><th>Current</th><th>Protect / Cap</th><th>State</th></tr></thead>
         <tbody class="mono" id="scope-rows"></tbody>
       </table>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Learned Causal Policy Memory</span><span class="mono" id="policy-count">0 cells</span></div>
+      <table>
+        <thead><tr><th>App</th><th>Cause / Action</th><th>Shrunk [LCB..UCB]</th><th>W / Lvl</th><th>State</th></tr></thead>
+        <tbody class="mono" id="policy-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="grid-2 hide-mini">
+    <div class="card">
+      <div class="card-title"><span>Helper, Profiles &amp; Thermal Horizon</span><span class="mono" id="helper-calls">0 ok</span></div>
+      <div class="kpi mono" id="profiles-kpi">-- apps</div>
+      <div class="kpi-sub mono" id="helper-sub">watermark: -- | dma: --us | ttl: --</div>
     </div>
     <div class="card">
       <div class="card-title"><span>Flight Recorder — Recent Incidents</span><span class="mono" id="inc-count">0 entries</span></div>
@@ -283,7 +316,18 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     });
   }
 
-  function applyState(state, stutter, incidents) {
+  if (location.search.includes("mini=1")) {
+    document.body.classList.add("mini");
+  }
+  const btnMini = el("btn-mini");
+  if (btnMini) {
+    btnMini.addEventListener("click", () => {
+      const miniUrl = location.origin + "/?mini=1" + (token ? "#token=" + token : "");
+      window.open(miniUrl, "syszen_mini_hud", "width=460,height=340,menubar=no,toolbar=no,location=no,status=no");
+    });
+  }
+
+  function applyState(state, stutter, incidents, policy, telemetry) {
     const s = state || {};
     const mode = s.mode || "desktop";
     const pillMode = el("pill-mode");
@@ -308,11 +352,23 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     const z = s.zram || {};
     setText("zram-alg", (z.comp_alg || "-") + (z.recomp_alg ? " -> " + z.recomp_alg : ""));
     setText("zram-kpi", z.present ? ((z.ratio_x1000 || 1000)/1000).toFixed(2) + "x" : "off");
-    setText("zram-sub", "orig " + ((z.orig_kb||0)/1024).toFixed(0) + "M | disk swap " + ((s.swap_disk_used_kb||0)/1024).toFixed(0) + " MiB");
+    const pol = policy || {};
+    setText("zram-sub", "swap " + ((s.swap_disk_used_kb||0)/1024).toFixed(0) + "M | policy " + (pol.cells||0) + "c");
+
+    const tel = telemetry || {};
+    setText("risk-kpi", (tel.risk ?? 0) + " / 100");
+    setText("risk-dom", tel.dominant || "clean");
+    if (tel.frame_source === "mangohud") {
+      setText("risk-sub", "MangoHud: " + (tel.fps_avg||0).toFixed(0) + " FPS (1% " + (tel.fps_1pct_low||0).toFixed(0) + ") p95=" + (tel.ft_p95_ms||0).toFixed(1) + "ms");
+    } else {
+      setText("risk-sub", "frame: unavailable | jitter=" + (tel.canary_jitter_ms||0).toFixed(1) + "ms");
+    }
 
     setText("helper-calls", (h.calls_ok || 0) + " ok / " + (h.calls_err || 0) + " err");
     setText("profiles-kpi", (s.learned_profiles || 0) + " apps");
-    setText("helper-sub", "watermark: " + (h.watermark_scale_factor||0) + " | dma: " + (h.dma_latency_us >= 0 ? h.dma_latency_us + "us" : "off"));
+    const ttlTxt = tel.thermal_ttl_s != null ? tel.thermal_ttl_s + "s" : "cool";
+    const drmTxt = tel.drm_busy_pct != null ? tel.drm_busy_pct.toFixed(0) + "%" : "-";
+    setText("helper-sub", "watermark: " + (h.watermark_scale_factor||0) + " | dma: " + (h.dma_latency_us >= 0 ? h.dma_latency_us + "us" : "off") + " | drm: " + drmTxt + " | therm_ttl: " + ttlTxt);
     setText("psi-lbl", "mem some10: " + ((s.psi_mem_some_avg10_x1000||0)/1000).toFixed(2) + "%");
 
     histMem.push(usedPct); if (histMem.length > 60) histMem.shift();
@@ -362,6 +418,28 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
       tbody.appendChild(tr);
     });
 
+    // Learned causal policy memory table
+    const ptbody = el("policy-rows");
+    if (ptbody) {
+      while (ptbody.firstChild) ptbody.removeChild(ptbody.firstChild);
+      const pitems = Array.isArray(pol.items) ? pol.items : [];
+      setText("policy-count", (pol.cells || pitems.length) + " cells (" + (pol.trusted||0) + " trusted)");
+      pitems.slice(0, 8).forEach(it => {
+        const tr = document.createElement("tr");
+        const tdA = document.createElement("td"); tdA.textContent = (it.app || "-").slice(0, 18);
+        const tdC = document.createElement("td"); tdC.textContent = (it.cause || "") + " -> " + (it.action || "");
+        const tdI = document.createElement("td"); tdI.textContent = (it.shrunk >= 0 ? "+" : "") + (it.shrunk||0).toFixed(1) + "% [" + (it.lcb||0).toFixed(0) + ".." + (it.ucb||0).toFixed(0) + "] p=" + ((it.p_ok||0)*100).toFixed(0) + "%";
+        const tdW = document.createElement("td"); tdW.textContent = (it.weight||0).toFixed(1) + " / L" + (it.level||0);
+        const tdSt = document.createElement("td");
+        const ch = document.createElement("span");
+        ch.className = "chip " + (it.state || "bg");
+        ch.textContent = (it.state || "learning").toUpperCase();
+        tdSt.appendChild(ch);
+        tr.append(tdA, tdC, tdI, tdW, tdSt);
+        ptbody.appendChild(tr);
+      });
+    }
+
     // Incidents table
     const itbody = el("inc-rows");
     while (itbody.firstChild) itbody.removeChild(itbody.firstChild);
@@ -385,36 +463,84 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
   if (window.__SYSZEN_EXPORT__) {
     const exp = window.__SYSZEN_EXPORT__;
     setText("source-line", "Offline Flight Recorder Export (v" + (exp.version || "1.0.0") + ")");
-    applyState(exp.state, exp.stutter, exp.incidents);
+    applyState(exp.state, exp.stutter, exp.incidents, exp.policy, exp.telemetry);
     return;
   }
 
   let delay = 500;
-  async function poll() {
-    try {
-      const headers = token ? { "X-Syszen-Token": token } : {};
-      const [rState, rStutter] = await Promise.all([
-        fetch("/api/state", { headers }),
-        fetch("/api/stutter", { headers })
-      ]);
-      if (rState.status === 403) {
-        setText("source-line", "403 Forbidden: open URL with #token=... printed by `syszen ui`");
-        el("beacon").style.background = "#fb7185";
-        return;
-      }
-      if (!rState.ok) throw new Error("HTTP " + rState.status);
-      const state = await rState.json();
-      const stutter = rStutter.ok ? await rStutter.json() : null;
-      setText("source-line", "Live 127.0.0.1 Telemetry | seq " + (state.seq || 0));
-      applyState(state, stutter && stutter.live, stutter && stutter.incidents);
-      delay = 500;
-    } catch (e) {
-      setText("source-line", "Reconnecting (" + String(e) + ")...");
-      delay = Math.min(4000, delay * 2);
+  async function startSse() {
+    const headers = token ? { "X-Syszen-Token": token } : {};
+    const resp = await fetch("/api/events", { headers });
+    if (resp.status === 403) {
+      setText("source-line", "403 Forbidden: open URL with #token=... printed by `syszen ui`");
+      el("beacon").style.background = "#fb7185";
+      return "forbidden";
     }
-    setTimeout(poll, delay);
+    if (!resp.ok || !resp.body) throw new Error("SSE HTTP " + resp.status);
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const dataLine = frame.split("\n").find(l => l.startsWith("data:"));
+        if (dataLine) {
+          const ev = JSON.parse(dataLine.slice(5).trim());
+          setText("source-line", "Live SSE Stream | seq " + ((ev.state && ev.state.seq) || 0));
+          applyState(ev.state, ev.stutter && ev.stutter.live, ev.stutter && ev.stutter.incidents, ev.policy, ev.telemetry);
+          delay = 500;
+        }
+      }
+    }
+    return "eof";
   }
-  poll();
+
+  async function pollOnce() {
+    const headers = token ? { "X-Syszen-Token": token } : {};
+    const [rState, rStutter, rPol, rTel] = await Promise.all([
+      fetch("/api/state", { headers }),
+      fetch("/api/stutter", { headers }),
+      fetch("/api/policy", { headers }),
+      fetch("/api/telemetry", { headers })
+    ]);
+    if (rState.status === 403) {
+      setText("source-line", "403 Forbidden: open URL with #token=... printed by `syszen ui`");
+      el("beacon").style.background = "#fb7185";
+      return false;
+    }
+    if (!rState.ok) throw new Error("HTTP " + rState.status);
+    const state = await rState.json();
+    const stutter = rStutter.ok ? await rStutter.json() : null;
+    const policy = rPol.ok ? await rPol.json() : null;
+    const telemetry = rTel.ok ? await rTel.json() : null;
+    setText("source-line", "Live 127.0.0.1 Poll | seq " + (state.seq || 0));
+    applyState(state, stutter && stutter.live, stutter && stutter.incidents, policy, telemetry);
+    return true;
+  }
+
+  (async function run() {
+    for (;;) {
+      try {
+        const st = await startSse();
+        if (st === "forbidden") return;
+      } catch (_) {
+        try {
+          const ok = await pollOnce();
+          if (!ok) return;
+          delay = 500;
+        } catch (e) {
+          setText("source-line", "Reconnecting (" + String(e) + ")...");
+          delay = Math.min(4000, delay * 2);
+        }
+      }
+      await new Promise(r => setTimeout(r, delay));
+    }
+  })();
 })();
 </script>
 </body>

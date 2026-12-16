@@ -146,12 +146,28 @@ pub struct StutterRollback {
 }
 
 #[derive(Debug, Clone)]
+pub struct StutterOutcome {
+    pub app_key: String,
+    pub scope: String,
+    pub cause: String,
+    pub action: StutterActionKind,
+    pub reward_pct: f64,
+    pub quality: f64,
+    pub rolled_back: bool,
+    pub pre_stall_ms: f64,
+    pub post_stall_ms: f64,
+}
+
+#[derive(Debug, Clone)]
 struct StutterActionVerify {
+    app_key: String,
     scope: String,
     cause: String,
     action: StutterActionKind,
     pre_stalls: Vec<f64>,
     post_stalls: Vec<f64>,
+    pre_quality: Vec<f64>,
+    post_quality: Vec<f64>,
     triggered_at_ms: u64,
 }
 
@@ -353,6 +369,7 @@ pub struct StutterTracker {
     pending_flush_incidents: Vec<StutterIncident>,
     pending_verify: Option<StutterActionVerify>,
     last_rollback: Option<StutterRollback>,
+    last_outcome: Option<StutterOutcome>,
     consec_mild: u8,
     enter_streak: [u8; 7],
     exit_streak: [u8; 7],
@@ -374,6 +391,7 @@ impl Default for StutterTracker {
             pending_flush_incidents: Vec::new(),
             pending_verify: None,
             last_rollback: None,
+            last_outcome: None,
             consec_mild: 0,
             enter_streak: [0; 7],
             exit_streak: [0; 7],
@@ -433,7 +451,7 @@ impl StutterTracker {
             self.ring.pop_front();
         }
 
-        self.advance_verification(shares.stall_ms, now_ms);
+        self.advance_verification(&shares, now_ms);
         self.update_incident(&sample, &shares, now_ms, dt_s);
         self.last_shares = shares.clone();
         self.prev_sample = Some(sample);
@@ -450,6 +468,10 @@ impl StutterTracker {
 
     pub fn take_rollback(&mut self) -> Option<StutterRollback> {
         self.last_rollback.take()
+    }
+
+    pub fn take_outcome(&mut self) -> Option<StutterOutcome> {
+        self.last_outcome.take()
     }
 
     pub fn drain_closed_incidents(&mut self) -> Vec<StutterIncident> {
@@ -485,6 +507,7 @@ impl StutterTracker {
 
     pub fn record_action_with_verify(
         &mut self,
+        app_key: &str,
         scope: &str,
         cause: &str,
         action: StutterActionKind,
@@ -498,6 +521,13 @@ impl StutterTracker {
             .take(3)
             .map(|p| p.stall_ms)
             .collect();
+        let pre_q: Vec<f64> = self
+            .ring
+            .iter()
+            .rev()
+            .take(3)
+            .map(|p| p.confidence.clamp(0.25, 1.0))
+            .collect();
         let pre = if pre_stalls.is_empty() {
             vec![self.last_shares.stall_ms]
         } else {
@@ -508,11 +538,14 @@ impl StutterTracker {
             inc.action_taken = Some(label.clone());
         }
         self.pending_verify = Some(StutterActionVerify {
+            app_key: app_key.to_string(),
             scope: scope.to_string(),
             cause: cause.to_string(),
             action,
             pre_stalls: pre,
             post_stalls: Vec::with_capacity(3),
+            pre_quality: pre_q,
+            post_quality: Vec::with_capacity(3),
             triggered_at_ms: now_ms,
         });
     }
@@ -521,22 +554,27 @@ impl StutterTracker {
         self.pending_verify = None;
     }
 
-    fn advance_verification(&mut self, stall_ms: f64, now_ms: u64) {
+    fn advance_verification(&mut self, shares: &StutterShares, now_ms: u64) {
         let Some(mut v) = self.pending_verify.take() else {
             return;
         };
         if now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
             return;
         }
-        v.post_stalls.push(stall_ms);
+        v.post_stalls.push(shares.stall_ms);
+        v.post_quality.push(shares.confidence.clamp(0.25, 1.0));
         if v.post_stalls.len() < 3 {
             self.pending_verify = Some(v);
             return;
         }
         let pre_med = median_f64(&v.pre_stalls);
         let post_med = median_f64(&v.post_stalls);
-        let denom = pre_med.max(0.5);
-        let improvement_pct = ((pre_med - post_med) / denom) * 100.0;
+        let reward_pct = ((pre_med - post_med) / pre_med.max(5.0) * 100.0).clamp(-100.0, 100.0);
+        let improvement_pct = ((pre_med - post_med) / pre_med.max(0.5)) * 100.0;
+        let q_pre = median_f64(&v.pre_quality).max(0.35);
+        let q_post = median_f64(&v.post_quality).max(0.35);
+        let quality = (q_pre * q_post).sqrt().clamp(0.25, 1.0);
+
         let expected_tag = format!("{}:{}", v.action.as_str(), v.scope);
         if let Some((ref mut inc, _, _)) = self.active_incident {
             if inc.action_taken.as_deref() == Some(&expected_tag) {
@@ -560,16 +598,28 @@ impl StutterTracker {
                 inc.outcome_pct = Some(improvement_pct);
             }
         }
-        if post_med > pre_med * 1.20 && post_med >= 4.0 {
+        let rolled_back = post_med > pre_med * 1.20 && post_med >= 4.0;
+        if rolled_back {
             self.record_rollback(&v.scope, &v.cause, now_ms);
             self.last_rollback = Some(StutterRollback {
-                scope: v.scope,
-                cause: v.cause,
+                scope: v.scope.clone(),
+                cause: v.cause.clone(),
                 action: v.action,
                 pre_stall_ms: pre_med,
                 post_stall_ms: post_med,
             });
         }
+        self.last_outcome = Some(StutterOutcome {
+            app_key: v.app_key,
+            scope: v.scope,
+            cause: v.cause,
+            action: v.action,
+            reward_pct,
+            quality,
+            rolled_back,
+            pre_stall_ms: pre_med,
+            post_stall_ms: post_med,
+        });
     }
 
     pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
@@ -842,6 +892,7 @@ mod tests {
             tracker.observe(s, (i + 1) * 250);
         }
         tracker.record_action_with_verify(
+            "cs2",
             "bg.scope",
             "io_wait_contention",
             StutterActionKind::IoClamp,
@@ -883,6 +934,7 @@ mod tests {
             tracker.observe(s, (i + 1) * 250);
         }
         tracker.record_action_with_verify(
+            "cs2",
             "bg.scope",
             "direct_reclaim_stall",
             StutterActionKind::DirectReclaim,
