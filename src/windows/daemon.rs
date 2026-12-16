@@ -12,7 +12,10 @@ use crate::state::{state_path, ScopeSnapshot, StateSnapshot};
 use crate::stutter::{
     StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES,
 };
-use crate::webui::stutter_state_path;
+use crate::telemetry::{
+    compute_responsiveness_risk, telemetry_live_json, FrameTimeMetrics, ResponsivenessInput,
+};
+use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -350,6 +353,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             .find(|p| is_game_process_cfg(p, &cfg.game_whitelist))
             .or_else(|| procs.iter().find(|p| p.is_foreground));
         let (tpid, tname) = fg_target.map_or((0i32, String::new()), |p| (p.pid as i32, p.name.clone()));
+        let fg_app_key = {
+            let k = normalize_app_key(&tname);
+            if k.is_empty() { "system".to_string() } else { k }
+        };
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
             target_pid: tpid,
@@ -363,7 +370,19 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             quality: 0.7,
             ..Default::default()
         };
-        let _shares = stutter.observe(sample, now_ms);
+        let shares = stutter.observe(sample, now_ms);
+        let now_u = now_unix_secs();
+        if let Some(out) = stutter.take_outcome() {
+            let key = if out.app_key.is_empty() { "system" } else { out.app_key.as_str() };
+            profiles.record_policy_outcome(
+                key,
+                &out.cause,
+                out.action.as_str(),
+                out.reward_pct,
+                out.quality,
+                now_u,
+            );
+        }
         if let Some(rb) = stutter.take_rollback() {
             if !cfg.dry_run {
                 if let Some((pid_s, cr_s)) = rb.scope.split_once(':') {
@@ -392,24 +411,34 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     if stutter.can_act(&scope, cause, now_ms) {
                         match cause_idx {
                             0 => {
-                                if tweaks
-                                    .set_priority_saved(bg.pid, bg.creation_100ns, IDLE_PRIORITY_CLASS)
-                                    .is_ok()
-                                {
-                                    stutter.record_action_with_verify(
-                                        &scope,
-                                        cause,
-                                        StutterActionKind::CpuClamp,
-                                        now_ms,
-                                    );
+                                let act = StutterActionKind::CpuClamp;
+                                let dec = profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_u);
+                                if dec.allow {
+                                    let prio = if dec.escalation_level >= 1 {
+                                        IDLE_PRIORITY_CLASS
+                                    } else {
+                                        BELOW_NORMAL_PRIORITY_CLASS
+                                    };
+                                    if tweaks.set_priority_saved(bg.pid, bg.creation_100ns, prio).is_ok() {
+                                        stutter.record_action_with_verify(
+                                            &fg_app_key,
+                                            &scope,
+                                            cause,
+                                            act,
+                                            now_ms,
+                                        );
+                                    }
                                 }
                             }
                             1 => {
-                                if ProcessTweaks::trim_working_set(bg.pid).is_ok() {
+                                let act = StutterActionKind::DirectReclaim;
+                                let dec = profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_u);
+                                if dec.allow && ProcessTweaks::trim_working_set(bg.pid).is_ok() {
                                     stutter.record_action_with_verify(
+                                        &fg_app_key,
                                         &scope,
                                         cause,
-                                        StutterActionKind::DirectReclaim,
+                                        act,
                                         now_ms,
                                     );
                                 }
@@ -424,13 +453,36 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         for inc in stutter.drain_closed_incidents() {
             write_stutter_incident(mode_str, &inc);
         }
-        let st_path = stutter_state_path();
-        if let Some(parent) = st_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let st_tmp = st_path.with_file_name(format!("syszen-stutter.tmp.{}", std::process::id()));
-        if fs::write(&st_tmp, stutter.to_live_json()).is_ok() {
-            let _ = fs::rename(&st_tmp, &st_path);
+        for (p, body) in [
+            (stutter_state_path(), stutter.to_live_json()),
+            (policy_state_path(), profiles.policy_json(now_u)),
+            (
+                telemetry_state_path(),
+                telemetry_live_json(
+                    &compute_responsiveness_risk(&ResponsivenessInput {
+                        cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
+                        mem_psi_some10: if avail_mb < eff.low_mem_cold_mb { 6.0 } else { 0.0 },
+                        cpu_psi_some10: if cpu_pct > 85.0 { (cpu_pct - 80.0) * 0.5 } else { 0.0 },
+                        ..Default::default()
+                    }),
+                    &FrameTimeMetrics { source: "unavailable", ..Default::default() },
+                    None,
+                    None,
+                    0.0,
+                ),
+            ),
+        ] {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp = p.with_file_name(format!(
+                "{}.tmp.{}",
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("syszen"),
+                std::process::id()
+            ));
+            if fs::write(&tmp, body).is_ok() {
+                let _ = fs::rename(&tmp, &p);
+            }
         }
 
         let wait_ms = snap.tick_ms.min(5_000) as u32;
@@ -446,6 +498,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     tweaks.restore_all();
     let _ = fs::remove_file(state_path());
     let _ = fs::remove_file(stutter_state_path());
+    let _ = fs::remove_file(policy_state_path());
+    let _ = fs::remove_file(telemetry_state_path());
     unsafe {
         STOP_EVENT = ptr::null_mut();
         SetConsoleCtrlHandler(Some(ctrl_handler), 0);

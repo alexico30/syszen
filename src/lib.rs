@@ -3,6 +3,7 @@ pub mod profile;
 pub mod render;
 pub mod state;
 pub mod stutter;
+pub mod telemetry;
 pub mod webui;
 
 #[cfg(target_os = "linux")]

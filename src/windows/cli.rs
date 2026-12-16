@@ -18,7 +18,10 @@ use crate::state::{
     find_array, find_f64, find_i64, find_str, find_u64, parse_shares_7, split_objects, state_path,
     StateSnapshot,
 };
-use crate::webui::{export_cockpit_html, serve_cockpit, stutter_state_path};
+use crate::webui::{
+    export_cockpit_html, serve_cockpit, stutter_state_path, telemetry_state_path,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -205,6 +208,14 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     println!(
         "Config: cold={}M pageout={}M pregame={}M dry_run={}",
         eff.low_mem_cold_mb, eff.low_mem_pageout_mb, eff.pregame_flush_avail_mb, cfg.dry_run
+    );
+    let now_u = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (p_cells, p_sup, p_trust) = ProfileStore::load_default().policy_stats(now_u);
+    let tel_raw = fs::read_to_string(telemetry_state_path()).unwrap_or_default();
+    let risk = find_u64(&tel_raw, "risk").unwrap_or(0);
+    let dom_sig = find_str(&tel_raw, "dominant").unwrap_or_else(|| "clean".into());
+    println!(
+        "Telemetry: risk={risk}/100 ({dom_sig}) | FrameTime: unavailable (OS ETW off) | PolicyMemory: {p_cells} cells ({p_trust} trusted, {p_sup} suppressed)"
     );
     println!(
         "{:>7} {:<26} {:>9} {:>9} {:>7} {:>5}",
@@ -518,6 +529,33 @@ pub fn cmd_history(json: bool) -> i32 {
 }
 
 pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
+    if target == Some("policy") || target.is_some_and(|t| t.starts_with("policy:")) {
+        let filter = target.and_then(|t| t.strip_prefix("policy:")).unwrap_or("");
+        let now_u = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let store = ProfileStore::load_default();
+        if json {
+            println!("{}", store.policy_json(now_u));
+            return 0;
+        }
+        let style = render::UiStyle::detect();
+        let cells = store.policy_cells_for(filter);
+        let mut lines = Vec::new();
+        if cells.is_empty() {
+            lines.push("No causal policy outcomes learned yet (triggers after closed-loop verify).".to_string());
+        } else {
+            for (app, c) in cells.iter().take(12) {
+                lines.push(format!(
+                    "{:<16} {:<20} {:<16} mean={:+5.1}% [LCB {:+.1}..{:+.1}] p={:.0}% W={:.1} lvl={} [{}]",
+                    app, c.cause, c.action, c.mean_reward, c.lcb(), c.ucb(),
+                    c.p_success() * 100.0, c.weight, c.escalation_level, c.state_label(now_u)
+                ));
+            }
+        }
+        for row in render::panel("Learned Causal Policy Memory (Windows)", &lines, style.width.clamp(84, 118), style.color, style.unicode) {
+            println!("{row}");
+        }
+        return 0;
+    }
     if target == Some("live") {
         return match fs::read_to_string(stutter_state_path()) {
             Ok(raw) => render::print_live_stutter_explain(&raw, json),

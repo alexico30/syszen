@@ -1,0 +1,373 @@
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug, Clone, Default)]
+pub struct FrameTimeMetrics {
+    pub source: &'static str,
+    pub log_file: Option<String>,
+    pub median_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub fps_avg: f64,
+    pub fps_1pct_low: f64,
+    pub samples: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct MangoHudTailer {
+    active_path: Option<PathBuf>,
+    offset: u64,
+    frametime_col: Option<usize>,
+    fps_col: Option<usize>,
+    ring_ft_ms: VecDeque<f64>,
+    last_scan_ms: u64,
+}
+
+fn find_col(cols: &[&str], names: &[&str]) -> Option<usize> {
+    for (i, c) in cols.iter().enumerate() {
+        let norm = c.trim().to_ascii_lowercase();
+        if names.iter().any(|&n| norm == n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+impl MangoHudTailer {
+    pub fn discover_latest_csv(dir: &Path) -> Option<PathBuf> {
+        let rd = fs::read_dir(dir).ok()?;
+        let now = SystemTime::now();
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for entry in rd.flatten().take(64) {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("csv") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
+            if now.duration_since(mtime).unwrap_or(Duration::from_secs(999)) > Duration::from_secs(120) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+                best = Some((mtime, path));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    fn parse_chunk(&mut self, text: &str) {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            if self.frametime_col.is_none()
+                && cols.iter().any(|c| {
+                    c.trim().eq_ignore_ascii_case("frametime")
+                        || c.trim().eq_ignore_ascii_case("frame_time")
+                        || c.trim().eq_ignore_ascii_case("fps")
+                })
+            {
+                self.frametime_col = find_col(&cols, &["frametime", "frame_time"]);
+                self.fps_col = find_col(&cols, &["fps"]);
+                continue;
+            }
+            if line.starts_with("os,") {
+                continue;
+            }
+            if let Some(ft_idx) = self.frametime_col {
+                if let Some(val_s) = cols.get(ft_idx) {
+                    if let Ok(ft) = val_s.trim().parse::<f64>() {
+                        if ft.is_finite() && ft > 0.1 && ft < 2_000.0 {
+                            self.ring_ft_ms.push_back(ft);
+                            while self.ring_ft_ms.len() > 240 {
+                                self.ring_ft_ms.pop_front();
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(fps_idx) = self.fps_col {
+                if let Some(val_s) = cols.get(fps_idx) {
+                    if let Ok(fps) = val_s.trim().parse::<f64>() {
+                        if fps.is_finite() && fps > 0.5 && fps < 2_000.0 {
+                            self.ring_ft_ms.push_back(1000.0 / fps);
+                            while self.ring_ft_ms.len() > 240 {
+                                self.ring_ft_ms.pop_front();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn poll(&mut self, now_ms: u64, explicit_file: Option<&Path>) -> FrameTimeMetrics {
+        if let Some(p) = explicit_file {
+            if self.active_path.as_deref() != Some(p) {
+                self.active_path = Some(p.to_path_buf());
+                self.offset = 0;
+                self.frametime_col = None;
+                self.fps_col = None;
+                self.ring_ft_ms.clear();
+            }
+        } else if now_ms.saturating_sub(self.last_scan_ms) >= 5_000 {
+            self.last_scan_ms = now_ms;
+            let cand = std::env::var("MANGOHUD_OUTPUT_FILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let home = std::env::var("HOME").ok()?;
+                    Self::discover_latest_csv(&PathBuf::from(home).join(".local/share/MangoHud"))
+                });
+            if cand != self.active_path {
+                self.active_path = cand;
+                self.offset = 0;
+                self.frametime_col = None;
+                self.fps_col = None;
+                self.ring_ft_ms.clear();
+            }
+        }
+
+        if let Some(ref path) = self.active_path.clone() {
+            if let Ok(mut f) = File::open(path) {
+                if let Ok(meta) = f.metadata() {
+                    let len = meta.len();
+                    if len < self.offset {
+                        self.offset = 0;
+                        self.frametime_col = None;
+                        self.fps_col = None;
+                        self.ring_ft_ms.clear();
+                    }
+                    // If existing file is already huge on first attach, read header + tail 32 KiB
+                    if self.offset == 0 && len > 64 * 1024 {
+                        let mut head = vec![0u8; 4096];
+                        if let Ok(n) = f.read(&mut head) {
+                            let hdr = String::from_utf8_lossy(&head[..n]);
+                            if let Some(first_line) = hdr.lines().next() {
+                                self.parse_chunk(first_line);
+                            }
+                        }
+                        self.offset = len.saturating_sub(32 * 1024);
+                    }
+                    if len > self.offset && f.seek(SeekFrom::Start(self.offset)).is_ok() {
+                        let mut buf = Vec::new();
+                        let mut limited = f.take(64 * 1024);
+                        if limited.read_to_end(&mut buf).is_ok() {
+                            self.offset = self.offset.saturating_add(buf.len() as u64);
+                            let text = String::from_utf8_lossy(&buf);
+                            self.parse_chunk(&text);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.ring_ft_ms.is_empty() {
+            return FrameTimeMetrics {
+                source: "unavailable",
+                log_file: None,
+                ..Default::default()
+            };
+        }
+        let mut sorted: Vec<f64> = self.ring_ft_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = percentile_f64(&sorted, 50.0);
+        let p95 = percentile_f64(&sorted, 95.0);
+        let p99 = percentile_f64(&sorted, 99.0);
+        let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        FrameTimeMetrics {
+            source: "mangohud",
+            log_file: self.active_path.as_ref().map(|p| p.display().to_string()),
+            median_ms: med,
+            p95_ms: p95,
+            p99_ms: p99,
+            fps_avg: if mean > 0.01 { 1000.0 / mean } else { 0.0 },
+            fps_1pct_low: if p99 > 0.01 { 1000.0 / p99 } else { 0.0 },
+            samples: sorted.len(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_drm_fdinfo_engine_ns(pid: i32) -> Option<(u64, u64)> {
+    if pid <= 0 {
+        return None;
+    }
+    let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+    let rd = fs::read_dir(&fd_dir).ok()?;
+    let mut total_ns = 0u64;
+    let mut engines = 0u64;
+    let mut saw_drm = false;
+    for entry in rd.flatten().take(48) {
+        let Ok(link) = fs::read_link(entry.path()) else { continue };
+        let lstr = link.to_string_lossy();
+        if !lstr.contains("/dev/dri/renderD") && !lstr.contains("/dev/dri/card") {
+            continue;
+        }
+        let Some(fd_name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_name}")) else {
+            continue;
+        };
+        saw_drm = true;
+        for line in info.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim();
+                if kl.starts_with("drm-engine-") && !kl.starts_with("drm-engine-capacity-") {
+                    if let Some(ns) = v.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        total_ns = total_ns.saturating_add(ns);
+                        engines = engines.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if saw_drm {
+            break;
+        }
+    }
+    if saw_drm { Some((total_ns, engines.max(1))) } else { None }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResponsivenessInput {
+    pub cpu_wait_ratio: f64,
+    pub mem_psi_some10: f64,
+    pub cpu_psi_some10: f64,
+    pub io_psi_some10: f64,
+    pub majflt_per_sec: f64,
+    pub gpu_busy_ratio: f64,
+    pub canary_p95_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponsivenessScore {
+    pub risk_0_100: u8,
+    pub dominant_signal: &'static str,
+}
+
+pub fn compute_responsiveness_risk(inp: &ResponsivenessInput) -> ResponsivenessScore {
+    let comps: [(&'static str, f64, f64); 7] = [
+        ("scheduler_wait", (inp.cpu_wait_ratio / 0.15).clamp(0.0, 3.0), 0.30),
+        ("memory_psi", (inp.mem_psi_some10 / 4.0).clamp(0.0, 3.0), 0.20),
+        ("cpu_psi", (inp.cpu_psi_some10 / 8.0).clamp(0.0, 3.0), 0.15),
+        ("major_faults", (inp.majflt_per_sec / 12.0).clamp(0.0, 3.0), 0.15),
+        ("io_psi", (inp.io_psi_some10 / 8.0).clamp(0.0, 3.0), 0.10),
+        ("gpu_saturation", ((inp.gpu_busy_ratio - 0.85) / 0.15).clamp(0.0, 2.0), 0.05),
+        ("canary_jitter", (inp.canary_p95_ms / 1.5).clamp(0.0, 3.0), 0.05),
+    ];
+    let mut sum = 0.0f64;
+    let mut dom = "clean";
+    let mut dom_w = 0.05f64;
+    for &(name, z, w) in &comps {
+        let contrib = z * w;
+        sum += contrib;
+        if contrib > dom_w {
+            dom_w = contrib;
+            dom = name;
+        }
+    }
+    // Logistic curve centered at sum=0.90 (heavy stress >=75/100)
+    let logit = (sum - 0.90) * 3.2;
+    let risk = (100.0 / (1.0 + (-logit).exp())).clamp(0.0, 100.0);
+    let risk_u8 = if sum < 0.05 { 0 } else { risk.round() as u8 };
+    ResponsivenessScore {
+        risk_0_100: risk_u8,
+        dominant_signal: if risk_u8 < 10 { "clean" } else { dom },
+    }
+}
+
+pub fn telemetry_live_json(
+    score: &ResponsivenessScore,
+    ft: &FrameTimeMetrics,
+    drm_busy_pct: Option<f64>,
+    thermal_ttl_s: Option<u32>,
+    canary_jitter_ms: f64,
+) -> String {
+    let drm_s = drm_busy_pct.map_or_else(|| "null".to_string(), |v| format!("{v:.1}"));
+    let ttl_s = thermal_ttl_s.map_or_else(|| "null".to_string(), |v| v.to_string());
+    format!(
+        r#"{{"risk":{},"dominant":"{}","frame_source":"{}","ft_median_ms":{:.2},"ft_p95_ms":{:.2},"ft_p99_ms":{:.2},"fps_avg":{:.1},"fps_1pct_low":{:.1},"ft_samples":{},"drm_busy_pct":{},"thermal_ttl_s":{},"canary_jitter_ms":{:.2}}}"#,
+        score.risk_0_100,
+        score.dominant_signal,
+        ft.source,
+        ft.median_ms,
+        ft.p95_ms,
+        ft.p99_ms,
+        ft.fps_avg,
+        ft.fps_1pct_low,
+        ft.samples,
+        drm_s,
+        ttl_s,
+        canary_jitter_ms
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mangohud_dynamic_header_and_tail_read() {
+        let dir = std::env::temp_dir().join(format!("syszen_mh_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("game_test.csv");
+        fs::write(&csv, "os,cpu,fps,frametime\nlinux,50,120.0,8.3\nlinux,52,100.0,10.0\nlinux,60,50.0,20.0\n").unwrap();
+        let mut tailer = MangoHudTailer::default();
+        let m1 = tailer.poll(1000, Some(&csv));
+        assert_eq!(m1.source, "mangohud");
+        assert_eq!(m1.samples, 3);
+        assert!((m1.median_ms - 10.0).abs() < 0.1);
+        assert!(m1.fps_1pct_low < m1.fps_avg);
+
+        // Append additional line incrementally
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&csv).unwrap();
+        writeln!(f, "linux,55,200.0,5.0").unwrap();
+        let m2 = tailer.poll(2000, Some(&csv));
+        assert_eq!(m2.samples, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_mangohud_returns_honest_unavailable() {
+        let mut tailer = MangoHudTailer::default();
+        let nonexistent = PathBuf::from("/tmp/definitely_missing_syszen_mh_file.csv");
+        let m = tailer.poll(1000, Some(&nonexistent));
+        assert_eq!(m.source, "unavailable");
+        assert_eq!(m.samples, 0);
+    }
+
+    #[test]
+    fn responsiveness_risk_monotone_with_wait_and_psi() {
+        let calm = compute_responsiveness_risk(&ResponsivenessInput::default());
+        assert_eq!(calm.risk_0_100, 0);
+        assert_eq!(calm.dominant_signal, "clean");
+
+        let hot = compute_responsiveness_risk(&ResponsivenessInput {
+            cpu_wait_ratio: 0.35,
+            mem_psi_some10: 6.0,
+            cpu_psi_some10: 10.0,
+            io_psi_some10: 2.0,
+            majflt_per_sec: 15.0,
+            gpu_busy_ratio: 0.90,
+            canary_p95_ms: 1.8,
+        });
+        assert!(hot.risk_0_100 >= 70);
+        assert_eq!(hot.dominant_signal, "scheduler_wait");
+    }
+}

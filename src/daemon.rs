@@ -4,7 +4,11 @@ use crate::metrics::{collect_metrics, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::state::state_path;
-use crate::webui::stutter_state_path;
+use crate::telemetry::{
+    compute_responsiveness_risk, read_drm_fdinfo_engine_ns, telemetry_live_json, MangoHudTailer,
+    ResponsivenessInput,
+};
+use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use crate::sys::{
     acquire_flock, current_uid, disk_free_bytes, now_monotonic_ms, now_unix_secs, open_psi_trigger,
     sd_notify, Epoll, EpollEvent, Inotify, SignalFd, TimerFd, EPOLLERR, EPOLLHUP, EPOLLIN,
@@ -234,9 +238,37 @@ fn run_clean(dry_run: bool) {
     }
 }
 
+struct DaemonTelemetry {
+    mangohud: MangoHudTailer,
+    prev_drm: Option<(i32, u64, u64, u64)>,
+    prev_majflt: Option<(u64, u64)>,
+}
+
+impl Default for DaemonTelemetry {
+    fn default() -> Self {
+        Self {
+            mangohud: MangoHudTailer::default(),
+            prev_drm: None,
+            prev_majflt: None,
+        }
+    }
+}
+
+fn write_runtime_json(path: &PathBuf, body: &str) {
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("syszen"),
+        std::process::id()
+    ));
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tick_once(
     policy: &mut PolicyEngine,
+    telemetry: &mut DaemonTelemetry,
     prev_full: &mut Option<(u64, u64)>,
     prev_mode: &mut Option<Mode>,
     mem_full_trigger: bool,
@@ -248,6 +280,7 @@ fn tick_once(
     last_clean_ms: &mut u64,
     state_seq: &mut u64,
     last_state_write_ms: &mut u64,
+    wake_jitter_ms: f64,
     force_doctor: bool,
 ) -> Mode {
     let m = collect_metrics();
@@ -287,11 +320,55 @@ fn tick_once(
         *last_state_write_ms = now_ms;
         let snap = policy.snapshot(&m, now_ms, *state_seq);
         let _ = snap.write_atomic(&state_path());
-        let st_path = stutter_state_path();
-        let st_tmp = st_path.with_file_name(format!("syszen-stutter.tmp.{}", std::process::id()));
-        if fs::write(&st_tmp, policy.stutter_live_json()).is_ok() {
-            let _ = fs::rename(&st_tmp, &st_path);
-        }
+        write_runtime_json(&stutter_state_path(), &policy.stutter_live_json());
+        write_runtime_json(&policy_state_path(), &policy.policy_live_json());
+
+        let fg_pid = procs
+            .iter()
+            .max_by_key(|p| p.rss_kb)
+            .map_or(0, |p| p.pid);
+        let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid).and_then(|(ns, eng)| {
+            let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
+                let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
+                if ppid == fg_pid && dt_ns >= 100_000_000 {
+                    let busy = ns.saturating_sub(pns) as f64 / (dt_ns as f64 * eng.max(1) as f64) * 100.0;
+                    Some(busy.clamp(0.0, 100.0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
+            res
+        }).or_else(|| m.gpus.iter().map(|g| g.gpu_busy_pct as f64).filter(|v| *v >= 0.0).reduce(f64::max));
+
+        let majflt_s = telemetry.prev_majflt.map_or(0.0, |(pm, pms)| {
+            let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
+            if dt >= 0.2 { m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt } else { 0.0 }
+        });
+        telemetry.prev_majflt = Some((m.vmstat.pgmajfault, now_ms));
+
+        let ft = telemetry.mangohud.poll(now_ms, None);
+        let st = policy.last_stutter();
+        let wait_ratio = (st.runq_ms / policy.poll_interval_ms().max(100) as f64).clamp(0.0, 1.0);
+        let score = compute_responsiveness_risk(&ResponsivenessInput {
+            cpu_wait_ratio: wait_ratio,
+            mem_psi_some10: m.psi_mem.some10,
+            cpu_psi_some10: m.psi_cpu.some10,
+            io_psi_some10: m.psi_io.some10,
+            majflt_per_sec: majflt_s,
+            gpu_busy_ratio: drm_busy_pct.unwrap_or(0.0) / 100.0,
+            canary_p95_ms: wake_jitter_ms,
+        });
+        let tel_json = telemetry_live_json(
+            &score,
+            &ft,
+            drm_busy_pct,
+            policy.thermal_time_to_limit_s(),
+            wake_jitter_ms,
+        );
+        write_runtime_json(&telemetry_state_path(), &tel_json);
     }
 
     if force_doctor || now_ms.saturating_sub(*last_doctor_ms) >= 30 * 60 * 1000 {
@@ -377,8 +454,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut state_seq = 0u64;
     let mut last_state_write_ms = 0u64;
     let mut last_watchdog_ms = now_monotonic_ms();
+    let mut telemetry = DaemonTelemetry::default();
+    let mut next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
     let _ = tick_once(
         &mut policy,
+        &mut telemetry,
         &mut prev_full,
         &mut prev_mode,
         false,
@@ -390,6 +470,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         &mut last_clean_ms,
         &mut state_seq,
         &mut last_state_write_ms,
+        0.0,
         true,
     );
     let mut exit_code = 0;
@@ -450,8 +531,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             let _ = ev.events;
         }
         if do_tick {
+            let tick_now = now_monotonic_ms();
+            let wake_jitter_ms = (tick_now.saturating_sub(next_expected_tick_ms) as f64).clamp(0.0, 50.0);
             let _ = tick_once(
                 &mut policy,
+                &mut telemetry,
                 &mut prev_full,
                 &mut prev_mode,
                 mem_full_trigger,
@@ -463,6 +547,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 &mut last_clean_ms,
                 &mut state_seq,
                 &mut last_state_write_ms,
+                wake_jitter_ms,
                 false,
             );
             let interval = policy.poll_interval_ms().max(50);
@@ -470,6 +555,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 cur_interval = interval;
                 let _ = timer.set_interval_ms(cur_interval);
             }
+            next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
         }
         let now_ms = now_monotonic_ms();
         if now_ms.saturating_sub(last_watchdog_ms) >= 10_000 {
@@ -480,6 +566,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     policy.shutdown();
     let _ = fs::remove_file(state_path());
     let _ = fs::remove_file(stutter_state_path());
+    let _ = fs::remove_file(policy_state_path());
+    let _ = fs::remove_file(telemetry_state_path());
     let _ = sd_notify("STOPPING=1\n");
     exit_code
 }
