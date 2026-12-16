@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, my-pc, windows]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
