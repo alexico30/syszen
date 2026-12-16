@@ -1,11 +1,21 @@
 pkgname=syszen
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Autonomous zero-dependency Rust Linux optimizer and diagnostics toolkit"
 arch=('x86_64')
+url="https://github.com/alexico30/syszen"
 license=('MIT')
-depends=('systemd')
+depends=('glibc' 'systemd')
 makedepends=('rust' 'cargo')
+optdepends=(
+  'cinnamon: panel applet'
+  'libnotify: desktop notifications'
+  'mangohud: frame-time telemetry'
+)
+backup=('etc/syszen.conf')
+# This PKGBUILD intentionally packages the current my-pc checkout. The
+# branch's .cargo/config.toml targets znver4, so the resulting package is
+# host-specific and must not be redistributed as a generic x86_64 build.
 source=()
 
 build() {
@@ -20,11 +30,11 @@ check() {
 
 package() {
   cd "$startdir/../.."
-  install -Dm755 target/release/syszen "$pkgdir/usr/local/bin/syszen"
-  install -Dm755 target/release/syszen-helper "$pkgdir/usr/local/bin/syszen-helper"
-  install -Dm644 systemd/syszen-helper.socket "$pkgdir/etc/systemd/system/syszen-helper.socket"
-  install -Dm644 systemd/syszen-helper.service "$pkgdir/etc/systemd/system/syszen-helper.service"
-  install -Dm644 systemd/syszen.service "$pkgdir/usr/lib/systemd/user/syszen.service"
-  install -Dm644 config/syszen.conf.example "$pkgdir/etc/syszen.conf.example"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  make install-system DESTDIR="$pkgdir" PREFIX=/usr BINDIR=/usr/bin
+  install -Dm644 config/syszen.conf.example "$pkgdir/etc/syszen.conf"
+  install -Dm644 README.my-pc.md "$pkgdir/usr/share/doc/$pkgname/README.my-pc.md"
+  install -Dm644 packaging/cinnamon/syszen@local/metadata.json \
+    "$pkgdir/usr/share/cinnamon/applets/syszen@local/metadata.json"
+  install -Dm644 packaging/cinnamon/syszen@local/applet.js \
+    "$pkgdir/usr/share/cinnamon/applets/syszen@local/applet.js"
 }

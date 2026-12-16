@@ -13,7 +13,9 @@ make deploy-my-pc
 make install-applet   # опционально: апплет Cinnamon на панель
 ```
 
-Команда прогонит тесты, соберёт релиз под `znver4`, установит бинарники и systemd-юниты, обновит `/etc/syszen.conf`, перезапустит оба сервиса и сразу запустит `syszen doctor`.
+Команда прогонит `make check`, соберёт релиз под `znver4`, установит бинарники и systemd-юниты, перезапустит оба сервиса и сразу запустит `syszen doctor`. Существующий `/etc/syszen.conf` сохраняется; новый пример кладётся рядом как `/etc/syszen.conf.example`. Чтобы заменить конфиг overlay-версией с timestamped backup, запусти `SYSZEN_UPDATE_CONFIG=1 make deploy-my-pc`.
+
+`packaging/arch/PKGBUILD` собирает текущий checkout в Arch-стандартные пути (`/usr/bin`, `/usr/lib/systemd/...`), но из-за `znver4` пакет остаётся host-specific и не предназначен для распространения как generic `x86_64`.
 
 ## Диагностика, Stutter DNA и Web Cockpit
 
