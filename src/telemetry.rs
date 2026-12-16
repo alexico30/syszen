@@ -209,21 +209,34 @@ pub fn read_drm_fdinfo_engine_ns(pid: i32) -> Option<(u64, u64)> {
     if pid <= 0 {
         return None;
     }
-    let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+    let mut fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
     let rd = fs::read_dir(&fd_dir).ok()?;
+    let mut fdinfo_path = PathBuf::from(format!("/proc/{pid}/fdinfo"));
+    let mut info = String::with_capacity(512);
     let mut total_ns = 0u64;
     let mut engines = 0u64;
     let mut saw_drm = false;
     for entry in rd.flatten().take(48) {
-        let Ok(link) = fs::read_link(entry.path()) else { continue };
+        let fname = entry.file_name();
+        fd_dir.push(&fname);
+        let Ok(link) = fs::read_link(&fd_dir) else {
+            fd_dir.pop();
+            continue;
+        };
+        fd_dir.pop();
         let lstr = link.to_string_lossy();
         if !lstr.contains("/dev/dri/renderD") && !lstr.contains("/dev/dri/card") {
             continue;
         }
-        let Some(fd_name) = entry.file_name().to_str().map(str::to_string) else { continue };
-        let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_name}")) else {
+        fdinfo_path.push(&fname);
+        info.clear();
+        let ok = File::open(&fdinfo_path)
+            .and_then(|mut f| f.read_to_string(&mut info))
+            .is_ok();
+        fdinfo_path.pop();
+        if !ok {
             continue;
-        };
+        }
         saw_drm = true;
         for line in info.lines() {
             if let Some((k, v)) = line.split_once(':') {

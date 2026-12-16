@@ -1,6 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcKey {
@@ -42,21 +43,83 @@ impl ProcEntry {
     }
 }
 
-pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64)> {
+fn parse_after_comm(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64, u64)> {
     let rparen = stat_text.rfind(')')?;
     let after = stat_text.get(rparen + 2..)?;
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    if fields.len() <= 19 {
-        return None;
+    let mut it = after.split_ascii_whitespace();
+    let state = it.next()?.chars().next().unwrap_or('?');
+    let ppid = it.next()?.parse::<i32>().ok()?;
+    let mut majflt = 0u64;
+    let mut utime = 0u64;
+    let mut stime = 0u64;
+    let mut num_threads = 1u32;
+    let mut starttime: Option<u64> = None;
+    let mut rss_pages = 0u64;
+    for (idx, tok) in it.enumerate() {
+        let f_idx = idx + 2;
+        match f_idx {
+            9 => majflt = tok.parse().unwrap_or(0),
+            11 => utime = tok.parse().unwrap_or(0),
+            12 => stime = tok.parse().unwrap_or(0),
+            17 => num_threads = tok.parse().unwrap_or(1),
+            19 => starttime = tok.parse::<u64>().ok(),
+            21 => {
+                rss_pages = tok.parse().unwrap_or(0);
+                break;
+            }
+            _ => {}
+        }
     }
-    let state = fields[0].chars().next().unwrap_or('?');
-    let ppid = fields[1].parse::<i32>().ok()?;
-    let majflt = fields[9].parse::<u64>().unwrap_or(0);
-    let utime = fields[11].parse::<u64>().unwrap_or(0);
-    let stime = fields[12].parse::<u64>().unwrap_or(0);
-    let num_threads = fields[17].parse::<u32>().unwrap_or(1);
-    let starttime = fields[19].parse::<u64>().ok()?;
-    Some((state, ppid, majflt, utime, stime, num_threads, starttime))
+    Some((state, ppid, majflt, utime, stime, num_threads, starttime?, rss_pages))
+}
+
+pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64)> {
+    let (st, ppid, maj, ut, stime, thr, start, _) = parse_after_comm(stat_text)?;
+    Some((st, ppid, maj, ut, stime, thr, start))
+}
+
+fn parse_proc_comm(stat_text: &str) -> String {
+    let Some(lp) = stat_text.find('(') else { return String::new() };
+    let Some(rp) = stat_text.rfind(')') else { return String::new() };
+    if rp <= lp + 1 {
+        return String::new();
+    }
+    stat_text[lp + 1..rp].trim().to_string()
+}
+
+fn read_small_file(path: &Path, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut limited = f.by_ref().take(8192);
+    limited.read_to_end(buf).is_ok()
+}
+
+fn extract_cgroup_from_bytes(buf: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(buf) else { return String::new() };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            return rest.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_cmdline_from_bytes(buf: &[u8]) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    let slice = &buf[..buf.len().min(256)];
+    let mut s = String::with_capacity(slice.len());
+    for &b in slice {
+        s.push(if b == 0 { ' ' } else { b as char });
+    }
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    while s.starts_with(' ') {
+        s.remove(0);
+    }
+    s
 }
 
 pub fn read_pid_starttime(pid: i32) -> Option<u64> {
@@ -72,9 +135,11 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     let mut out = Vec::with_capacity(256);
     let page_kb = 4u64;
     let Ok(rd) = fs::read_dir("/proc") else { return out; };
+    let mut dir_buf = PathBuf::with_capacity(64);
+    let mut scratch = Vec::with_capacity(4096);
     for entry in rd.flatten() {
         let name = entry.file_name();
-        let s = name.to_string_lossy();
+        let Some(s) = name.to_str() else { continue };
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -82,29 +147,44 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
         if pid <= 1 {
             continue;
         }
-        let Ok(meta) = fs::metadata(entry.path()) else { continue; };
+        dir_buf.clear();
+        dir_buf.push("/proc");
+        dir_buf.push(s);
+        let Ok(meta) = fs::metadata(&dir_buf) else { continue; };
         let uid = meta.uid();
         if let Some(target_uid) = filter_uid {
             if uid != target_uid {
                 continue;
             }
         }
-        let Ok(stat_raw) = fs::read_to_string(entry.path().join("stat")) else { continue; };
-        let Some((state, ppid, majflt, utime, stime, num_threads, starttime)) =
-            parse_proc_stat(&stat_raw)
+        dir_buf.push("stat");
+        if !read_small_file(&dir_buf, &mut scratch) {
+            continue;
+        }
+        let Ok(stat_raw) = std::str::from_utf8(&scratch) else { continue; };
+        let Some((state, ppid, majflt, utime, stime, num_threads, starttime, rss_pages)) =
+            parse_after_comm(stat_raw)
         else {
             continue;
         };
-        let comm = fs::read_to_string(entry.path().join("comm"))
-            .map(|c| c.trim().to_string())
-            .unwrap_or_default();
-        let rss_kb = fs::read_to_string(entry.path().join("statm"))
-            .ok()
-            .and_then(|sm| sm.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
-            .map(|pg| pg * page_kb)
-            .unwrap_or(0);
-        let cgroup = read_proc_cgroup(pid).unwrap_or_default();
-        let cmdline = read_proc_cmdline(pid).unwrap_or_default();
+        let comm = parse_proc_comm(stat_raw);
+        let rss_kb = rss_pages.saturating_mul(page_kb);
+
+        dir_buf.pop();
+        dir_buf.push("cgroup");
+        let cgroup = if read_small_file(&dir_buf, &mut scratch) {
+            extract_cgroup_from_bytes(&scratch)
+        } else {
+            String::new()
+        };
+
+        dir_buf.pop();
+        dir_buf.push("cmdline");
+        let cmdline = if read_small_file(&dir_buf, &mut scratch) {
+            extract_cmdline_from_bytes(&scratch)
+        } else {
+            String::new()
+        };
 
         out.push(ProcEntry {
             pid,

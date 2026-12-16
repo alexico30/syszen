@@ -479,30 +479,36 @@ impl StutterTracker {
     }
 
     pub fn to_live_json(&self) -> String {
+        use std::fmt::Write;
         let sh = &self.last_shares;
-        let shares_arr = format!(
-            "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
-            sh.shares[0], sh.shares[1], sh.shares[2], sh.shares[3],
-            sh.shares[4], sh.shares[5], sh.shares[6]
-        );
-        let mut series = String::from("[");
-        for (i, pt) in self.ring.iter().enumerate() {
-            if i > 0 {
-                series.push(',');
-            }
-            series.push_str(&format!(
-                r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
-                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
-            ));
-        }
-        series.push(']');
-        format!(
-            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":{shares_arr},"unknown":{:.4},"series":{series}}}"#,
+        let mut out = String::with_capacity(160 + self.ring.len() * 112);
+        let _ = write!(
+            out,
+            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}],"unknown":{:.4},"series":["#,
             sh.stall_ms,
             sh.dominant_label(),
             sh.confidence,
+            sh.shares[0],
+            sh.shares[1],
+            sh.shares[2],
+            sh.shares[3],
+            sh.shares[4],
+            sh.shares[5],
+            sh.shares[6],
             sh.unknown
-        )
+        );
+        for (i, pt) in self.ring.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
+                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
+            );
+        }
+        out.push_str("]}");
+        out
     }
 
     pub fn record_action_with_verify(
@@ -743,60 +749,37 @@ impl StutterTracker {
 
 #[cfg(target_os = "linux")]
 pub fn read_target_schedstat_ns(pid: i32) -> (u64, u64) {
+    use std::io::Read;
     if pid <= 0 {
         return (0, 0);
     }
-    let task_dir = format!("/proc/{pid}/task");
-    let Ok(rd) = std::fs::read_dir(&task_dir) else {
+    let mut path = std::path::PathBuf::from(format!("/proc/{pid}/task"));
+    let Ok(rd) = std::fs::read_dir(&path) else {
         return (0, 0);
     };
     let mut max_wait = 0u64;
     let mut sum_wait = 0u64;
+    let mut txt = String::with_capacity(128);
     for entry in rd.flatten().take(128) {
-        let p = entry.path().join("schedstat");
-        if let Ok(txt) = std::fs::read_to_string(p) {
-            let mut parts = txt.split_whitespace();
-            let _run = parts.next();
-            if let Some(wait) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                if wait > max_wait {
-                    max_wait = wait;
+        path.push(entry.file_name());
+        path.push("schedstat");
+        if let Ok(mut f) = std::fs::File::open(&path) {
+            txt.clear();
+            if f.read_to_string(&mut txt).is_ok() {
+                let mut parts = txt.split_ascii_whitespace();
+                let _run = parts.next();
+                if let Some(wait) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                    if wait > max_wait {
+                        max_wait = wait;
+                    }
+                    sum_wait = sum_wait.saturating_add(wait);
                 }
-                sum_wait = sum_wait.saturating_add(wait);
             }
         }
+        path.pop();
+        path.pop();
     }
     (max_wait, sum_wait)
-}
-
-#[cfg(target_os = "linux")]
-pub fn read_vmstat_stutter_raw() -> (u64, u64, u64, u64, u64) {
-    let Ok(txt) = std::fs::read_to_string("/proc/vmstat") else {
-        return (0, 0, 0, 0, 0);
-    };
-    let mut allocstall = 0u64;
-    let mut pgsteal_direct = 0u64;
-    let mut pgscan_direct = 0u64;
-    let mut nr_writeback = 0u64;
-    let mut nr_dirty = 0u64;
-    for line in txt.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(k) = parts.next() else { continue };
-        let Some(v) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        if k.starts_with("allocstall") {
-            allocstall = allocstall.saturating_add(v);
-        } else if k.starts_with("pgsteal_direct") {
-            pgsteal_direct = pgsteal_direct.saturating_add(v);
-        } else if k.starts_with("pgscan_direct") {
-            pgscan_direct = pgscan_direct.saturating_add(v);
-        } else if k == "nr_writeback" {
-            nr_writeback = v;
-        } else if k == "nr_dirty" {
-            nr_dirty = v;
-        }
-    }
-    (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty)
 }
 
 #[cfg(test)]
