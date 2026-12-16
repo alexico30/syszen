@@ -45,10 +45,15 @@
     backdrop-filter: blur(10px);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
+  .zen-mark { width: 34px; height: 34px; flex-shrink: 0; }
   .logo-dot {
-    width: 12px; height: 12px; border-radius: 50%;
-    background: var(--green);
-    box-shadow: 0 0 12px var(--green);
+    width: 9px; height: 9px; border-radius: 50%; display: inline-block;
+    background: var(--green); box-shadow: 0 0 10px var(--green);
+    vertical-align: middle; margin-right: 6px;
+  }
+  footer.cockpit-foot {
+    margin-top: 12px; text-align: center; font-size: 11px; color: var(--muted);
+    opacity: 0.8; letter-spacing: 0.3px;
   }
   .brand h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.4px; }
   .brand h1 span { color: var(--cyan); }
@@ -138,10 +143,21 @@
 <body>
   <header>
     <div class="brand">
-      <div class="logo-dot" id="beacon"></div>
+      <svg class="zen-mark" viewBox="0 0 64 64" role="img" aria-label="syszen enso mark">
+        <defs>
+          <linearGradient id="cockpitZen" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#38bdf8"/>
+            <stop offset="100%" stop-color="#34d399"/>
+          </linearGradient>
+        </defs>
+        <g transform="translate(32,32)">
+          <path d="M 18 -13 A 22 22 0 1 0 22 3" fill="none" stroke="url(#cockpitZen)" stroke-width="4.5" stroke-linecap="round"/>
+          <path d="M -10 2 L -3 2 L 1 -6 L 5 8 L 9 0 L 15 0" fill="none" stroke="#e2e8f0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </g>
+      </svg>
       <div>
         <h1>sys<span>zen</span> Cockpit</h1>
-        <div class="sub mono" id="source-line">Connecting to telemetry...</div>
+        <div class="sub mono"><span class="logo-dot" id="beacon"></span><span id="source-line">Connecting to telemetry...</span></div>
       </div>
     </div>
     <div class="pills mono">
@@ -221,6 +237,8 @@
       <div class="detail-box mono" id="inc-detail">Click any incident row to inspect its causal snapshot.</div>
     </div>
   </section>
+
+  <footer class="cockpit-foot mono hide-mini">syszen v1.0.0 &bull; pure-std causal latency &amp; memory governor &bull; 127.0.0.1 zero-crate telemetry</footer>
 
 <script>
 window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
