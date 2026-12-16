@@ -1,4 +1,4 @@
-use crate::cgroup::{CgroupManager, ScopeRole};
+use crate::cgroup::{CgroupManager, ClampSource, ScopeCounters, ScopeRole};
 use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem};
 use crate::config::Config;
 use crate::metrics::SystemMetrics;
@@ -35,6 +35,9 @@ const GIB: u64 = 1024 * MIB;
 const GAMING_CONFIRM_MS: u64 = 1_000;
 const GAMING_EXIT_MS: u64 = 8_000;
 const ROLE_APPLY_MS: u64 = 5_000;
+const SCOPE_COUNTER_REFRESH_MS: u64 = 10_000;
+const IOPRIO_REFRESH_MS: u64 = 60_000;
+const STUTTER_CLAMP_TTL_MS: u64 = 45_000;
 const LEVEL1_MS: u64 = 60_000;
 const LEVEL2_MS: u64 = 30_000;
 const LEVEL3_MS: u64 = 45_000;
@@ -141,6 +144,27 @@ struct CachedEnrichment {
     enriched_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ScopeDelta {
+    dt_ms: u64,
+    cpu_usage_us: u64,
+    cpu_throttled_us: u64,
+    memory_current_bytes: u64,
+    memory_growth_bytes: u64,
+    memory_high_events: u64,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
+    io_ops: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeCounterState {
+    prev: ScopeCounters,
+    prev_ms: u64,
+    last_delta: Option<ScopeDelta>,
+    last_delta_ms: u64,
+}
+
 pub struct PolicyEngine {
     cfg: Config,
     mode: Mode,
@@ -185,6 +209,9 @@ pub struct PolicyEngine {
     telemetry_ring: VecDeque<(u64, u64, u64, u64, u64)>,
     last_action: Option<LastActionSnapshot>,
     active_roles: Vec<(String, Role)>,
+    scope_counters: HashMap<String, ScopeCounterState>,
+    stutter_clamp_expiry: HashMap<String, (bool, u64)>,
+    ioprio_applied_ms: HashMap<(i32, u64), u64>,
     hardware_applied: bool,
     last_hw_heartbeat_ms: u64,
     thermal_throttled: bool,
@@ -271,6 +298,9 @@ impl PolicyEngine {
             telemetry_ring: VecDeque::new(),
             last_action: None,
             active_roles: Vec::new(),
+            scope_counters: HashMap::new(),
+            stutter_clamp_expiry: HashMap::new(),
+            ioprio_applied_ms: HashMap::new(),
             hardware_applied: false,
             last_hw_heartbeat_ms: 0,
             thermal_throttled: false,
@@ -332,7 +362,19 @@ impl PolicyEngine {
     }
 
     pub fn update_config(&mut self, cfg: Config) {
+        let was_dry_run = self.cfg.dry_run;
+        let freeze_enabled = cfg.enable_cgroup_freeze;
         self.cfg = cfg;
+        if self.cfg.dry_run && !was_dry_run {
+            self.stutter.bump_epoch();
+            self.cgroup_mgr.restore_all();
+            self.active_roles.clear();
+            self.scope_counters.clear();
+            self.stutter_clamp_expiry.clear();
+            self.last_role_apply_ms = None;
+        } else if !freeze_enabled && !self.cfg.dry_run {
+            self.cgroup_mgr.clear_source(ClampSource::Freeze);
+        }
     }
 
     fn role_for(&self, proc_entry: &ProcEntry) -> Role {
@@ -391,6 +433,13 @@ impl PolicyEngine {
 
         if old_mode != new_mode {
             self.stutter.cancel_pending_verify();
+            if !self.cfg.dry_run {
+                self.cgroup_mgr.clear_source(ClampSource::Stutter);
+                if new_mode != Mode::Gaming {
+                    self.cgroup_mgr.clear_source(ClampSource::Phase);
+                    self.cgroup_mgr.clear_source(ClampSource::Thermal);
+                }
+            }
             self.on_mode_transition(old_mode, new_mode, avail_mb, &owned);
         } else if new_mode == Mode::Gaming && prev_battery != self.on_battery {
             self.apply_hardware(true);
@@ -556,6 +605,7 @@ impl PolicyEngine {
                 0.6
             },
         };
+        self.expire_stutter_clamps(now_ms);
         let _shares = self.stutter.observe(sample, now_ms);
         if let Some(out) = self.stutter.take_outcome() {
             let key = if out.app_key.is_empty() {
@@ -573,13 +623,18 @@ impl PolicyEngine {
             );
         }
         if let Some(rb) = self.stutter.take_rollback() {
+            self.stutter_clamp_expiry.remove(&rb.scope);
             if !self.cfg.dry_run {
                 match rb.action {
                     StutterActionKind::CpuClamp => {
-                        let _ = self.cgroup_mgr.set_cpu_weight(&rb.scope, None);
+                        let _ =
+                            self.cgroup_mgr
+                                .set_cpu_weight(&rb.scope, ClampSource::Stutter, None);
                     }
                     StutterActionKind::IoClamp => {
-                        let _ = self.cgroup_mgr.set_io_weight(&rb.scope, None);
+                        let _ =
+                            self.cgroup_mgr
+                                .set_io_weight(&rb.scope, ClampSource::Stutter, None);
                     }
                     StutterActionKind::DirectReclaim => {}
                 }
@@ -621,20 +676,13 @@ impl PolicyEngine {
                             })
                             .map(|p| p.cgroup.as_str())
                             .collect();
-                        let mut bg_load: HashMap<&str, (u64, u64)> = HashMap::new();
-                        for p in procs {
-                            if !p.cgroup.is_empty() && self.role_for(p) == Role::Background {
-                                let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
-                                e.0 = e.0.saturating_add(p.rss_kb);
-                                e.1 =
-                                    e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
-                            }
-                        }
-                        if let Some(cg) = select_background_scope(
+                        let deltas = self.refresh_scope_deltas(now_ms, &fg_scopes, &fg_app_key);
+                        if let Some(cg) = select_culprit_scope(
                             &self.active_roles,
-                            &bg_load,
+                            &deltas,
                             &fg_scopes,
                             &fg_app_key,
+                            cause_idx,
                         ) {
                             if self.stutter.can_act(&cg, cause, now_ms) {
                                 let now_unix = now_unix_secs();
@@ -653,8 +701,18 @@ impl PolicyEngine {
                                                 1 => 15,
                                                 _ => 10,
                                             };
-                                            if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok()
+                                            if self
+                                                .cgroup_mgr
+                                                .set_cpu_weight(&cg, ClampSource::Stutter, Some(w))
+                                                .is_ok()
                                             {
+                                                self.stutter_clamp_expiry.insert(
+                                                    cg.clone(),
+                                                    (
+                                                        true,
+                                                        now_ms.saturating_add(STUTTER_CLAMP_TTL_MS),
+                                                    ),
+                                                );
                                                 self.stutter.record_action_with_verify(
                                                     &fg_app_key,
                                                     &cg,
@@ -679,14 +737,15 @@ impl PolicyEngine {
                                                 1 => 128,
                                                 _ => 192,
                                             };
-                                            self.stutter.record_action_with_verify(
-                                                &fg_app_key,
-                                                &cg,
-                                                cause,
-                                                act,
-                                                now_ms,
-                                            );
-                                            self.try_reclaim(&cg, mb * MIB);
+                                            if self.try_reclaim(&cg, mb * MIB) {
+                                                self.stutter.record_action_with_verify(
+                                                    &fg_app_key,
+                                                    &cg,
+                                                    cause,
+                                                    act,
+                                                    now_ms,
+                                                );
+                                            }
                                         }
                                     }
                                     4 => {
@@ -703,7 +762,18 @@ impl PolicyEngine {
                                                 1 => 20,
                                                 _ => 10,
                                             };
-                                            if self.cgroup_mgr.set_io_weight(&cg, Some(w)).is_ok() {
+                                            if self
+                                                .cgroup_mgr
+                                                .set_io_weight(&cg, ClampSource::Stutter, Some(w))
+                                                .is_ok()
+                                            {
+                                                self.stutter_clamp_expiry.insert(
+                                                    cg.clone(),
+                                                    (
+                                                        false,
+                                                        now_ms.saturating_add(STUTTER_CLAMP_TTL_MS),
+                                                    ),
+                                                );
                                                 self.stutter.record_action_with_verify(
                                                     &fg_app_key,
                                                     &cg,
@@ -874,6 +944,8 @@ impl PolicyEngine {
                     self.phase_cand = None;
                     self.stutter.bump_epoch();
                     if !self.cfg.dry_run && prev_ph != cand {
+                        self.cgroup_mgr.clear_source(ClampSource::Stutter);
+                        self.cgroup_mgr.clear_source(ClampSource::Phase);
                         let io_w = if cand == WorkloadPhase::Loading {
                             800
                         } else {
@@ -881,7 +953,11 @@ impl PolicyEngine {
                         };
                         for (cg, r) in &self.active_roles {
                             if *r == Role::Game {
-                                let _ = self.cgroup_mgr.set_io_weight(cg, Some(io_w));
+                                let _ = self.cgroup_mgr.set_io_weight(
+                                    cg,
+                                    ClampSource::Phase,
+                                    Some(io_w),
+                                );
                             } else if *r == Role::Background
                                 && self.thermal_horizon_tier == 0
                                 && self.mode == Mode::Gaming
@@ -891,7 +967,11 @@ impl PolicyEngine {
                                 } else {
                                     20
                                 };
-                                let _ = self.cgroup_mgr.set_cpu_weight(cg, Some(bg_w));
+                                let _ = self.cgroup_mgr.set_cpu_weight(
+                                    cg,
+                                    ClampSource::Phase,
+                                    Some(bg_w),
+                                );
                             }
                         }
                     }
@@ -921,6 +1001,10 @@ impl PolicyEngine {
                         if now_ms >= self.refault_halt_until_ms {
                             self.predictive_gain_x1000 = (self.predictive_gain_x1000 / 2).max(250);
                             self.stutter.bump_epoch();
+                            if !self.cfg.dry_run {
+                                self.cgroup_mgr.clear_source(ClampSource::Stutter);
+                            }
+                            self.stutter_clamp_expiry.clear();
                         }
                         self.refault_halt_until_ms = now_ms.saturating_add(45_000);
                     }
@@ -1120,7 +1204,9 @@ impl PolicyEngine {
         self.clamp_levels.clear();
         if !self.cfg.dry_run {
             for cgroup in clamped {
-                let _ = self.cgroup_mgr.set_memory_high(&cgroup, None);
+                let _ = self
+                    .cgroup_mgr
+                    .set_memory_high(&cgroup, ClampSource::DynamicMemory, None);
             }
             self.cgroup_mgr.restore_all();
         }
@@ -1322,6 +1408,8 @@ impl PolicyEngine {
             }
         }
         self.last_role_apply_ms = Some(now_ms);
+        self.ioprio_applied_ms
+            .retain(|_, applied_ms| now_ms.saturating_sub(*applied_ms) < 600_000);
         let mut by_cgroup: HashMap<String, Role> = HashMap::new();
         for proc_entry in procs {
             if proc_entry.cgroup.is_empty() {
@@ -1335,15 +1423,39 @@ impl PolicyEngine {
                 by_cgroup.insert(proc_entry.cgroup.clone(), role);
             }
             if role == Role::Indexer {
-                for tid in list_tids(proc_entry.pid) {
-                    let _ = ioprio_set_tid(tid, true);
+                let key = (proc_entry.pid, proc_entry.starttime);
+                let due = self.ioprio_applied_ms.get(&key).is_none_or(|applied_ms| {
+                    now_ms.saturating_sub(*applied_ms) >= IOPRIO_REFRESH_MS
+                });
+                if due {
+                    for tid in list_tids(proc_entry.pid) {
+                        let _ = ioprio_set_tid(tid, true);
+                    }
+                    self.ioprio_applied_ms.insert(key, now_ms);
                 }
             }
         }
+        for (cgroup, old_role) in self.active_roles.clone() {
+            match by_cgroup.get(&cgroup) {
+                None => {
+                    let _ = self.cgroup_mgr.restore_dir(&cgroup);
+                    self.scope_counters.remove(&cgroup);
+                    self.stutter_clamp_expiry.remove(&cgroup);
+                }
+                Some(role) if *role != old_role => {
+                    let _ = self.cgroup_mgr.clear_overlays(&cgroup);
+                    self.scope_counters.remove(&cgroup);
+                    self.stutter_clamp_expiry.remove(&cgroup);
+                }
+                _ => {}
+            }
+        }
+        self.scope_counters
+            .retain(|cgroup, _| by_cgroup.get(cgroup) == Some(&Role::Background));
         let total_ram_bytes = metrics.mem.total_kb.saturating_mul(1024);
         let gaming_active = self.mode == Mode::Gaming;
         let allow_freeze = self.cfg.enable_cgroup_freeze && gaming_active;
-        let mut active: Vec<(String, Role)> = Vec::new();
+        let mut active: Vec<(String, Role)> = Vec::with_capacity(by_cgroup.len());
         for (cgroup, role) in by_cgroup {
             let game_low = if role == Role::Game {
                 let key = normalize_app_key(&cgroup);
@@ -1352,7 +1464,7 @@ impl PolicyEngine {
             } else {
                 None
             };
-            let _ = self.cgroup_mgr.apply_role_tuned(
+            let applied = self.cgroup_mgr.apply_role_tuned(
                 &cgroup,
                 role.scope(),
                 gaming_active,
@@ -1361,9 +1473,129 @@ impl PolicyEngine {
                 game_low,
                 self.thermal_throttled,
             );
-            active.push((cgroup, role));
+            if applied.is_ok() {
+                if role == Role::Background {
+                    let due = self.scope_counters.get(&cgroup).is_none_or(|state| {
+                        now_ms.saturating_sub(state.prev_ms) >= SCOPE_COUNTER_REFRESH_MS
+                    });
+                    if due {
+                        match self.cgroup_mgr.read_scope_counters(&cgroup) {
+                            Some(counters) => {
+                                self.update_scope_counter(&cgroup, now_ms, counters);
+                            }
+                            None => {
+                                self.scope_counters.remove(&cgroup);
+                            }
+                        }
+                    }
+                }
+                active.push((cgroup, role));
+            } else {
+                self.scope_counters.remove(&cgroup);
+            }
         }
         self.active_roles = active;
+    }
+
+    fn update_scope_counter(
+        &mut self,
+        cgroup: &str,
+        now_ms: u64,
+        counters: ScopeCounters,
+    ) -> Option<ScopeDelta> {
+        let Some(state) = self.scope_counters.get_mut(cgroup) else {
+            self.scope_counters.insert(
+                cgroup.to_string(),
+                ScopeCounterState {
+                    prev: counters,
+                    prev_ms: now_ms,
+                    last_delta: None,
+                    last_delta_ms: 0,
+                },
+            );
+            return None;
+        };
+        let dt_ms = now_ms.saturating_sub(state.prev_ms);
+        if dt_ms < 1_000 {
+            return state
+                .last_delta
+                .filter(|_| now_ms.saturating_sub(state.last_delta_ms) <= 15_000);
+        }
+        let delta = scope_delta(&state.prev, &counters, dt_ms);
+        state.prev = counters;
+        state.prev_ms = now_ms;
+        state.last_delta = delta;
+        if delta.is_some() {
+            state.last_delta_ms = now_ms;
+        }
+        delta
+    }
+
+    fn refresh_scope_deltas(
+        &mut self,
+        now_ms: u64,
+        fg_scopes: &HashSet<&str>,
+        fg_app_key: &str,
+    ) -> HashMap<String, ScopeDelta> {
+        let eligible: Vec<String> = self
+            .active_roles
+            .iter()
+            .filter(|(cgroup, role)| {
+                *role == Role::Background
+                    && !fg_scopes.contains(cgroup.as_str())
+                    && normalize_app_key(cgroup) != fg_app_key
+            })
+            .map(|(cgroup, _)| cgroup.clone())
+            .collect();
+        let mut deltas = HashMap::with_capacity(eligible.len());
+        for cgroup in eligible {
+            match self.cgroup_mgr.read_scope_counters(&cgroup) {
+                Some(counters) => {
+                    if let Some(delta) = self.update_scope_counter(&cgroup, now_ms, counters) {
+                        deltas.insert(cgroup, delta);
+                    }
+                }
+                None => {
+                    self.scope_counters.remove(&cgroup);
+                }
+            }
+        }
+        deltas
+    }
+
+    fn expire_stutter_clamps(&mut self, now_ms: u64) {
+        if self.cfg.dry_run {
+            self.stutter_clamp_expiry.clear();
+            return;
+        }
+        let due: Vec<(String, bool)> = self
+            .stutter_clamp_expiry
+            .iter()
+            .filter(|(_, (_, expiry_ms))| *expiry_ms <= now_ms)
+            .map(|(cgroup, (cpu, _))| (cgroup.clone(), *cpu))
+            .collect();
+        for (cgroup, cpu) in due {
+            let result = if cpu {
+                self.cgroup_mgr
+                    .set_cpu_weight(&cgroup, ClampSource::Stutter, None)
+            } else {
+                self.cgroup_mgr
+                    .set_io_weight(&cgroup, ClampSource::Stutter, None)
+            };
+            match result {
+                Ok(()) => {
+                    self.stutter_clamp_expiry.remove(&cgroup);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.stutter_clamp_expiry.remove(&cgroup);
+                }
+                Err(_) => {
+                    if let Some(entry) = self.stutter_clamp_expiry.get_mut(&cgroup) {
+                        entry.1 = now_ms.saturating_add(5_000);
+                    }
+                }
+            }
+        }
     }
 
     fn candidates(&self, now_ms: u64, procs: &[ProcEntry]) -> Vec<Candidate> {
@@ -1577,7 +1809,7 @@ impl PolicyEngine {
                 .clamp(256 * MIB, 4 * GIB);
             if self
                 .cgroup_mgr
-                .set_memory_high(&cgroup, Some(target))
+                .set_memory_high(&cgroup, ClampSource::DynamicMemory, Some(target))
                 .is_ok()
             {
                 self.clamped_cgroups.insert(cgroup.clone());
@@ -1607,15 +1839,15 @@ impl PolicyEngine {
         self.unclamp_good_since_ms = None;
         if !self.cfg.dry_run {
             for cgroup in clamped {
-                let _ = self.cgroup_mgr.set_memory_high(&cgroup, None);
+                let _ = self
+                    .cgroup_mgr
+                    .set_memory_high(&cgroup, ClampSource::DynamicMemory, None);
             }
         }
     }
 
-    fn try_reclaim(&mut self, cgroup: &str, bytes: u64) {
-        if !self.cfg.dry_run {
-            let _ = self.cgroup_mgr.try_reclaim_bytes(cgroup, bytes);
-        }
+    fn try_reclaim(&mut self, cgroup: &str, bytes: u64) -> bool {
+        !self.cfg.dry_run && self.cgroup_mgr.try_reclaim_bytes(cgroup, bytes)
     }
 
     fn apply_oom_scores(&mut self, now_ms: u64, procs: &[ProcEntry]) {
@@ -1770,6 +2002,7 @@ impl PolicyEngine {
         }
         if prev_tier != self.thermal_horizon_tier && !self.cfg.dry_run {
             self.stutter.bump_epoch();
+            self.cgroup_mgr.clear_source(ClampSource::Stutter);
             let cap_w = match self.thermal_horizon_tier {
                 3 => 10,
                 2 => 15,
@@ -1779,11 +2012,13 @@ impl PolicyEngine {
             if self.thermal_horizon_tier > 0 {
                 for (cg, role) in self.active_roles.clone() {
                     if role == Role::Background {
-                        let _ = self.cgroup_mgr.set_cpu_weight(&cg, Some(cap_w));
+                        let _ =
+                            self.cgroup_mgr
+                                .set_cpu_weight(&cg, ClampSource::Thermal, Some(cap_w));
                     }
                 }
             } else {
-                self.last_role_apply_ms = None;
+                self.cgroup_mgr.clear_source(ClampSource::Thermal);
             }
         }
 
@@ -2586,11 +2821,97 @@ fn classify_role_cfg(proc_entry: &ProcEntry, cfg: &Config) -> Role {
     }
 }
 
-fn select_background_scope(
+fn scope_delta(prev: &ScopeCounters, cur: &ScopeCounters, dt_ms: u64) -> Option<ScopeDelta> {
+    let monotonic = [
+        (prev.cpu_psi_some_us, cur.cpu_psi_some_us),
+        (prev.cpu_psi_full_us, cur.cpu_psi_full_us),
+        (prev.memory_psi_some_us, cur.memory_psi_some_us),
+        (prev.memory_psi_full_us, cur.memory_psi_full_us),
+        (prev.io_psi_some_us, cur.io_psi_some_us),
+        (prev.io_psi_full_us, cur.io_psi_full_us),
+        (prev.cpu_usage_us, cur.cpu_usage_us),
+        (prev.cpu_throttled_us, cur.cpu_throttled_us),
+        (prev.cpu_nr_throttled, cur.cpu_nr_throttled),
+        (prev.memory_high_events, cur.memory_high_events),
+        (prev.memory_max_events, cur.memory_max_events),
+        (prev.memory_oom_events, cur.memory_oom_events),
+        (prev.io_read_bytes, cur.io_read_bytes),
+        (prev.io_write_bytes, cur.io_write_bytes),
+        (prev.io_read_ops, cur.io_read_ops),
+        (prev.io_write_ops, cur.io_write_ops),
+    ];
+    if dt_ms == 0 || monotonic.iter().any(|(old, new)| new < old) {
+        return None;
+    }
+    Some(ScopeDelta {
+        dt_ms,
+        cpu_usage_us: cur.cpu_usage_us - prev.cpu_usage_us,
+        cpu_throttled_us: cur.cpu_throttled_us - prev.cpu_throttled_us,
+        memory_current_bytes: cur.memory_current_bytes,
+        memory_growth_bytes: cur
+            .memory_current_bytes
+            .saturating_sub(prev.memory_current_bytes),
+        memory_high_events: cur.memory_high_events - prev.memory_high_events,
+        io_read_bytes: cur.io_read_bytes - prev.io_read_bytes,
+        io_write_bytes: cur.io_write_bytes - prev.io_write_bytes,
+        io_ops: (cur.io_read_ops - prev.io_read_ops)
+            .saturating_add(cur.io_write_ops - prev.io_write_ops),
+    })
+}
+
+fn culprit_score(delta: &ScopeDelta, cause_idx: usize) -> Option<u128> {
+    if delta.dt_ms == 0 {
+        return None;
+    }
+    let rate = |value: u64| value as u128 * 1_000 / delta.dt_ms as u128;
+    match cause_idx {
+        0 => {
+            let usage = rate(delta.cpu_usage_us);
+            if usage < 150_000 {
+                return None;
+            }
+            let score = if rate(delta.cpu_throttled_us) * 2 > usage {
+                usage / 4
+            } else {
+                usage
+            };
+            Some(score.max(1))
+        }
+        1 => {
+            let current = delta.memory_current_bytes as u128;
+            if current < 256 * MIB as u128 {
+                return None;
+            }
+            if rate(delta.memory_growth_bytes) < 8 * MIB as u128
+                && delta.memory_high_events == 0
+                && current < GIB as u128
+            {
+                return None;
+            }
+            let mut score = current
+                + delta.memory_growth_bytes as u128 * 4
+                + delta.memory_high_events as u128 * 128 * MIB as u128;
+            if rate(delta.cpu_usage_us) > 500_000 {
+                score /= 4;
+            }
+            Some(score.max(1))
+        }
+        4 => {
+            let score = rate(delta.io_read_bytes)
+                + rate(delta.io_write_bytes) * 2
+                + rate(delta.io_ops) * 16 * 1024;
+            (score >= 4 * MIB as u128).then_some(score)
+        }
+        _ => None,
+    }
+}
+
+fn select_culprit_scope(
     active_roles: &[(String, Role)],
-    bg_load: &HashMap<&str, (u64, u64)>,
+    deltas: &HashMap<String, ScopeDelta>,
     fg_scopes: &HashSet<&str>,
     fg_app_key: &str,
+    cause_idx: usize,
 ) -> Option<String> {
     active_roles
         .iter()
@@ -2598,9 +2919,14 @@ fn select_background_scope(
             *role == Role::Background
                 && !fg_scopes.contains(cgroup.as_str())
                 && normalize_app_key(cgroup) != fg_app_key
-                && bg_load.get(cgroup.as_str()).is_some_and(|load| load.0 > 0)
         })
-        .max_by_key(|(cgroup, _)| bg_load.get(cgroup.as_str()).copied().unwrap_or((0, 0)))
+        .filter_map(|(cgroup, _)| {
+            deltas
+                .get(cgroup)
+                .and_then(|delta| culprit_score(delta, cause_idx))
+                .map(|score| (cgroup, score))
+        })
+        .max_by_key(|(_, score)| *score)
         .map(|(cgroup, _)| cgroup.clone())
 }
 
@@ -2993,21 +3319,71 @@ mod tests {
     }
 
     #[test]
-    fn stutter_background_selection_excludes_foreground_scope() {
+    fn culprit_selection_uses_cause_specific_deltas() {
         let active_roles = vec![
             ("app-helium.scope".to_string(), Role::Background),
-            ("app-other.scope".to_string(), Role::Background),
+            ("app-cpu.scope".to_string(), Role::Background),
+            ("app-io.scope".to_string(), Role::Background),
+            ("app-mem.scope".to_string(), Role::Background),
         ];
-        let mut bg_load = HashMap::new();
-        bg_load.insert("app-helium.scope", (2_000_000, 100));
-        bg_load.insert("app-other.scope", (500_000, 100));
+        let mut deltas = HashMap::new();
+        deltas.insert(
+            "app-helium.scope".to_string(),
+            ScopeDelta {
+                dt_ms: 1_000,
+                cpu_usage_us: 2_000_000,
+                io_write_bytes: 128 * MIB,
+                memory_current_bytes: 4 * GIB,
+                memory_growth_bytes: 128 * MIB,
+                ..ScopeDelta::default()
+            },
+        );
+        deltas.insert(
+            "app-cpu.scope".to_string(),
+            ScopeDelta {
+                dt_ms: 1_000,
+                cpu_usage_us: 900_000,
+                memory_current_bytes: 64 * MIB,
+                ..ScopeDelta::default()
+            },
+        );
+        deltas.insert(
+            "app-io.scope".to_string(),
+            ScopeDelta {
+                dt_ms: 1_000,
+                cpu_usage_us: 10_000,
+                io_write_bytes: 64 * MIB,
+                memory_current_bytes: 64 * MIB,
+                ..ScopeDelta::default()
+            },
+        );
+        deltas.insert(
+            "app-mem.scope".to_string(),
+            ScopeDelta {
+                dt_ms: 1_000,
+                cpu_usage_us: 10_000,
+                memory_current_bytes: 2 * GIB,
+                memory_growth_bytes: 64 * MIB,
+                memory_high_events: 2,
+                ..ScopeDelta::default()
+            },
+        );
         let fg_scopes = HashSet::from(["app-helium.scope"]);
         assert_eq!(
-            select_background_scope(&active_roles, &bg_load, &fg_scopes, "helium"),
-            Some("app-other.scope".to_string())
+            select_culprit_scope(&active_roles, &deltas, &fg_scopes, "helium", 0),
+            Some("app-cpu.scope".to_string())
         );
         assert_eq!(
-            select_background_scope(&active_roles[..1], &bg_load, &fg_scopes, "helium"),
+            select_culprit_scope(&active_roles, &deltas, &fg_scopes, "helium", 4),
+            Some("app-io.scope".to_string())
+        );
+        assert_eq!(
+            select_culprit_scope(&active_roles, &deltas, &fg_scopes, "helium", 1),
+            Some("app-mem.scope".to_string())
+        );
+        deltas.get_mut("app-cpu.scope").unwrap().cpu_usage_us = 10_000;
+        assert_eq!(
+            select_culprit_scope(&active_roles, &deltas, &fg_scopes, "helium", 0),
             None
         );
     }
