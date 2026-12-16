@@ -49,7 +49,7 @@ cargo build --release --locked
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build-release.ps1
 ```
 
-Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.1-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
+Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.1.0-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
 
 Частые ошибки: `cargo` не найден — закройте и заново откройте PowerShell после установки Rust или выполните `$env:Path += ";$HOME\.cargo\bin"`; запуск `.ps1` запрещён политикой — используйте форму с `-ExecutionPolicy Bypass -File`, как выше; `linker.exe` не найден — не установлен C++ workload из Build Tools, проще всего прогнать bootstrap одной командой.
 
@@ -73,6 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\uninstal
 - `syszen.exe doctor [--json]` — цветная проверка API памяти, инвариантов конфига, активной схемы питания, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, прав.
 - `syszen.exe latency [--json]` — замер точности таймера `1 мс` (`QueryPerformanceCounter` + High Resolution Waitable Timer).
 - `syszen.exe explain [live|last|<match>]` — разбор причин статтеров (**Stutter DNA**), проверка отката и сводка за сессию.
+- `syszen.exe why [--json]` — короткий разбор последнего фриза по Freeze Black Box и карточка последнего микро-эксперимента.
 - `syszen.exe ui [--port=7878]` — локальный Web Cockpit (`127.0.0.1` + `#token=` из `BCryptGenRandom` + строгий CSP).
 - `syszen.exe export-html <out.html>` — автономный offline Flight Recorder HTML.
 - `syszen.exe bench [--json]` — воспроизводимый A/B/B/A бенчмарк задержек таймера под фоновой нагрузкой.

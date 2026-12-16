@@ -818,7 +818,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
             println!(
                 r#"Register-ArgumentCompleter -Native -CommandName syszen,syszen.exe -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
-    $cmds = 'status','watch','doctor','latency','history','explain','config','completions','report','ui','export-html','bench','clean','daemon','help'
+    $cmds = 'status','watch','doctor','latency','history','explain','why','config','completions','report','ui','export-html','bench','clean','daemon','help'
     $cmds | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }}
