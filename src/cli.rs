@@ -146,8 +146,17 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         println!("{out}");
         return 0;
     }
-    let color = use_color();
-    println!("{} {}", paint(color, "1;36", "syszen"), paint(color, "1", env!("CARGO_PKG_VERSION")));
+    let ui = render::UiStyle::detect();
+    let color = ui.color;
+    let mark = if ui.unicode { "◈" } else { "*" };
+    println!(
+        "{} {}{} {} {}",
+        paint(color, "1;36", mark),
+        paint(color, "1;37", "sys"),
+        paint(color, "1;36", "zen"),
+        paint(color, "1", env!("CARGO_PKG_VERSION")),
+        paint(color, "2", "— pure-std causal governor")
+    );
     if let Some(ref s) = snap {
         let dwell_s = now_ms.saturating_sub(s.mode_since_mono_ms) / 1000;
         let age_ms = now_ms.saturating_sub(s.ts_mono_ms);
@@ -1161,7 +1170,7 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
 }
 
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cmds = "status watch doctor latency history explain config clean completions report daemon help";
+    let cmds = "status watch ui export-html doctor latency history explain bench config clean completions report daemon help";
     match shell {
         "bash" => {
             println!(
@@ -1176,8 +1185,8 @@ r#"_syszen() {{
     case "$prev" in
         config) COMPREPLY=( $(compgen -W "check show init" -- "$cur") ) ;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
-        explain) COMPREPLY=( $(compgen -W "last" -- "$cur") ) ;;
-        *) COMPREPLY=( $(compgen -W "--json --dry-run --apply --foreground --version --help" -- "$cur") ) ;;
+        explain) COMPREPLY=( $(compgen -W "last live policy" -- "$cur") ) ;;
+        *) COMPREPLY=( $(compgen -W "--json --dry-run --apply --foreground --port=7878 --version --help" -- "$cur") ) ;;
     esac
 }}
 complete -F _syszen syszen"#);
@@ -1190,11 +1199,14 @@ _syszen() {{
   local -a subcmds
   subcmds=(
     'status:One-shot system + daemon status'
-    'watch:Live top-like monitor'
-    'doctor:System and config health checks'
+    'watch:Live TUI telemetry dashboard'
+    'ui:Launch localhost Web Cockpit'
+    'export-html:Export offline Flight Recorder HTML bundle'
+    'doctor:System and invariant health checks'
     'latency:1ms timer overshoot percentiles'
     'history:Recent PSI and mode incidents'
-    'explain:Diagnose an incident record'
+    'explain:Diagnose an incident, live state, or policy memory'
+    'bench:Reproducible ABBA contention benchmark'
     'config:Check, show, or init config'
     'clean:Safe cache cleanup (dry-run default)'
     'completions:Generate shell completions'
@@ -1207,6 +1219,8 @@ _syszen() {{
     _values 'action' check show init
   elif [[ "${{words[2]}}" == "completions" ]]; then
     _values 'shell' bash zsh fish
+  elif [[ "${{words[2]}}" == "explain" ]]; then
+    _values 'target' last live policy
   fi
 }}
 _syszen "$@""#);
@@ -1215,11 +1229,14 @@ _syszen "$@""#);
         "fish" => {
             for (sub, desc) in [
                 ("status", "One-shot system + daemon status"),
-                ("watch", "Live top-like monitor"),
-                ("doctor", "System and config health checks"),
+                ("watch", "Live TUI telemetry dashboard"),
+                ("ui", "Launch localhost Web Cockpit"),
+                ("export-html", "Export offline Flight Recorder HTML bundle"),
+                ("doctor", "System and invariant health checks"),
                 ("latency", "1ms timer overshoot percentiles"),
                 ("history", "Recent PSI and mode incidents"),
-                ("explain", "Diagnose an incident record"),
+                ("explain", "Diagnose incident, live state, or policy memory"),
+                ("bench", "Reproducible ABBA contention benchmark"),
                 ("config", "Check, show, or init config"),
                 ("clean", "Safe cache cleanup"),
                 ("completions", "Generate shell completions"),
@@ -1230,6 +1247,7 @@ _syszen "$@""#);
             }
             println!("complete -c syszen -n '__fish_seen_subcommand_from config' -a 'check show init'");
             println!("complete -c syszen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'");
+            println!("complete -c syszen -n '__fish_seen_subcommand_from explain' -a 'last live policy'");
             0
         }
         other => {

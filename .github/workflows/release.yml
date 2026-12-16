@@ -23,7 +23,7 @@ jobs:
         run: |
           mkdir -p dist/syszen-${{ github.ref_name }}
           cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile dist/syszen-${{ github.ref_name }}/
-          cp -r systemd config dist/syszen-${{ github.ref_name }}/
+          cp -r systemd config assets docs packaging dist/syszen-${{ github.ref_name }}/
           tar -czf dist/syszen-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz -C dist syszen-${{ github.ref_name }}
           (cd dist && sha256sum *.tar.gz > SHA256SUMS-linux.txt)
       - uses: softprops/action-gh-release@v2
@@ -48,6 +48,9 @@ jobs:
           $stage = "dist/syszen-${{ github.ref_name }}"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target/release/syszen.exe, README.md, CHANGELOG.md, LICENSE $stage/
+          if (Test-Path README.windows.md) { Copy-Item README.windows.md $stage/ }
+          if (Test-Path packaging/windows) { Copy-Item -Recurse packaging/windows $stage/packaging-windows }
+          if (Test-Path assets) { Copy-Item -Recurse assets $stage/assets }
           Compress-Archive -Path $stage -DestinationPath "dist/syszen-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
           $hash = (Get-FileHash "dist/*.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  syszen-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip" | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt
