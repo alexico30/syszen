@@ -194,13 +194,21 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         let fsrc = find_str(&tel_raw, "frame_source").unwrap_or_else(|| "unavailable".into());
         let fps = find_f64(&tel_raw, "fps_avg").unwrap_or(0.0);
         let fps1 = find_f64(&tel_raw, "fps_1pct_low").unwrap_or(0.0);
+        let phase = find_str(&tel_raw, "phase").unwrap_or_else(|| s.mode.clone());
+        let pred_psi = find_f64(&tel_raw, "pred_psi").unwrap_or(0.0);
+        let refault_halt = find_str(&tel_raw, "refault_halt").unwrap_or_else(|| "false".into());
+        let thermal_tier = find_u64(&tel_raw, "thermal_tier").unwrap_or(0);
+        let bg_cpuset = find_str(&tel_raw, "bg_cpuset").unwrap_or_else(|| "auto".into());
         let frame_txt = if fsrc == "mangohud" {
             format!("mangohud avg={fps:.0}fps 1%low={fps1:.0}fps")
         } else {
             "unavailable (MangoHud log inactive)".to_string()
         };
         println!(
-            "Telemetry: risk={risk}/100 ({dom_sig}) | FrameTime: {frame_txt} | PolicyMemory: {p_cells} cells ({p_trust} trusted, {p_sup} suppressed)"
+            "Telemetry: risk={risk}/100 ({dom_sig}) | phase={phase} | FrameTime: {frame_txt} | PolicyMemory: {p_cells} cells ({p_trust} trusted, {p_sup} suppressed)"
+        );
+        println!(
+            "Governors: pred_psi={pred_psi:.1}ms/s refault_halt={refault_halt} thermal_tier={thermal_tier} bg_cpuset={bg_cpuset}"
         );
         if let Some(ref la) = s.last_action {
             println!(
