@@ -242,6 +242,7 @@ struct DaemonTelemetry {
     mangohud: MangoHudTailer,
     prev_drm: Option<(i32, u64, u64, u64)>,
     prev_majflt: Option<(u64, u64)>,
+    last_policy_json: String,
 }
 
 impl Default for DaemonTelemetry {
@@ -250,6 +251,7 @@ impl Default for DaemonTelemetry {
             mangohud: MangoHudTailer::default(),
             prev_drm: None,
             prev_majflt: None,
+            last_policy_json: String::new(),
         }
     }
 }
@@ -321,7 +323,11 @@ fn tick_once(
         let snap = policy.snapshot(&m, now_ms, *state_seq);
         let _ = snap.write_atomic(&state_path());
         write_runtime_json(&stutter_state_path(), &policy.stutter_live_json());
-        write_runtime_json(&policy_state_path(), &policy.policy_live_json());
+        let pjson = policy.policy_live_json();
+        if pjson != telemetry.last_policy_json {
+            write_runtime_json(&policy_state_path(), &pjson);
+            telemetry.last_policy_json = pjson;
+        }
 
         let fg_pid = procs
             .iter()

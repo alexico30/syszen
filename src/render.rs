@@ -164,18 +164,73 @@ pub fn dna_bar(shares: &StutterShares, width: usize, color: bool, unicode: bool)
     }
     let unk = width.saturating_sub(used);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(width * 3 + 64);
     for (i, &c) in counts.iter().enumerate() {
         if c > 0 {
-            let seg = glyph.repeat(c);
-            out.push_str(&paint(color, codes[i], &seg));
+            if color {
+                out.push_str("\x1b[");
+                out.push_str(codes[i]);
+                out.push('m');
+            }
+            for _ in 0..c {
+                out.push_str(glyph);
+            }
+            if color {
+                out.push_str("\x1b[0m");
+            }
         }
     }
     if unk > 0 {
-        let seg = unk_glyph.repeat(unk);
-        out.push_str(&paint(color, "90", &seg));
+        if color {
+            out.push_str("\x1b[90m");
+        }
+        for _ in 0..unk {
+            out.push_str(unk_glyph);
+        }
+        if color {
+            out.push_str("\x1b[0m");
+        }
     }
     out
+}
+
+pub fn print_policy_memory_panel(
+    store: &crate::profile::ProfileStore,
+    filter: &str,
+    json: bool,
+    now_u: u64,
+    title: &str,
+) -> i32 {
+    if json {
+        println!("{}", store.policy_json(now_u));
+        return 0;
+    }
+    let style = UiStyle::detect();
+    let cells = store.policy_cells_for(filter);
+    let mut lines = Vec::new();
+    if cells.is_empty() {
+        lines.push("No causal policy outcomes learned yet (triggers after closed-loop verify).".to_string());
+    } else {
+        for (app, c) in cells.iter().take(12) {
+            lines.push(format!(
+                "{:<16} {:<20} {:<16} mean={:+5.1}% [LCB {:+.1}..{:+.1}] p={:.0}% W={:.1} lvl={} [{}]",
+                app,
+                c.cause,
+                c.action,
+                c.mean_reward,
+                c.lcb(),
+                c.ucb(),
+                c.p_success() * 100.0,
+                c.weight,
+                c.escalation_level,
+                c.state_label(now_u)
+            ));
+        }
+    }
+    for row in panel(title, &lines, style.width.clamp(84, 118), style.color, style.unicode) {
+        println!("{row}");
+    }
+    0
 }
 
 pub fn stutter_breakdown_lines(

@@ -933,28 +933,7 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
         let filter = target.and_then(|t| t.strip_prefix("policy:")).unwrap_or("");
         let now_u = crate::sys::now_unix_secs();
         let store = ProfileStore::load_default();
-        if json {
-            println!("{}", store.policy_json(now_u));
-            return 0;
-        }
-        let style = render::UiStyle::detect();
-        let cells = store.policy_cells_for(filter);
-        let mut lines = Vec::new();
-        if cells.is_empty() {
-            lines.push("No causal policy outcomes learned yet (triggers after closed-loop verify).".to_string());
-        } else {
-            for (app, c) in cells.iter().take(12) {
-                lines.push(format!(
-                    "{:<16} {:<20} {:<16} mean={:+5.1}% [LCB {:+.1}..{:+.1}] p={:.0}% W={:.1} lvl={} [{}]",
-                    app, c.cause, c.action, c.mean_reward, c.lcb(), c.ucb(),
-                    c.p_success() * 100.0, c.weight, c.escalation_level, c.state_label(now_u)
-                ));
-            }
-        }
-        for row in render::panel("Learned Causal Policy Memory", &lines, style.width.clamp(84, 118), style.color, style.unicode) {
-            println!("{row}");
-        }
-        return 0;
+        return render::print_policy_memory_panel(&store, filter, json, now_u, "Learned Causal Policy Memory");
     }
     if target == Some("live") {
         return match fs::read_to_string(stutter_state_path()) {
