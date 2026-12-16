@@ -83,7 +83,9 @@ pub fn format_cpulist(mask: u128) -> String {
 
 fn read_small(path: &PathBuf, buf: &mut String) -> bool {
     buf.clear();
-    let Ok(mut f) = File::open(path) else { return false };
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
     f.read_to_string(buf).is_ok()
 }
 
@@ -100,7 +102,11 @@ pub fn cached_topology() -> &'static CpuTopology {
             let n = std::thread::available_parallelism()
                 .map_or(4, |p| p.get())
                 .min(MAX_CPUS);
-            topo.online_mask = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+            topo.online_mask = if n == 128 {
+                u128::MAX
+            } else {
+                (1u128 << n) - 1
+            };
         }
 
         let mut min_cap = u16::MAX;
@@ -141,16 +147,18 @@ pub fn cached_topology() -> &'static CpuTopology {
 
             let cap_p = PathBuf::from(format!("{base}/cpu_capacity"));
             let cppc_p = PathBuf::from(format!("{base}/acpi_cppc/highest_perf"));
-            let cap = if read_small(&cap_p, &mut buf) {
-                buf.trim().parse::<u16>().unwrap_or(1024)
-            } else if read_small(&cppc_p, &mut buf) {
+            let cap = if read_small(&cap_p, &mut buf) || read_small(&cppc_p, &mut buf) {
                 buf.trim().parse::<u16>().unwrap_or(1024)
             } else {
                 1024
             };
             topo.capacity[cpu] = cap;
-            if cap < min_cap { min_cap = cap; }
-            if cap > max_cap { max_cap = cap; }
+            if cap < min_cap {
+                min_cap = cap;
+            }
+            if cap > max_cap {
+                max_cap = cap;
+            }
         }
         topo.physical_cores = unique_sibs.max(1);
         topo.has_hybrid = max_cap > min_cap && (max_cap - min_cap) >= (max_cap / 8);
@@ -215,10 +223,10 @@ impl IrqMonitor {
             }
             let mut it = line.split_ascii_whitespace();
             let _irq = it.next();
-            for cpu in 0..header_cpus {
+            for slot in cur.iter_mut().take(header_cpus) {
                 let Some(tok) = it.next() else { break };
                 if let Ok(v) = tok.parse::<u64>() {
-                    cur[cpu] = cur[cpu].saturating_add(v);
+                    *slot = slot.saturating_add(v);
                 }
             }
         }
@@ -239,10 +247,14 @@ impl IrqMonitor {
                 .map(|c| rates[c])
                 .collect();
             sorted.sort_unstable();
-            let med = if n_rates > 0 { sorted[sorted.len() / 2] } else { 0 };
+            let med = if n_rates > 0 {
+                sorted[sorted.len() / 2]
+            } else {
+                0
+            };
             let thresh = 2_000u64.max(med.saturating_mul(4));
-            for cpu in 0..header_cpus {
-                if rates[cpu] > thresh {
+            for (cpu, &rate) in rates.iter().enumerate().take(header_cpus) {
+                if rate > thresh {
                     hot |= 1u128 << cpu;
                 }
             }
@@ -267,7 +279,7 @@ pub fn pick_bg_cpumask(
     if n < 4 {
         return (0, 0);
     }
-    let k = ((n + 3) / 4).max(2).min(n / 2);
+    let k = n.div_ceil(4).max(2).min(n / 2);
     let mut fg_sib_mask = 0u128;
     let mut fg_l3_mask = 0u128;
     for cpu in 0..MAX_CPUS {
@@ -343,9 +355,11 @@ mod tests {
 
     #[test]
     fn bg_mask_avoids_fg_hot_and_irq_hot_on_7800x3d() {
-        let mut topo = CpuTopology::default();
-        topo.online_mask = 0xFFFF; // 16 CPUs (0..15)
-        topo.physical_cores = 8;
+        let mut topo = CpuTopology {
+            online_mask: 0xFFFF, // 16 CPUs (0..15)
+            physical_cores: 8,
+            ..CpuTopology::default()
+        };
         for c in 0..8 {
             let sib = (1u128 << c) | (1u128 << (c + 8));
             topo.siblings[c] = sib;
@@ -359,7 +373,11 @@ mod tests {
         let (bg, _) = pick_bg_cpumask(&topo, topo.online_mask, fg_hot, irq_hot);
         assert_eq!(bg.count_ones(), 4);
         assert_eq!(bg & fg_hot, 0, "must exclude fg hot CPUs");
-        assert_eq!(bg & ((1u128 << 9) | (1u128 << 10)), 0, "must avoid fg SMT siblings");
+        assert_eq!(
+            bg & ((1u128 << 9) | (1u128 << 10)),
+            0,
+            "must avoid fg SMT siblings"
+        );
         assert_eq!(bg & irq_hot, 0, "must avoid IRQ hot CPUs");
         // Small machine (<4 CPUs) -> graceful no-op
         assert_eq!(pick_bg_cpumask(&topo, 0b11, 1, 0).0, 0);
@@ -367,9 +385,11 @@ mod tests {
 
     #[test]
     fn hybrid_cpu_prefers_ecores_for_background() {
-        let mut topo = CpuTopology::default();
-        topo.online_mask = 0xFF; // 4 P-cores (0..3 cap 1024), 4 E-cores (4..7 cap 512)
-        topo.has_hybrid = true;
+        let mut topo = CpuTopology {
+            online_mask: 0xFF, // 4 P-cores (0..3 cap 1024), 4 E-cores (4..7 cap 512)
+            has_hybrid: true,
+            ..CpuTopology::default()
+        };
         for c in 0..8 {
             topo.siblings[c] = 1u128 << c;
             topo.capacity[c] = if c < 4 { 1024 } else { 512 };

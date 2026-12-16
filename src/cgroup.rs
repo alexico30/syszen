@@ -46,7 +46,12 @@ impl CgroupManager {
     }
 
     pub fn with_root_and_ram(root: PathBuf, total_ram: u64) -> Self {
-        Self { root, total_ram, saved: HashMap::new(), cpuset_disabled: false }
+        Self {
+            root,
+            total_ram,
+            saved: HashMap::new(),
+            cpuset_disabled: false,
+        }
     }
 
     pub fn cgroup_dir(&self, rel_cgroup: &str) -> Option<PathBuf> {
@@ -98,7 +103,11 @@ impl CgroupManager {
         }
         let dir = self.dir_or_err(rel_cgroup)?;
         let saved = self.ensure_saved(&dir);
-        let total = if self.total_ram == 0 { 8 * 1024 * 1024 * 1024 } else { self.total_ram };
+        let total = if self.total_ram == 0 {
+            8 * 1024 * 1024 * 1024
+        } else {
+            self.total_ram
+        };
         let reserve = (2 * 1024 * 1024 * 1024u64).min(total / 3);
         let max_low_budget = total.saturating_sub(reserve);
         let mut writes: Vec<(&str, String)> = Vec::new();
@@ -165,7 +174,11 @@ impl CgroupManager {
                 if !saved.memory_high_dynamic {
                     writes.push(("memory.high", saved_or(&saved.memory_high, "max")));
                 }
-                let freeze = if gaming_active && allow_freeze_indexer { "1" } else { "0" };
+                let freeze = if gaming_active && allow_freeze_indexer {
+                    "1"
+                } else {
+                    "0"
+                };
                 writes.push(("cgroup.freeze", freeze.to_string()));
             }
         }
@@ -284,22 +297,44 @@ impl CgroupManager {
         }
     }
 
-    pub fn read_scope_snapshot(&self, rel_cgroup: &str, kind: &str, boosted: bool, clamped: bool) -> Option<crate::state::ScopeSnapshot> {
+    pub fn read_scope_snapshot(
+        &self,
+        rel_cgroup: &str,
+        kind: &str,
+        boosted: bool,
+        clamped: bool,
+    ) -> Option<crate::state::ScopeSnapshot> {
         let dir = self.dir_or_err(rel_cgroup).ok()?;
-        let unit = rel_cgroup.rsplit('/').next().unwrap_or(rel_cgroup).to_string();
-        let mem_cur = read_trim(&dir, "memory.current").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) / 1024;
-        let mem_low = read_trim(&dir, "memory.low").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) / 1024;
+        let unit = rel_cgroup
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_cgroup)
+            .to_string();
+        let mem_cur = read_trim(&dir, "memory.current")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024;
+        let mem_low = read_trim(&dir, "memory.low")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024;
         let mem_high = match read_trim(&dir, "memory.high").as_deref() {
             Some("max") | None => u64::MAX,
             Some(v) => v.parse::<u64>().unwrap_or(u64::MAX) / 1024,
         };
-        let cpu_weight = read_trim(&dir, "cpu.weight").and_then(|s| s.parse::<u32>().ok()).unwrap_or(100);
+        let cpu_weight = read_trim(&dir, "cpu.weight")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(100);
         let uclamp_min_x1000 = read_trim(&dir, "cpu.uclamp.min")
             .and_then(|s| s.parse::<f64>().ok())
             .map(|f| (f * 1000.0).round() as u32)
             .unwrap_or(0);
         let io_weight = read_trim(&dir, "io.weight")
-            .and_then(|s| s.split_whitespace().last().and_then(|n| n.parse::<u32>().ok()))
+            .and_then(|s| {
+                s.split_whitespace()
+                    .last()
+                    .and_then(|n| n.parse::<u32>().ok())
+            })
             .unwrap_or(100);
         Some(crate::state::ScopeSnapshot {
             unit,
@@ -319,7 +354,9 @@ impl CgroupManager {
         if bytes == 0 {
             return false;
         }
-        let Ok(dir) = self.dir_or_err(rel_cgroup) else { return false };
+        let Ok(dir) = self.dir_or_err(rel_cgroup) else {
+            return false;
+        };
         fs::write(dir.join("memory.reclaim"), format!("{bytes}\n")).is_ok()
     }
 
@@ -343,7 +380,10 @@ impl CgroupManager {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid relative cgroup path")
         })?;
         if !dir.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "cgroup dir missing"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "cgroup dir missing",
+            ));
         }
         Ok(dir)
     }
@@ -386,9 +426,13 @@ fn valid_rel_cgroup(rel: &str) -> bool {
         match component {
             Component::Normal(part) => {
                 count += 1;
-                let Some(text) = part.to_str() else { return false };
+                let Some(text) = part.to_str() else {
+                    return false;
+                };
                 if text.is_empty()
-                    || !text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':' | '\\'))
+                    || !text.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':' | '\\')
+                    })
                 {
                     return false;
                 }
@@ -402,7 +446,11 @@ fn valid_rel_cgroup(rel: &str) -> bool {
 fn read_trim(dir: &Path, name: &str) -> Option<String> {
     let text = fs::read_to_string(dir.join(name)).ok()?;
     let trimmed = text.trim();
-    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn saved_or(value: &Option<String>, fallback: &str) -> String {
@@ -461,7 +509,9 @@ fn restore_saved(dir: &Path, saved: &SavedScope) {
 }
 
 fn total_ram_bytes() -> u64 {
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else { return 0 };
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let mut parts = rest.split_whitespace();
@@ -481,7 +531,8 @@ mod tests {
     fn temp_root() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("syszen-cgroup-test-{}-{}", std::process::id(), id));
+        let root =
+            std::env::temp_dir().join(format!("syszen-cgroup-test-{}-{}", std::process::id(), id));
         let _ = fs::remove_dir_all(&root);
         assert!(fs::create_dir_all(&root).is_ok());
         root
@@ -490,7 +541,9 @@ mod tests {
     #[test]
     fn cgroup_dir_validation() {
         let manager = CgroupManager::with_root_and_ram(PathBuf::from("/sys/fs/cgroup"), 0);
-        assert!(manager.cgroup_dir("user.slice/user-1000.slice/app.slice/app-firefox.scope").is_some());
+        assert!(manager
+            .cgroup_dir("user.slice/user-1000.slice/app.slice/app-firefox.scope")
+            .is_some());
         assert!(manager.cgroup_dir("").is_none());
         assert!(manager.cgroup_dir("/etc").is_none());
         assert!(manager.cgroup_dir("../etc").is_none());
@@ -516,17 +569,41 @@ mod tests {
             assert!(fs::write(scope.join(name), value).is_ok());
         }
         let mut manager = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
-        assert!(manager.apply_role("app.slice", ScopeRole::Protected, false, false, 0).is_ok());
-        assert_eq!(fs::read_to_string(scope.join("cpu.uclamp.min")).unwrap_or_default(), "15.00");
-        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default(), "400");
-        assert!(manager.set_memory_high("app.slice", Some(1024 * 1024 * 1024)).is_ok());
-        assert!(manager.apply_role("app.slice", ScopeRole::Background, false, false, 0).is_ok());
-        assert_eq!(fs::read_to_string(scope.join("memory.high")).unwrap_or_default(), "1073741824");
+        assert!(manager
+            .apply_role("app.slice", ScopeRole::Protected, false, false, 0)
+            .is_ok());
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.uclamp.min")).unwrap_or_default(),
+            "15.00"
+        );
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default(),
+            "400"
+        );
+        assert!(manager
+            .set_memory_high("app.slice", Some(1024 * 1024 * 1024))
+            .is_ok());
+        assert!(manager
+            .apply_role("app.slice", ScopeRole::Background, false, false, 0)
+            .is_ok());
+        assert_eq!(
+            fs::read_to_string(scope.join("memory.high")).unwrap_or_default(),
+            "1073741824"
+        );
         assert!(manager.set_memory_high("app.slice", None).is_ok());
-        assert_eq!(fs::read_to_string(scope.join("memory.high")).unwrap_or_default(), "max");
+        assert_eq!(
+            fs::read_to_string(scope.join("memory.high")).unwrap_or_default(),
+            "max"
+        );
         assert!(manager.restore_dir("app.slice").is_ok());
-        assert_eq!(fs::read_to_string(scope.join("cpu.uclamp.min")).unwrap_or_default(), "0.00");
-        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default(), "100");
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.uclamp.min")).unwrap_or_default(),
+            "0.00"
+        );
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default(),
+            "100"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -542,10 +619,16 @@ mod tests {
 
         let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
         mgr.set_cpuset_cpus("bg.scope", Some("4-7")).unwrap();
-        assert_eq!(fs::read_to_string(scope.join("cpuset.cpus")).unwrap(), "4-7");
+        assert_eq!(
+            fs::read_to_string(scope.join("cpuset.cpus")).unwrap(),
+            "4-7"
+        );
         // Foreign non-empty cpuset must not be overwritten
         mgr.set_cpuset_cpus("pinned.scope", Some("4-7")).unwrap();
-        assert_eq!(fs::read_to_string(foreign.join("cpuset.cpus")).unwrap(), "0-3\n");
+        assert_eq!(
+            fs::read_to_string(foreign.join("cpuset.cpus")).unwrap(),
+            "0-3\n"
+        );
         // Restoring previously empty cpuset writes newline so kernel inherits parent
         mgr.set_cpuset_cpus("bg.scope", None).unwrap();
         assert_eq!(fs::read_to_string(scope.join("cpuset.cpus")).unwrap(), "\n");

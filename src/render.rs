@@ -209,7 +209,10 @@ pub fn print_policy_memory_panel(
     let cells = store.policy_cells_for(filter);
     let mut lines = Vec::new();
     if cells.is_empty() {
-        lines.push("No causal policy outcomes learned yet (triggers after closed-loop verify).".to_string());
+        lines.push(
+            "No causal policy outcomes learned yet (triggers after closed-loop verify)."
+                .to_string(),
+        );
     } else {
         for (app, c) in cells.iter().take(12) {
             lines.push(format!(
@@ -227,7 +230,13 @@ pub fn print_policy_memory_panel(
             ));
         }
     }
-    for row in panel(title, &lines, style.width.clamp(84, 118), style.color, style.unicode) {
+    for row in panel(
+        title,
+        &lines,
+        style.width.clamp(84, 118),
+        style.color,
+        style.unicode,
+    ) {
         println!("{row}");
     }
     0
@@ -250,7 +259,10 @@ pub fn stutter_breakdown_lines(
     let codes = ["36", "33", "35", "34", "31", "93", "91"];
     let mut out = Vec::new();
     let dna = dna_bar(&sh, bar_width.clamp(16, 48), color, unicode);
-    out.push(format!("DNA Bar  : [{dna}]  conf={:.0}%", sh.confidence * 100.0));
+    out.push(format!(
+        "DNA Bar  : [{dna}]  conf={:.0}%",
+        sh.confidence * 100.0
+    ));
     let mut order: Vec<(usize, f64)> = (0..7).map(|i| (i, sh.shares[i])).collect();
     order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     for (idx, val) in order {
@@ -258,7 +270,11 @@ pub fn stutter_breakdown_lines(
             continue;
         }
         sh.dominant_idx = sh.dominant_idx.or(Some(idx));
-        let lbl = paint(color, codes[idx], &format!("{:<24}", crate::stutter::CAUSES[idx]));
+        let lbl = paint(
+            color,
+            codes[idx],
+            &format!("{:<24}", crate::stutter::CAUSES[idx]),
+        );
         let mini = bar(val, 14, color, unicode);
         out.push(format!("  {lbl} {mini}"));
     }
@@ -336,8 +352,14 @@ pub fn try_print_stutter_dna_incident(raw: &str, style: UiStyle) -> bool {
     ];
     if let Some(act) = action {
         let outcome_str = match outcome {
-            Some(pct) if pct >= 0.0 => paint(style.color, "32", &format!("improved -{pct:.1}% stall")),
-            Some(pct) => paint(style.color, "31", &format!("worsened +{:.1}% (rolled back)", -pct)),
+            Some(pct) if pct >= 0.0 => {
+                paint(style.color, "32", &format!("improved -{pct:.1}% stall"))
+            }
+            Some(pct) => paint(
+                style.color,
+                "31",
+                &format!("worsened +{:.1}% (rolled back)", -pct),
+            ),
             None => "verifying".to_string(),
         };
         panel_lines.push(format!("Action   : {act}  [{outcome_str}]"));
@@ -350,7 +372,13 @@ pub fn try_print_stutter_dna_incident(raw: &str, style: UiStyle) -> bool {
         style.color,
         style.unicode,
     ));
-    for row in panel("Stutter DNA Incident", &panel_lines, box_w, style.color, style.unicode) {
+    for row in panel(
+        "Stutter DNA Incident",
+        &panel_lines,
+        box_w,
+        style.color,
+        style.unicode,
+    ) {
         println!("{row}");
     }
     true
@@ -386,8 +414,8 @@ pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle
         }
     }
     if dna_count >= 2 && total_w > 0.0 {
-        for i in 0..7 {
-            agg[i] /= total_w;
+        for slot in &mut agg {
+            *slot /= total_w;
         }
         let mut rollup = stutter_breakdown_lines(
             &agg,
@@ -397,7 +425,10 @@ pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle
             style.color,
             style.unicode,
         );
-        rollup.insert(0, format!("Time-weighted across {dna_count} Stutter DNA incidents"));
+        rollup.insert(
+            0,
+            format!("Time-weighted across {dna_count} Stutter DNA incidents"),
+        );
         println!();
         for row in panel(
             "Session Stutter DNA Rollup",
@@ -411,7 +442,13 @@ pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle
     }
 }
 
-pub fn panel(title: &str, lines: &[String], width: usize, color: bool, unicode: bool) -> Vec<String> {
+pub fn panel(
+    title: &str,
+    lines: &[String],
+    width: usize,
+    color: bool,
+    unicode: bool,
+) -> Vec<String> {
     let w = width.max(24);
     let inner = w.saturating_sub(4);
     let (tl, tr, bl, br, hz, vt) = if unicode {
@@ -483,12 +520,23 @@ mod tests {
     fn golden_panel_alignment_widths_60_80_100() {
         for width in [60usize, 80, 100] {
             let lines = vec![
-                format!("RAM  {}  {}", bar(0.61, 10, true, true), sparkline(&[1.0, 4.0, 8.0, 2.0], 10.0, 8, true)),
-                format!("DNA  {}", dna_bar(&StutterShares::default(), 20, true, true)),
+                format!(
+                    "RAM  {}  {}",
+                    bar(0.61, 10, true, true),
+                    sparkline(&[1.0, 4.0, 8.0, 2.0], 10.0, 8, true)
+                ),
+                format!(
+                    "DNA  {}",
+                    dna_bar(&StutterShares::default(), 20, true, true)
+                ),
             ];
             let rendered = panel("syszen", &lines, width, true, true);
             for row in rendered {
-                assert_eq!(visible_width(&row), width, "row width mismatch for {width}: {row}");
+                assert_eq!(
+                    visible_width(&row),
+                    width,
+                    "row width mismatch for {width}: {row}"
+                );
             }
         }
     }

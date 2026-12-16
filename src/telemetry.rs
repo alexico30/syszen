@@ -56,7 +56,11 @@ impl MangoHudTailer {
             }
             let Ok(meta) = entry.metadata() else { continue };
             let Ok(mtime) = meta.modified() else { continue };
-            if now.duration_since(mtime).unwrap_or(Duration::from_secs(999)) > Duration::from_secs(120) {
+            if now
+                .duration_since(mtime)
+                .unwrap_or(Duration::from_secs(999))
+                > Duration::from_secs(120)
+            {
                 continue;
             }
             if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
@@ -242,7 +246,11 @@ pub fn read_drm_fdinfo_engine_ns(pid: i32) -> Option<(u64, u64)> {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim();
                 if kl.starts_with("drm-engine-") && !kl.starts_with("drm-engine-capacity-") {
-                    if let Some(ns) = v.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(ns) = v
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
                         total_ns = total_ns.saturating_add(ns);
                         engines = engines.saturating_add(1);
                     }
@@ -253,7 +261,11 @@ pub fn read_drm_fdinfo_engine_ns(pid: i32) -> Option<(u64, u64)> {
             break;
         }
     }
-    if saw_drm { Some((total_ns, engines.max(1))) } else { None }
+    if saw_drm {
+        Some((total_ns, engines.max(1)))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,13 +287,33 @@ pub struct ResponsivenessScore {
 
 pub fn compute_responsiveness_risk(inp: &ResponsivenessInput) -> ResponsivenessScore {
     let comps: [(&'static str, f64, f64); 7] = [
-        ("scheduler_wait", (inp.cpu_wait_ratio / 0.15).clamp(0.0, 3.0), 0.30),
-        ("memory_psi", (inp.mem_psi_some10 / 4.0).clamp(0.0, 3.0), 0.20),
+        (
+            "scheduler_wait",
+            (inp.cpu_wait_ratio / 0.15).clamp(0.0, 3.0),
+            0.30,
+        ),
+        (
+            "memory_psi",
+            (inp.mem_psi_some10 / 4.0).clamp(0.0, 3.0),
+            0.20,
+        ),
         ("cpu_psi", (inp.cpu_psi_some10 / 8.0).clamp(0.0, 3.0), 0.15),
-        ("major_faults", (inp.majflt_per_sec / 12.0).clamp(0.0, 3.0), 0.15),
+        (
+            "major_faults",
+            (inp.majflt_per_sec / 12.0).clamp(0.0, 3.0),
+            0.15,
+        ),
         ("io_psi", (inp.io_psi_some10 / 8.0).clamp(0.0, 3.0), 0.10),
-        ("gpu_saturation", ((inp.gpu_busy_ratio - 0.85) / 0.15).clamp(0.0, 2.0), 0.05),
-        ("canary_jitter", (inp.canary_p95_ms / 1.5).clamp(0.0, 3.0), 0.05),
+        (
+            "gpu_saturation",
+            ((inp.gpu_busy_ratio - 0.85) / 0.15).clamp(0.0, 2.0),
+            0.05,
+        ),
+        (
+            "canary_jitter",
+            (inp.canary_p95_ms / 1.5).clamp(0.0, 3.0),
+            0.05,
+        ),
     ];
     let mut sum = 0.0f64;
     let mut dom = "clean";
@@ -366,7 +398,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("syszen_mh_test_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let csv = dir.join("game_test.csv");
-        fs::write(&csv, "os,cpu,fps,frametime\nlinux,50,120.0,8.3\nlinux,52,100.0,10.0\nlinux,60,50.0,20.0\n").unwrap();
+        fs::write(
+            &csv,
+            "os,cpu,fps,frametime\nlinux,50,120.0,8.3\nlinux,52,100.0,10.0\nlinux,60,50.0,20.0\n",
+        )
+        .unwrap();
         let mut tailer = MangoHudTailer::default();
         let m1 = tailer.poll(1000, Some(&csv));
         assert_eq!(m1.source, "mangohud");

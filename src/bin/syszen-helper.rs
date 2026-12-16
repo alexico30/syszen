@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use syszen::procfs::{read_pid_starttime, read_pid_uid};
 use syszen::proto::{
-    GpuProfile, HelperCmd, HelperRequest, HelperResponse, HELPER_MADV_CHUNK_BYTES,
-    HELPER_MAX_IOV, HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE,
-    HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
+    GpuProfile, HelperCmd, HelperRequest, HelperResponse, HELPER_MADV_CHUNK_BYTES, HELPER_MAX_IOV,
+    HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE, HW_FLAG_DMA_LATENCY,
+    HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
 };
 use syszen::sys::{
     open_raw_fd, owned_fd_write_i32, peer_cred, process_madvise_slices, seqpacket_accept,
-    seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd, Epoll, EpollEvent, SignalFd,
-    EPOLLERR, EPOLLHUP, EPOLLIN, MADV_COLD, MADV_PAGEOUT, O_CLOEXEC, O_RDWR, SIGINT, SIGTERM,
+    seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd, Epoll, EpollEvent, SignalFd, EPOLLERR,
+    EPOLLHUP, EPOLLIN, MADV_COLD, MADV_PAGEOUT, O_CLOEXEC, O_RDWR, SIGINT, SIGTERM,
 };
 
 const TOKEN_LISTEN: u64 = 1;
@@ -172,14 +172,10 @@ impl HwBoostGuard {
         }
         self.gpu_saved = true;
         for device in amd_gpu_devices() {
-            let Some(level) =
-                read_trim(&device.join("power_dpm_force_performance_level"))
-            else {
+            let Some(level) = read_trim(&device.join("power_dpm_force_performance_level")) else {
                 continue;
             };
-            let Ok(profile_text) =
-                fs::read_to_string(device.join("pp_power_profile_mode"))
-            else {
+            let Ok(profile_text) = fs::read_to_string(device.join("pp_power_profile_mode")) else {
                 continue;
             };
             let Some(active_index) = parse_pp_active_index(&profile_text) else {
@@ -277,10 +273,7 @@ impl HwBoostGuard {
 
         for (device, level, active_index) in std::mem::take(&mut self.saved_gpu) {
             let _ = write_value(&device.join("pp_power_profile_mode"), &active_index);
-            let _ = write_value(
-                &device.join("power_dpm_force_performance_level"),
-                &level,
-            );
+            let _ = write_value(&device.join("power_dpm_force_performance_level"), &level);
         }
         self.gpu_saved = false;
 
@@ -294,9 +287,7 @@ impl HwBoostGuard {
     }
 
     fn check_heartbeat_timeout(&mut self) {
-        if self.active_owner_uid.is_some()
-            && self.last_heartbeat.elapsed() > HEARTBEAT_TIMEOUT
-        {
+        if self.active_owner_uid.is_some() && self.last_heartbeat.elapsed() > HEARTBEAT_TIMEOUT {
             self.restore();
         }
     }
@@ -321,8 +312,7 @@ fn parse_cold_anon_ranges(maps_text: &str, max_bytes: usize) -> Vec<(usize, usiz
             break;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let [addr_range, perms, _offset, _dev, inode, rest @ ..] = fields.as_slice()
-        else {
+        let [addr_range, perms, _offset, _dev, inode, rest @ ..] = fields.as_slice() else {
             continue;
         };
         if *perms != "rw-p" {
@@ -560,22 +550,19 @@ fn handle_request(
 
 fn send_response(client: &OwnedFd, response: &HelperResponse) {
     let payload = response.as_bytes();
-    let _ = seqpacket_send_fd(client.as_raw_fd(), &payload, None);
+    let _ = seqpacket_send_fd(client.as_raw_fd(), payload, None);
 }
 
 fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard) {
     let mut buffer = [0u8; 4096];
-    let (received, attached_fd) =
-        match seqpacket_recv_fd(client.as_raw_fd(), &mut buffer) {
-            Ok(result) => result,
-            Err(_) => return,
-        };
+    let (received, attached_fd) = match seqpacket_recv_fd(client.as_raw_fd(), &mut buffer) {
+        Ok(result) => result,
+        Err(_) => return,
+    };
     if received == 0 {
         return;
     }
-    let Some(req) =
-        HelperRequest::from_bytes(buffer.get(..received).unwrap_or(&[]))
-    else {
+    let Some(req) = HelperRequest::from_bytes(buffer.get(..received).unwrap_or(&[])) else {
         send_response(&client, &HelperResponse::err(0, EINVAL));
         return;
     };
@@ -628,10 +615,7 @@ fn run() -> io::Result<()> {
                 }
                 continue;
             }
-            match seqpacket_accept(
-                listen_fd.as_raw_fd(),
-                Duration::from_millis(100),
-            ) {
+            match seqpacket_accept(listen_fd.as_raw_fd(), Duration::from_millis(100)) {
                 Ok(Some(client)) => handle_client(client, &mut guard),
                 Ok(None) => {}
                 Err(error)

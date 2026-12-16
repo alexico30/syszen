@@ -1,8 +1,8 @@
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -114,7 +114,11 @@ impl PolicyCell {
 
     pub fn p_success(&self) -> f64 {
         let d = self.alpha + self.beta;
-        if d > 0.0 { self.alpha / d } else { 0.5 }
+        if d > 0.0 {
+            self.alpha / d
+        } else {
+            0.5
+        }
     }
 
     pub fn state_label(&self, now_unix: u64) -> &'static str {
@@ -174,7 +178,13 @@ impl PolicyCell {
         }
     }
 
-    pub fn observe_outcome(&mut self, reward_pct: f64, quality: f64, now_unix: u64, new_session: bool) {
+    pub fn observe_outcome(
+        &mut self,
+        reward_pct: f64,
+        quality: f64,
+        now_unix: u64,
+        new_session: bool,
+    ) {
         self.decay_to(now_unix);
         let q = quality.clamp(0.1, 1.0);
         let reward = reward_pct.clamp(-100.0, 100.0);
@@ -263,11 +273,23 @@ impl PolicyCell {
         Some(Self {
             cause,
             action,
-            weight: p[2].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?,
+            weight: p[2]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)?,
             mean_reward: p[3].parse::<f64>().ok().filter(|v| v.is_finite())?,
-            m2: p[4].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?,
-            alpha: p[5].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 1.0)?,
-            beta: p[6].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 1.0)?,
+            m2: p[4]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)?,
+            alpha: p[5]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 1.0)?,
+            beta: p[6]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 1.0)?,
             consecutive_failures: p[7].parse().ok()?,
             decisive_failures: p[8].parse().ok()?,
             escalation_level: p[9].parse::<u8>().ok()?.min(2),
@@ -344,7 +366,10 @@ pub fn normalize_app_key(cgroup_or_comm: &str) -> String {
     for prefix in ["app-cinnamon-", "app-flatpak-", "app-"] {
         if let Some(after) = s.strip_prefix(prefix) {
             if let Some((base, suffix)) = after.rsplit_once('-') {
-                if !base.is_empty() && suffix.len() >= 4 && suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.') {
+                if !base.is_empty()
+                    && suffix.len() >= 4
+                    && suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+                {
                     return clean_key(base);
                 }
             }
@@ -385,11 +410,21 @@ impl ProfileStore {
             if key.is_empty() {
                 continue;
             }
-            let Ok(ewma_pss_kb) = parts[1].parse::<u64>() else { continue };
-            let Ok(peak_pss_kb) = parts[2].parse::<u64>() else { continue };
-            let Ok(samples) = parts[3].parse::<u64>() else { continue };
-            let Ok(refault_hits) = parts[4].parse::<u64>() else { continue };
-            let Ok(last_seen_unix) = parts[5].parse::<u64>() else { continue };
+            let Ok(ewma_pss_kb) = parts[1].parse::<u64>() else {
+                continue;
+            };
+            let Ok(peak_pss_kb) = parts[2].parse::<u64>() else {
+                continue;
+            };
+            let Ok(samples) = parts[3].parse::<u64>() else {
+                continue;
+            };
+            let Ok(refault_hits) = parts[4].parse::<u64>() else {
+                continue;
+            };
+            let Ok(last_seen_unix) = parts[5].parse::<u64>() else {
+                continue;
+            };
             let mut policies = Vec::new();
             let mut extra_cols = Vec::new();
             for col in &parts[6..] {
@@ -433,8 +468,10 @@ impl ProfileStore {
         }
         let tmp = path.with_file_name(format!("profiles.tsv.tmp.{}", os_pid()));
         let mut rows: Vec<&AppProfile> = self.profiles.values().collect();
-        rows.sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
-        let mut content = String::from("# key\tewma_pss_kb\tpeak_pss_kb\tsamples\trefault_hits\tlast_seen_unix\n");
+        rows.sort_by_key(|a| std::cmp::Reverse(a.last_seen_unix));
+        let mut content = String::from(
+            "# key\tewma_pss_kb\tpeak_pss_kb\tsamples\trefault_hits\tlast_seen_unix\n",
+        );
         for p in rows.into_iter().take(MAX_PROFILES) {
             content.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}",
@@ -473,16 +510,19 @@ impl ProfileStore {
         if key.is_empty() || pss_kb < 32 * 1024 {
             return;
         }
-        let entry = self.profiles.entry(key.to_string()).or_insert_with(|| AppProfile {
-            key: key.to_string(),
-            ewma_pss_kb: pss_kb,
-            peak_pss_kb: pss_kb,
-            samples: 0,
-            refault_hits: 0,
-            last_seen_unix: now_unix,
-            policies: Vec::new(),
-            extra_cols: Vec::new(),
-        });
+        let entry = self
+            .profiles
+            .entry(key.to_string())
+            .or_insert_with(|| AppProfile {
+                key: key.to_string(),
+                ewma_pss_kb: pss_kb,
+                peak_pss_kb: pss_kb,
+                samples: 0,
+                refault_hits: 0,
+                last_seen_unix: now_unix,
+                policies: Vec::new(),
+                extra_cols: Vec::new(),
+            });
         if entry.samples == 0 {
             entry.ewma_pss_kb = pss_kb;
         } else {
@@ -515,16 +555,19 @@ impl ProfileStore {
         if key.is_empty() || c.is_empty() || a.is_empty() {
             return;
         }
-        let entry = self.profiles.entry(key.clone()).or_insert_with(|| AppProfile {
-            key,
-            ewma_pss_kb: 0,
-            peak_pss_kb: 0,
-            samples: 0,
-            refault_hits: 0,
-            last_seen_unix: now_unix,
-            policies: Vec::new(),
-            extra_cols: Vec::new(),
-        });
+        let entry = self
+            .profiles
+            .entry(key.clone())
+            .or_insert_with(|| AppProfile {
+                key,
+                ewma_pss_kb: 0,
+                peak_pss_kb: 0,
+                samples: 0,
+                refault_hits: 0,
+                last_seen_unix: now_unix,
+                policies: Vec::new(),
+                extra_cols: Vec::new(),
+            });
         if let Some(cell) = entry
             .policies
             .iter_mut()
@@ -534,16 +577,17 @@ impl ProfileStore {
         } else {
             if entry.policies.len() >= MAX_POLICY_CELLS_PER_APP {
                 // Evict lowest weight non-cooldown cell first
-                if let Some((drop_idx, _)) = entry
-                    .policies
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, x), (_, y)| {
+                if let Some((drop_idx, _)) =
+                    entry.policies.iter().enumerate().min_by(|(_, x), (_, y)| {
                         let x_cool = now_unix < x.cooldown_until_unix;
                         let y_cool = now_unix < y.cooldown_until_unix;
                         x_cool
                             .cmp(&y_cool)
-                            .then_with(|| x.weight.partial_cmp(&y.weight).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| {
+                                x.weight
+                                    .partial_cmp(&y.weight)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .then_with(|| x.last_seen_unix.cmp(&y.last_seen_unix))
                     })
                 {
@@ -558,7 +602,13 @@ impl ProfileStore {
         self.dirty = true;
     }
 
-    pub fn policy_decision(&self, app_key: &str, cause: &str, action: &str, now_unix: u64) -> PolicyDecision {
+    pub fn policy_decision(
+        &self,
+        app_key: &str,
+        cause: &str,
+        action: &str,
+        now_unix: u64,
+    ) -> PolicyDecision {
         let key = clean_key(app_key);
         let c = sanitize_token(cause);
         let a = sanitize_token(action);
@@ -603,7 +653,11 @@ impl ProfileStore {
                 out.push((prof.key.clone(), cell));
             }
         }
-        out.sort_by(|a, b| b.1.weight.partial_cmp(&a.1.weight).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| {
+            b.1.weight
+                .partial_cmp(&a.1.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         out
     }
 
@@ -611,7 +665,10 @@ impl ProfileStore {
         use std::fmt::Write;
         let (total, sup, tr) = self.policy_stats(now_unix);
         let mut out = String::with_capacity(64 + total * 160);
-        let _ = write!(out, r#"{{"cells":{total},"suppressed":{sup},"trusted":{tr},"items":["#);
+        let _ = write!(
+            out,
+            r#"{{"cells":{total},"suppressed":{sup},"trusted":{tr},"items":["#
+        );
         for (i, (app, cell)) in self.policy_cells_for("").into_iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -665,13 +722,15 @@ impl ProfileStore {
     }
 
     pub fn is_pageout_sensitive(&self, key: &str) -> bool {
-        self.profiles
-            .get(key)
-            .is_some_and(|p| p.refault_hits >= 3)
+        self.profiles.get(key).is_some_and(|p| p.refault_hits >= 3)
     }
 
     pub fn len(&self) -> usize {
         self.profiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -680,7 +739,7 @@ impl ProfileStore {
 
     pub fn top_profiles(&self, limit: usize) -> Vec<AppProfile> {
         let mut all: Vec<AppProfile> = self.profiles.values().cloned().collect();
-        all.sort_by(|a, b| b.ewma_pss_kb.cmp(&a.ewma_pss_kb));
+        all.sort_by_key(|a| std::cmp::Reverse(a.ewma_pss_kb));
         all.truncate(limit);
         all
     }
@@ -706,7 +765,9 @@ mod tests {
     #[test]
     fn normalizes_scopes_cleanly() {
         assert_eq!(
-            normalize_app_key("user.slice/user-1000.slice/user@1000.service/app.slice/steam_app_730.scope"),
+            normalize_app_key(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/steam_app_730.scope"
+            ),
             "steam_app_730"
         );
         assert_eq!(
@@ -753,17 +814,62 @@ mod tests {
         assert_eq!(store.len(), 1);
         // Two decisive failures suppress the action for 14 days
         let base_t = 1_760_000_000u64;
-        store.record_policy_outcome("steam_app_730", "io_wait_contention", "io_weight_clamp", -30.0, 1.0, base_t);
-        store.record_policy_outcome("steam_app_730", "io_wait_contention", "io_weight_clamp", -25.0, 1.0, base_t + 60);
-        let dec = store.policy_decision("steam_app_730", "io_wait_contention", "io_weight_clamp", base_t + 120);
+        store.record_policy_outcome(
+            "steam_app_730",
+            "io_wait_contention",
+            "io_weight_clamp",
+            -30.0,
+            1.0,
+            base_t,
+        );
+        store.record_policy_outcome(
+            "steam_app_730",
+            "io_wait_contention",
+            "io_weight_clamp",
+            -25.0,
+            1.0,
+            base_t + 60,
+        );
+        let dec = store.policy_decision(
+            "steam_app_730",
+            "io_wait_contention",
+            "io_weight_clamp",
+            base_t + 120,
+        );
         assert!(!dec.allow);
         assert_eq!(dec.state, "suppressed");
 
         // Consistent strong outcomes across 3 distinct sessions unlock escalation
-        store.record_policy_outcome("steam_app_730", "direct_reclaim_stall", "direct_reclaim_trim", 42.0, 1.0, base_t);
-        store.record_policy_outcome("steam_app_730", "direct_reclaim_stall", "direct_reclaim_trim", 38.0, 1.0, base_t + 20_000);
-        store.record_policy_outcome("steam_app_730", "direct_reclaim_stall", "direct_reclaim_trim", 40.0, 1.0, base_t + 40_000);
-        let esc = store.policy_decision("steam_app_730", "direct_reclaim_stall", "direct_reclaim_trim", base_t + 40_010);
+        store.record_policy_outcome(
+            "steam_app_730",
+            "direct_reclaim_stall",
+            "direct_reclaim_trim",
+            42.0,
+            1.0,
+            base_t,
+        );
+        store.record_policy_outcome(
+            "steam_app_730",
+            "direct_reclaim_stall",
+            "direct_reclaim_trim",
+            38.0,
+            1.0,
+            base_t + 20_000,
+        );
+        store.record_policy_outcome(
+            "steam_app_730",
+            "direct_reclaim_stall",
+            "direct_reclaim_trim",
+            40.0,
+            1.0,
+            base_t + 40_000,
+        );
+        let esc = store.policy_decision(
+            "steam_app_730",
+            "direct_reclaim_stall",
+            "direct_reclaim_trim",
+            base_t + 40_010,
+        );
         assert!(esc.allow);
         assert!(esc.escalation_level >= 1);
         assert_eq!(esc.state, "trusted");
@@ -773,7 +879,12 @@ mod tests {
         assert!(raw.contains("extra_v99=keepme"));
         assert!(raw.contains("pol1="));
         let reloaded = ProfileStore::load_from(&path);
-        let dec2 = reloaded.policy_decision("steam_app_730", "io_wait_contention", "io_weight_clamp", base_t + 120);
+        let dec2 = reloaded.policy_decision(
+            "steam_app_730",
+            "io_wait_contention",
+            "io_weight_clamp",
+            base_t + 120,
+        );
         assert!(!dec2.allow);
         let _ = fs::remove_dir_all(&dir);
     }

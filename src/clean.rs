@@ -39,7 +39,9 @@ struct Collected {
 const DIR_FLAGS: i32 = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 
 fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    let s = path.to_str().ok_or_else(|| io::Error::from_raw_os_error(22))?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| io::Error::from_raw_os_error(22))?;
     open_raw_fd(s, DIR_FLAGS, 0)
 }
 
@@ -68,7 +70,9 @@ fn collect(root: &Path) -> io::Result<Collected> {
                 }
             };
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else { continue };
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
             let metadata = match fstatat_nofollow(dir_fd.as_raw_fd(), name_str) {
                 Ok(metadata) => metadata,
                 Err(_) => {
@@ -78,10 +82,17 @@ fn collect(root: &Path) -> io::Result<Collected> {
             };
             let rel = rel_dir.join(&name);
             let kind = metadata.mode() & 0o170000;
-            let mtime = if metadata.mtime_sec() < 0 { 0 } else { metadata.mtime_sec() as u64 };
+            let mtime = if metadata.mtime_sec() < 0 {
+                0
+            } else {
+                metadata.mtime_sec() as u64
+            };
             let size = metadata.size().max(0) as u64;
             if kind == 0o040000 {
-                dirs.push(DirEntry { rel: rel.clone(), mtime });
+                dirs.push(DirEntry {
+                    rel: rel.clone(),
+                    mtime,
+                });
                 match openat2_beneath(dir_fd.as_raw_fd(), name_str, DIR_FLAGS) {
                     Ok(child) => stack.push((child, rel)),
                     Err(_) => errors = errors.saturating_add(1),
@@ -91,7 +102,12 @@ fn collect(root: &Path) -> io::Result<Collected> {
             }
         }
     }
-    Ok(Collected { root_fd, files, dirs, errors })
+    Ok(Collected {
+        root_fd,
+        files,
+        dirs,
+        errors,
+    })
 }
 
 fn parent_fd(root_fd: &OwnedFd, rel: &Path) -> io::Result<OwnedFd> {
@@ -99,20 +115,28 @@ fn parent_fd(root_fd: &OwnedFd, rel: &Path) -> io::Result<OwnedFd> {
     if parent.as_os_str().is_empty() {
         openat2_beneath(root_fd.as_raw_fd(), ".", DIR_FLAGS)
     } else {
-        let ps = parent.to_str().ok_or_else(|| io::Error::from_raw_os_error(22))?;
+        let ps = parent
+            .to_str()
+            .ok_or_else(|| io::Error::from_raw_os_error(22))?;
         openat2_beneath(root_fd.as_raw_fd(), ps, DIR_FLAGS)
     }
 }
 
 fn delete_file(root_fd: &OwnedFd, entry: &FileEntry, dry_run: bool) -> io::Result<bool> {
-    let Some(name_str) = entry.rel.file_name().and_then(|s| s.to_str()) else { return Ok(false) };
+    let Some(name_str) = entry.rel.file_name().and_then(|s| s.to_str()) else {
+        return Ok(false);
+    };
     let parent = parent_fd(root_fd, &entry.rel)?;
     let metadata = fstatat_nofollow(parent.as_raw_fd(), name_str)?;
     let size = metadata.size().max(0) as u64;
     if metadata.mode() & 0o170000 != 0o100000 || size != entry.size {
         return Ok(false);
     }
-    let mtime = if metadata.mtime_sec() < 0 { 0 } else { metadata.mtime_sec() as u64 };
+    let mtime = if metadata.mtime_sec() < 0 {
+        0
+    } else {
+        metadata.mtime_sec() as u64
+    };
     if mtime != entry.mtime {
         return Ok(false);
     }
@@ -124,13 +148,16 @@ fn delete_file(root_fd: &OwnedFd, entry: &FileEntry, dry_run: bool) -> io::Resul
 }
 
 fn delete_dir(root_fd: &OwnedFd, entry: &DirEntry) -> io::Result<bool> {
-    let Some(name_str) = entry.rel.file_name().and_then(|s| s.to_str()) else { return Ok(false) };
+    let Some(name_str) = entry.rel.file_name().and_then(|s| s.to_str()) else {
+        return Ok(false);
+    };
     let parent = parent_fd(root_fd, &entry.rel)?;
     let metadata = fstatat_nofollow(parent.as_raw_fd(), name_str)?;
     if metadata.mode() & 0o170000 != 0o040000 {
         return Ok(false);
     }
-    match unlinkat_name(parent.as_raw_fd(), name_str, 0x200) { // AT_REMOVEDIR
+    match unlinkat_name(parent.as_raw_fd(), name_str, 0x200) {
+        // AT_REMOVEDIR
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -138,7 +165,10 @@ fn delete_dir(root_fd: &OwnedFd, entry: &DirEntry) -> io::Result<bool> {
 
 pub fn dir_usage_bytes(path: &Path) -> u64 {
     match collect(path) {
-        Ok(collected) => collected.files.iter().fold(0u64, |sum, file| sum.saturating_add(file.size)),
+        Ok(collected) => collected
+            .files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.size)),
         Err(_) => 0,
     }
 }
@@ -146,7 +176,10 @@ pub fn dir_usage_bytes(path: &Path) -> u64 {
 pub fn clean_dir_safe(path: &Path, max_age_sec: u64, dry_run: bool) -> io::Result<CleanStats> {
     let collected = collect(path)?;
     let now = now_unix_secs();
-    let mut stats = CleanStats { errors: collected.errors, ..CleanStats::default() };
+    let mut stats = CleanStats {
+        errors: collected.errors,
+        ..CleanStats::default()
+    };
     for file in &collected.files {
         if now.saturating_sub(file.mtime) < max_age_sec {
             continue;
@@ -162,7 +195,7 @@ pub fn clean_dir_safe(path: &Path, max_age_sec: u64, dry_run: bool) -> io::Resul
     }
     if !dry_run {
         let mut dirs = collected.dirs.clone();
-        dirs.sort_by(|a, b| b.rel.components().count().cmp(&a.rel.components().count()));
+        dirs.sort_by_key(|a| std::cmp::Reverse(a.rel.components().count()));
         for dir in &dirs {
             if now.saturating_sub(dir.mtime) < max_age_sec {
                 continue;
@@ -185,8 +218,14 @@ pub fn clean_dir_max_bytes(
 ) -> io::Result<CleanStats> {
     let collected = collect(path)?;
     let now = now_unix_secs();
-    let mut total = collected.files.iter().fold(0u64, |sum, file| sum.saturating_add(file.size));
-    let mut stats = CleanStats { errors: collected.errors, ..CleanStats::default() };
+    let mut total = collected
+        .files
+        .iter()
+        .fold(0u64, |sum, file| sum.saturating_add(file.size));
+    let mut stats = CleanStats {
+        errors: collected.errors,
+        ..CleanStats::default()
+    };
     if total <= max_bytes {
         return Ok(stats);
     }
@@ -242,12 +281,20 @@ pub fn clean_user_tmp_top(uid: u32, max_age_sec: u64, dry_run: bool) -> CleanSta
         if metadata.uid() != uid || metadata.mode() & 0o170000 != 0o100000 {
             continue;
         }
-        let mtime = if metadata.mtime_sec() < 0 { 0 } else { metadata.mtime_sec() as u64 };
+        let mtime = if metadata.mtime_sec() < 0 {
+            0
+        } else {
+            metadata.mtime_sec() as u64
+        };
         if now.saturating_sub(mtime) < max_age_sec {
             continue;
         }
         let size = metadata.size().max(0) as u64;
-        let file = FileEntry { rel: PathBuf::from(&name), size, mtime };
+        let file = FileEntry {
+            rel: PathBuf::from(&name),
+            size,
+            mtime,
+        };
         match delete_file(&root_fd, &file, dry_run) {
             Ok(true) => {
                 stats.files_removed = stats.files_removed.saturating_add(1);
@@ -275,7 +322,8 @@ mod tests {
     fn temp_dir() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("syszen-clean-test-{}-{}", std::process::id(), id));
+        let dir =
+            std::env::temp_dir().join(format!("syszen-clean-test-{}-{}", std::process::id(), id));
         let _ = fs::remove_dir_all(&dir);
         assert!(fs::create_dir_all(dir.join("nested")).is_ok());
         dir

@@ -43,7 +43,9 @@ impl ProcEntry {
     }
 }
 
-fn parse_after_comm(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64, u64)> {
+type StatFields = (char, i32, u64, u64, u64, u32, u64, u64);
+
+fn parse_after_comm(stat_text: &str) -> Option<StatFields> {
     let rparen = stat_text.rfind(')')?;
     let after = stat_text.get(rparen + 2..)?;
     let mut it = after.split_ascii_whitespace();
@@ -70,7 +72,16 @@ fn parse_after_comm(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u
             _ => {}
         }
     }
-    Some((state, ppid, majflt, utime, stime, num_threads, starttime?, rss_pages))
+    Some((
+        state,
+        ppid,
+        majflt,
+        utime,
+        stime,
+        num_threads,
+        starttime?,
+        rss_pages,
+    ))
 }
 
 pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64)> {
@@ -79,8 +90,12 @@ pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32
 }
 
 fn parse_proc_comm(stat_text: &str) -> String {
-    let Some(lp) = stat_text.find('(') else { return String::new() };
-    let Some(rp) = stat_text.rfind(')') else { return String::new() };
+    let Some(lp) = stat_text.find('(') else {
+        return String::new();
+    };
+    let Some(rp) = stat_text.rfind(')') else {
+        return String::new();
+    };
     if rp <= lp + 1 {
         return String::new();
     }
@@ -89,13 +104,17 @@ fn parse_proc_comm(stat_text: &str) -> String {
 
 fn read_small_file(path: &Path, buf: &mut Vec<u8>) -> bool {
     buf.clear();
-    let Ok(mut f) = File::open(path) else { return false };
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
     let mut limited = f.by_ref().take(8192);
     limited.read_to_end(buf).is_ok()
 }
 
 fn extract_cgroup_from_bytes(buf: &[u8]) -> String {
-    let Ok(text) = std::str::from_utf8(buf) else { return String::new() };
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return String::new();
+    };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
             return rest.trim().to_string();
@@ -134,7 +153,9 @@ pub fn read_pid_uid(pid: i32) -> Option<u32> {
 pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     let mut out = Vec::with_capacity(256);
     let page_kb = 4u64;
-    let Ok(rd) = fs::read_dir("/proc") else { return out; };
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return out;
+    };
     let mut dir_buf = PathBuf::with_capacity(64);
     let mut scratch = Vec::with_capacity(4096);
     for entry in rd.flatten() {
@@ -143,14 +164,18 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(pid) = s.parse::<i32>() else { continue; };
+        let Ok(pid) = s.parse::<i32>() else {
+            continue;
+        };
         if pid <= 1 {
             continue;
         }
         dir_buf.clear();
         dir_buf.push("/proc");
         dir_buf.push(s);
-        let Ok(meta) = fs::metadata(&dir_buf) else { continue; };
+        let Ok(meta) = fs::metadata(&dir_buf) else {
+            continue;
+        };
         let uid = meta.uid();
         if let Some(target_uid) = filter_uid {
             if uid != target_uid {
@@ -161,7 +186,9 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
         if !read_small_file(&dir_buf, &mut scratch) {
             continue;
         }
-        let Ok(stat_raw) = std::str::from_utf8(&scratch) else { continue; };
+        let Ok(stat_raw) = std::str::from_utf8(&scratch) else {
+            continue;
+        };
         let Some((state, ppid, majflt, utime, stime, num_threads, starttime, rss_pages)) =
             parse_after_comm(stat_raw)
         else {
@@ -246,8 +273,12 @@ pub fn enrich_proc(p: &mut ProcEntry) {
     if let Ok(smaps) = fs::read_to_string(base.join("smaps_rollup")) {
         for line in smaps.lines() {
             let mut it = line.split_whitespace();
-            let Some(k) = it.next() else { continue; };
-            let Some(v) = it.next().and_then(|x| x.parse::<u64>().ok()) else { continue; };
+            let Some(k) = it.next() else {
+                continue;
+            };
+            let Some(v) = it.next().and_then(|x| x.parse::<u64>().ok()) else {
+                continue;
+            };
             match k {
                 "Pss:" => p.pss_kb = v,
                 "SwapPss:" => p.swap_pss_kb = v,
@@ -257,7 +288,9 @@ pub fn enrich_proc(p: &mut ProcEntry) {
     }
     if let Ok(io_raw) = fs::read_to_string(base.join("io")) {
         for line in io_raw.lines() {
-            let Some((k, v)) = line.split_once(':') else { continue; };
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
             let val = v.trim().parse::<u64>().unwrap_or(0);
             match k.trim() {
                 "read_bytes" => p.read_bytes = val,
@@ -287,7 +320,9 @@ pub fn enrich_proc(p: &mut ProcEntry) {
 
 pub fn list_tids(pid: i32) -> Vec<i32> {
     let mut tids = Vec::new();
-    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else { return tids; };
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return tids;
+    };
     for entry in rd.flatten() {
         if let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() {
             tids.push(tid);
