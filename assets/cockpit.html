@@ -224,6 +224,19 @@
 
   <section class="grid-2 hide-mini">
     <div class="card">
+      <div class="card-title"><span>Freeze Black Box</span><span class="mono" id="blackbox-age">--</span></div>
+      <div class="kpi mono" id="blackbox-kpi">-- ms peak</div>
+      <div class="kpi-sub mono" id="blackbox-sub">waiting for samples</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Micro-experiment</span><span class="mono" id="experiment-status">none</span></div>
+      <div class="kpi mono" id="experiment-kpi">no action yet</div>
+      <div class="kpi-sub mono" id="experiment-sub">syszen acts only on a distinct background scope</div>
+    </div>
+  </section>
+
+  <section class="grid-2 hide-mini">
+    <div class="card">
       <div class="card-title"><span>Helper, Profiles &amp; Thermal Horizon</span><span class="mono" id="helper-calls">0 ok</span></div>
       <div class="kpi mono" id="profiles-kpi">-- apps</div>
       <div class="kpi-sub mono" id="helper-sub">watermark: -- | dma: --us | ttl: --</div>
@@ -238,7 +251,7 @@
     </div>
   </section>
 
-  <footer class="cockpit-foot mono hide-mini">syszen v1.0.1 &bull; pure-std causal latency &amp; memory governor &bull; 127.0.0.1 zero-crate telemetry</footer>
+  <footer class="cockpit-foot mono hide-mini">syszen v1.1.0 &bull; pure-std causal latency &amp; memory governor &bull; 127.0.0.1 zero-crate telemetry</footer>
 
 <script>
 window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
@@ -397,6 +410,20 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     if (stutter && Array.isArray(stutter.shares)) {
       setText("dna-kpi", (stutter.stall_ms || 0).toFixed(1) + " ms");
       setText("dna-sub", "cause: " + (stutter.dominant || "unattributed"));
+      const bb = stutter.blackbox || {};
+      setText("blackbox-kpi", (bb.peak_stall_ms || 0).toFixed(1) + " ms peak");
+      setText("blackbox-age", bb.peak_age_ms != null ? (bb.peak_age_ms / 1000).toFixed(1) + "s ago" : "--");
+      setText("blackbox-sub", (bb.target || "target --") + " | " + (bb.peak_cause || "unattributed") + " | " + ((bb.window_ms || 0) / 1000).toFixed(1) + "s / " + (bb.points || 0) + " pts");
+      const exp = stutter.experiment;
+      if (exp) {
+        setText("experiment-status", exp.status || "unknown");
+        setText("experiment-kpi", exp.action || "unknown action");
+        setText("experiment-sub", (exp.app || "-") + " | " + (exp.cause || "unattributed") + " | " + (exp.pre_stall_ms || 0).toFixed(1) + " -> " + (exp.post_stall_ms != null ? exp.post_stall_ms.toFixed(1) : "?") + " ms | reward " + (exp.reward_pct != null ? exp.reward_pct.toFixed(1) + "%" : "pending") + " | quality " + ((exp.quality || 0) * 100).toFixed(0) + "%");
+      } else {
+        setText("experiment-status", "none");
+        setText("experiment-kpi", "no action yet");
+        setText("experiment-sub", "syszen acts only on a distinct background scope");
+      }
       renderDna([...stutter.shares, stutter.unknown ?? 1], stutter.confidence || 0, stutter.stall_ms || 0);
       if (Array.isArray(stutter.series) && stutter.series.length) {
         drawChart("chart-stalls", [
@@ -482,7 +509,7 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
 
   if (window.__SYSZEN_EXPORT__) {
     const exp = window.__SYSZEN_EXPORT__;
-    setText("source-line", "Offline Flight Recorder Export (v" + (exp.version || "1.0.1") + ")");
+    setText("source-line", "Offline Flight Recorder Export (v" + (exp.version || "1.1.0") + ")");
     applyState(exp.state, exp.stutter, exp.incidents, exp.policy, exp.telemetry);
     return;
   }

@@ -38,6 +38,7 @@ fn print_help() {
     println!("  latency             1ms clock_nanosleep overshoot percentiles + IRQ PSI");
     println!("  history             recent PSI, Mode, Phase & Refault incidents");
     println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
+    println!("  why                 explain the latest freeze from the in-memory black box");
     println!("  bench               reproducible ABBA scheduler contention benchmark");
     println!("  report              anonymized Markdown system report for GitHub Issues");
     println!();
@@ -85,9 +86,9 @@ fn run() -> i32 {
                 print_help();
                 return 0;
             }
-            "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "config"
-            | "completions" | "report" | "ui" | "export-html" | "bench" | "clean" | "daemon"
-            | "help" => {
+            "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "why"
+            | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "clean"
+            | "daemon" | "help" => {
                 if command.is_some() {
                     if matches!(
                         command.as_deref(),
@@ -135,6 +136,7 @@ fn run() -> i32 {
         "latency" => cli::cmd_latency(&cfg, json),
         "history" => cli::cmd_history(json),
         "explain" => cli::cmd_explain(extra_arg.as_deref(), json),
+        "why" => cli::cmd_explain(Some("live"), json),
         "config" => cli::cmd_config(&cfg, extra_arg.as_deref().unwrap_or("check"), apply),
         "completions" => cli::cmd_completions(extra_arg.as_deref().unwrap_or("bash")),
         "report" => cli::cmd_report(&cfg),

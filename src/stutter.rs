@@ -116,7 +116,7 @@ pub struct StutterPoint {
     pub io_full_ms: f64,
     pub irq_ms: f64,
     pub vram_pct: f64,
-    pub cause: String,
+    pub cause: &'static str,
     pub confidence: f64,
 }
 
@@ -376,6 +376,20 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     }
 }
 
+fn json_str(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| {
+            if c == '"' || c == char::from(92) || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!(r##""{clean}""##)
+}
+
 pub struct StutterTracker {
     prev_sample: Option<StutterSample>,
     ewma_z: [f64; 7],
@@ -387,6 +401,9 @@ pub struct StutterTracker {
     pending_verify: Option<StutterActionVerify>,
     last_rollback: Option<StutterRollback>,
     last_outcome: Option<StutterOutcome>,
+    last_experiment: Option<StutterOutcome>,
+    last_experiment_ms: u64,
+    last_now_ms: u64,
     epoch: u64,
     consec_mild: u8,
     enter_streak: [u8; 7],
@@ -410,6 +427,9 @@ impl Default for StutterTracker {
             pending_verify: None,
             last_rollback: None,
             last_outcome: None,
+            last_experiment: None,
+            last_experiment_ms: 0,
+            last_now_ms: 0,
             epoch: 0,
             consec_mild: 0,
             enter_streak: [0; 7],
@@ -424,6 +444,7 @@ impl Default for StutterTracker {
 
 impl StutterTracker {
     pub fn observe(&mut self, sample: StutterSample, now_ms: u64) -> StutterShares {
+        self.last_now_ms = now_ms;
         let Some(ref prev) = self.prev_sample else {
             self.prev_sample = Some(sample);
             return StutterShares::default();
@@ -464,7 +485,7 @@ impl StutterTracker {
             io_full_ms: shares.io_full_ms,
             irq_ms: shares.irq_ms,
             vram_pct,
-            cause: shares.dominant_label().to_string(),
+            cause: shares.dominant_label(),
             confidence: shares.confidence,
         });
         while self.ring.len() > 60 {
@@ -498,13 +519,82 @@ impl StutterTracker {
         std::mem::take(&mut self.pending_flush_incidents)
     }
 
+    fn blackbox_json(&self) -> String {
+        let window_ms = match (self.ring.front(), self.ring.back()) {
+            (Some(first), Some(last)) => last.t_mono_ms.saturating_sub(first.t_mono_ms),
+            _ => 0,
+        };
+        let peak = self.ring.iter().max_by(|a, b| {
+            a.stall_ms
+                .partial_cmp(&b.stall_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let (peak_stall_ms, peak_age_ms, peak_cause, peak_confidence) =
+            peak.map_or((0.0, 0, "unattributed", 0.0), |point| {
+                (
+                    point.stall_ms,
+                    self.last_now_ms.saturating_sub(point.t_mono_ms),
+                    point.cause,
+                    point.confidence,
+                )
+            });
+        let (target_pid, target_name) = self.prev_sample.as_ref().map_or((0, ""), |sample| {
+            (sample.target_pid, sample.target_name.as_str())
+        });
+        format!(
+            r#"{{"points":{},"window_ms":{},"target_pid":{},"target":{},"peak_stall_ms":{:.2},"peak_age_ms":{},"peak_cause":"{}","peak_confidence":{:.3}}}"#,
+            self.ring.len(),
+            window_ms,
+            target_pid,
+            json_str(target_name),
+            peak_stall_ms,
+            peak_age_ms,
+            peak_cause,
+            peak_confidence
+        )
+    }
+
+    fn experiment_json(&self) -> String {
+        if let Some(verify) = &self.pending_verify {
+            return format!(
+                r#"{{"status":"verifying","app":{},"scope":{},"cause":{},"action":"{}","pre_stall_ms":{:.2},"post_stall_ms":null,"reward_pct":null,"quality":null,"age_ms":{}}}"#,
+                json_str(&verify.app_key),
+                json_str(&verify.scope),
+                json_str(&verify.cause),
+                verify.action.as_str(),
+                median_f64(&verify.pre_stalls),
+                self.last_now_ms.saturating_sub(verify.triggered_at_ms)
+            );
+        }
+        let Some(outcome) = &self.last_experiment else {
+            return "null".to_string();
+        };
+        format!(
+            r#"{{"status":"{}","app":{},"scope":{},"cause":{},"action":"{}","pre_stall_ms":{:.2},"post_stall_ms":{:.2},"reward_pct":{:.2},"quality":{:.3},"age_ms":{}}}"#,
+            if outcome.rolled_back {
+                "rolled_back"
+            } else {
+                "completed"
+            },
+            json_str(&outcome.app_key),
+            json_str(&outcome.scope),
+            json_str(&outcome.cause),
+            outcome.action.as_str(),
+            outcome.pre_stall_ms,
+            outcome.post_stall_ms,
+            outcome.reward_pct,
+            outcome.quality,
+            self.last_now_ms.saturating_sub(self.last_experiment_ms)
+        )
+    }
+
     pub fn to_live_json(&self) -> String {
         use std::fmt::Write;
         let sh = &self.last_shares;
-        let mut out = String::with_capacity(160 + self.ring.len() * 112);
+        let mut out = String::with_capacity(640 + self.ring.len() * 112);
         let _ = write!(
             out,
-            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}],"unknown":{:.4},"series":["#,
+            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}],"unknown":{:.4},"blackbox":{},"experiment":{},"series":["#,
             sh.stall_ms,
             sh.dominant_label(),
             sh.confidence,
@@ -515,7 +605,9 @@ impl StutterTracker {
             sh.shares[4],
             sh.shares[5],
             sh.shares[6],
-            sh.unknown
+            sh.unknown,
+            self.blackbox_json(),
+            self.experiment_json()
         );
         for (i, pt) in self.ring.iter().enumerate() {
             if i > 0 {
@@ -564,6 +656,7 @@ impl StutterTracker {
         if let Some((ref mut inc, _, _)) = self.active_incident {
             inc.action_taken = Some(label.clone());
         }
+        self.last_experiment = None;
         self.pending_verify = Some(StutterActionVerify {
             app_key: app_key.to_string(),
             scope: scope.to_string(),
@@ -678,18 +771,21 @@ impl StutterTracker {
         } else {
             quality
         };
+        let outcome = StutterOutcome {
+            app_key: v.app_key,
+            scope: v.scope,
+            cause: v.cause,
+            action: v.action,
+            reward_pct,
+            quality: outcome_quality,
+            rolled_back,
+            pre_stall_ms: pre_med,
+            post_stall_ms: post_med,
+        };
+        self.last_experiment = Some(outcome.clone());
+        self.last_experiment_ms = now_ms;
         if pre_med >= floor_t && (quality >= 0.40 || rolled_back) {
-            self.last_outcome = Some(StutterOutcome {
-                app_key: v.app_key,
-                scope: v.scope,
-                cause: v.cause,
-                action: v.action,
-                reward_pct,
-                quality: outcome_quality,
-                rolled_back,
-                pre_stall_ms: pre_med,
-                post_stall_ms: post_med,
-            });
+            self.last_outcome = Some(outcome);
         }
     }
 
@@ -1064,5 +1160,49 @@ mod tests {
                 out.reward_pct
             );
         }
+    }
+
+    #[test]
+    fn live_json_has_blackbox_and_experiment_card() {
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (i + 1) * 250_000_000,
+                    target_pid: 42,
+                    target_name: "game".to_string(),
+                    psi_io_full_us: i * 5_000,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                (i + 1) * 250,
+            );
+        }
+        tracker.record_action_with_verify(
+            "game",
+            "bg.scope",
+            "io_wait_contention",
+            StutterActionKind::IoClamp,
+            1_000,
+        );
+        assert!(tracker.to_live_json().contains(r#""status":"verifying""#));
+        for i in 0..3 {
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (5 + i) * 250_000_000,
+                    target_pid: 42,
+                    target_name: "game".to_string(),
+                    psi_io_full_us: 30_000 + (i + 1) * 15_000,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                (5 + i) * 250,
+            );
+        }
+        let json = tracker.to_live_json();
+        assert!(json.contains(r#""blackbox":{"points":6,"window_ms":1250"#));
+        assert!(json.contains(r#""target":"game""#));
+        assert!(json.contains(r#""peak_cause":"io_wait_contention""#));
+        assert!(json.contains(r#""status":"rolled_back""#));
     }
 }

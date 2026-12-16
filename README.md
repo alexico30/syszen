@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.0.1" src="https://img.shields.io/badge/release-v1.0.1-34d399?style=flat-square"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-34d399?style=flat-square"></a>
   <img alt="Language: Rust pure std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
   <img alt="Daemon RSS" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
@@ -37,6 +37,8 @@
 | --- | --- |
 | **Stutter DNA (7 осей)** | Читает `schedstat` (`run_delay`), PSI (`/proc/pressure/*`), `vmstat`, DRM `fdinfo` и температуру, раскладывая любой фриз на 7 точных причин: `cpu_runqueue`, `direct_reclaim`, `swap_thrash`, `vram_gtt`, `io_wait`, `irq_dpc`, `thermal`. |
 | **Diff-in-Diff + Policy Memory** | Проверяет эффект каждого действия относительно контрольного канала (`psi_irq`). Ведёт каузальную память по приложениям (`profiles.tsv`) с полураспадом 21 день, статистической усадкой (LCB/UCB), карантином вредных мер и 3-уровневой эскалацией дозы. |
+| **Freeze Black Box + `syszen why`** | Использует уже существующее кольцо из 60 точек в памяти: показывает цель, пик фриза, его возраст и вероятную причину без нового цикла, постоянного хранилища или лишних записей на диск. |
+| **Micro-experiments** | Каждое обратимое действие только по отдельному фоновому scope становится проверяемой карточкой: гипотеза, действие, stall до/после, reward, качество оценки и автоматический rollback при ухудшении. |
 | **WorkloadPhase State Machine** | Различает реальный геймплей, `Loading`, `ShaderCompile` и `MenuIdle` — автоматически останавливает агрессивное вытеснение на экранах загрузки, чтобы не замедлять подгрузку ассетов. |
 | **Predictive PSI + Refault PD** | Упреждает рост давления памяти по тренду PSI и мгновенно тормозит при всплеске `workingset_refault_anon > 100 pages/s`. |
 | **Core/SMT & IRQ `cpuset` Steering** | Строит топологию ядер (`SMT` / `L3` / гибридные `P+E`) + читает дельты `/proc/interrupts`, мягко уводя фоновые скоупы с горячих ядер игры/IRQ и строго откатывая `cpuset.cpus` по RAII (не затирая чужие лимиты). |
@@ -62,7 +64,7 @@
 ## Пример вывода в терминале
 
 ```text
-◈ syszen 1.0.1 — pure-std causal governor
+◈ syszen 1.1.0 — pure-std causal governor
 Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
 Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
 Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT
