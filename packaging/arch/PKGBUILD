@@ -1,6 +1,6 @@
 pkgname=syszen
-pkgver=1.0.0
-pkgrel=2
+pkgver=1.0.1
+pkgrel=1
 pkgdesc="Autonomous zero-dependency Rust Linux optimizer and diagnostics toolkit"
 arch=('x86_64')
 url="https://github.com/alexico30/syszen"
