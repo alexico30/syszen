@@ -155,6 +155,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     );
 
     let self_pid = unsafe { GetCurrentProcessId() };
+    let mut last_policy_json = String::new();
     let mut tweaks = ProcessTweaks::default();
     let mut profiles = ProfileStore::load_default();
     let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::new(); // (last_cpu, last_active_ms)
@@ -453,25 +454,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         for inc in stutter.drain_closed_incidents() {
             write_stutter_incident(mode_str, &inc);
         }
-        for (p, body) in [
-            (stutter_state_path(), stutter.to_live_json()),
-            (policy_state_path(), profiles.policy_json(now_u)),
-            (
-                telemetry_state_path(),
-                telemetry_live_json(
-                    &compute_responsiveness_risk(&ResponsivenessInput {
-                        cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
-                        mem_psi_some10: if avail_mb < eff.low_mem_cold_mb { 6.0 } else { 0.0 },
-                        cpu_psi_some10: if cpu_pct > 85.0 { (cpu_pct - 80.0) * 0.5 } else { 0.0 },
-                        ..Default::default()
-                    }),
-                    &FrameTimeMetrics { source: "unavailable", ..Default::default() },
-                    None,
-                    None,
-                    0.0,
-                ),
-            ),
-        ] {
+        let mut write_rt = |p: PathBuf, body: &str| {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -483,7 +466,26 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             if fs::write(&tmp, body).is_ok() {
                 let _ = fs::rename(&tmp, &p);
             }
+        };
+        write_rt(stutter_state_path(), &stutter.to_live_json());
+        let pjson = profiles.policy_json(now_u);
+        if pjson != last_policy_json {
+            write_rt(policy_state_path(), &pjson);
+            last_policy_json = pjson;
         }
+        let tel_body = telemetry_live_json(
+            &compute_responsiveness_risk(&ResponsivenessInput {
+                cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
+                mem_psi_some10: if avail_mb < eff.low_mem_cold_mb { 6.0 } else { 0.0 },
+                cpu_psi_some10: if cpu_pct > 85.0 { (cpu_pct - 80.0) * 0.5 } else { 0.0 },
+                ..Default::default()
+            }),
+            &FrameTimeMetrics { source: "unavailable", ..Default::default() },
+            None,
+            None,
+            0.0,
+        );
+        write_rt(telemetry_state_path(), &tel_body);
 
         let wait_ms = snap.tick_ms.min(5_000) as u32;
         if let Some(ref ev) = stop_event {
