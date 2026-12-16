@@ -13,8 +13,9 @@ use crate::state::{
     StateSnapshot, ThermalSnapshot, ZramSnapshot,
 };
 use crate::sys::{
-    current_pid, current_uid, disk_free_bytes, ioprio_set_tid, notify_desktop, now_monotonic_ms,
-    now_unix_secs, pidfd_open, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
+    current_pid, current_uid, disk_free_bytes, fadvise_willneed_path, ioprio_set_tid,
+    notify_desktop, now_monotonic_ms, now_unix_secs, pidfd_open, seqpacket_connect,
+    seqpacket_recv_fd, seqpacket_send_fd,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -147,6 +148,8 @@ pub struct PolicyEngine {
     hardware_applied: bool,
     last_hw_heartbeat_ms: u64,
     thermal_throttled: bool,
+    on_battery: bool,
+    oomd_avoid_applied: HashSet<String>,
     shutdown_done: bool,
 }
 
@@ -200,6 +203,8 @@ impl PolicyEngine {
             hardware_applied: false,
             last_hw_heartbeat_ms: 0,
             thermal_throttled: false,
+            on_battery: false,
+            oomd_avoid_applied: HashSet::new(),
             shutdown_done: false,
         }
     }
@@ -267,6 +272,8 @@ impl PolicyEngine {
         if metrics.mem.total_kb > 0 {
             self.last_total_mb = (metrics.mem.total_kb / 1024).max(512);
         }
+        let prev_battery = self.on_battery;
+        self.on_battery = metrics.power.on_battery;
         let old_mode = self.mode;
         let new_mode = self.decide_mode(now_ms, metrics, &owned);
         self.mode = new_mode;
@@ -278,6 +285,8 @@ impl PolicyEngine {
 
         if old_mode != new_mode {
             self.on_mode_transition(old_mode, new_mode, avail_mb, &owned);
+        } else if new_mode == Mode::Gaming && prev_battery != self.on_battery {
+            self.apply_hardware(true);
         }
 
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
@@ -433,12 +442,20 @@ impl PolicyEngine {
             notify_desktop("low", "syszen", body);
         }
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
-        if new_mode == Mode::Gaming && avail_mb < eff.pregame_flush_avail_mb {
-            let batch = self.cfg.madv_pregame_mb.saturating_mul(MIB);
-            self.run_pageout(procs, batch, 30_000);
-            self.last_level3_ms = Some(self.current_now_ms);
+        if new_mode == Mode::Gaming {
+            if avail_mb < eff.pregame_flush_avail_mb {
+                let batch = self.cfg.madv_pregame_mb.saturating_mul(MIB);
+                self.run_pageout(procs, batch, 30_000);
+                self.last_level3_ms = Some(self.current_now_ms);
+            } else if self.cfg.enable_shader_warmup && !self.cfg.dry_run {
+                warm_shader_caches(64 * MIB);
+            }
+            if !self.cfg.dry_run {
+                self.apply_oomd_avoid_games();
+            }
         }
         if old_mode == Mode::Gaming && new_mode != Mode::Gaming {
+            self.oomd_avoid_applied.clear();
             self.clean_all();
             self.last_clean_ms = Some(self.current_now_ms);
         }
@@ -1060,16 +1077,38 @@ impl PolicyEngine {
 
     fn hardware_flags(&self) -> u32 {
         let mut flags = 0u32;
-        if self.cfg.enable_epp {
+        let battery_guard = self.cfg.enable_battery_guard && self.on_battery;
+        if self.cfg.enable_epp && !battery_guard {
             flags |= HW_FLAG_EPP_PERF;
         }
-        if self.cfg.enable_gpu_boost && self.cfg.gpu_profile > 0 && !self.thermal_throttled {
+        if self.cfg.enable_gpu_boost && self.cfg.gpu_profile > 0 && !self.thermal_throttled && !battery_guard {
             flags |= HW_FLAG_GPU_BOOST;
         }
         if self.cfg.enable_dma_latency {
             flags |= HW_FLAG_DMA_LATENCY;
         }
         flags | HW_FLAG_WATERMARK
+    }
+
+    fn apply_oomd_avoid_games(&mut self) {
+        for (rel, role) in &self.active_roles {
+            if *role != Role::Game {
+                continue;
+            }
+            let Some(unit) = rel.rsplit('/').next().filter(|u| u.ends_with(".scope")) else {
+                continue;
+            };
+            if self.oomd_avoid_applied.insert(unit.to_string()) {
+                if let Ok(mut child) = std::process::Command::new("systemctl")
+                    .args(["--user", "set-property", "--runtime", unit, "ManagedOOMPreference=avoid"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            }
+        }
     }
 
     fn apply_hardware(&mut self, gaming: bool) {
@@ -1318,6 +1357,37 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
+    let Some(home) = home_dir() else {
+        return 0;
+    };
+    let mut warmed = 0u64;
+    for rel in [
+        ".cache/mesa_shader_cache",
+        ".cache/mesa_shader_cache_sf",
+        ".cache/radv_builtin_shaders",
+        ".cache/nvidia/GLCache",
+    ] {
+        let dir = home.join(rel);
+        if !dir.is_dir() || budget_bytes == 0 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten().take(48) {
+            if budget_bytes == 0 {
+                break;
+            }
+            let p = entry.path();
+            let got = fadvise_willneed_path(&p, budget_bytes.min(8 * MIB));
+            warmed = warmed.saturating_add(got);
+            budget_bytes = budget_bytes.saturating_sub(got);
+        }
+    }
+    warmed
 }
 
 fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) {
@@ -1770,5 +1840,20 @@ mod tests {
         assert!(candidates[0].idle_ms >= 180_000);
         assert!(candidates[0].score() > 0);
         assert_eq!(desired_oom_score_adj(&candidates[0]), Some(600));
+    }
+
+    #[test]
+    fn battery_guard_suppresses_epp_and_gpu_boost() {
+        let mut cfg = test_cfg();
+        cfg.gpu_profile = 1;
+        let mut engine = PolicyEngine::new(cfg);
+        let mut m = metrics(16_384);
+        m.power.has_battery = true;
+        m.power.on_battery = true;
+        engine.tick_at(0, &m, &[]);
+        let flags = engine.hardware_flags();
+        assert_eq!(flags & HW_FLAG_EPP_PERF, 0);
+        assert_eq!(flags & HW_FLAG_GPU_BOOST, 0);
+        assert_ne!(flags & HW_FLAG_DMA_LATENCY, 0);
     }
 }

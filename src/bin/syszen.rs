@@ -10,12 +10,14 @@ fn print_help() {
     println!("  watch     live top-like view (r/w/c sort, q quit)");
     println!("  doctor    system & invariant health checks");
     println!("  latency   1ms nanosleep overshoot percentiles");
-    println!("  history   recent PSI & mode transition incidents");
-    println!("  explain   diagnose an incident (explain [last|<ts>|<match>])");
-    println!("  config    config management (config check|show|init)");
-    println!("  clean     clean /tmp top and thumbnails (dry-run unless --apply)");
-    println!("  daemon    run the policy daemon");
-    println!("  help      this help");
+    println!("  history      recent PSI & mode transition incidents");
+    println!("  explain      diagnose an incident (explain [last|<ts>|<match>])");
+    println!("  config       config management (config check|show|init)");
+    println!("  completions  generate shell completions (bash|zsh|fish)");
+    println!("  report       print anonymized Markdown diagnostic report");
+    println!("  clean        clean /tmp top and thumbnails (dry-run unless --apply)");
+    println!("  daemon       run the policy daemon");
+    println!("  help         this help");
     println!("flags: --json --dry-run --apply --foreground --version --help");
 }
 
@@ -38,9 +40,9 @@ fn run() -> i32 {
             }
             "--help" | "-h" => { print_help(); return 0; }
             "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "config"
-            | "clean" | "daemon" | "help" => {
+            | "completions" | "report" | "clean" | "daemon" | "help" => {
                 if command.is_some() {
-                    if matches!(command.as_deref(), Some("explain" | "config")) && extra_arg.is_none() {
+                    if matches!(command.as_deref(), Some("explain" | "config" | "completions")) && extra_arg.is_none() {
                         extra_arg = Some(arg);
                     } else {
                         eprintln!("syszen: multiple commands given");
@@ -51,7 +53,7 @@ fn run() -> i32 {
                 }
             }
             other => {
-                if matches!(command.as_deref(), Some("explain" | "config"))
+                if matches!(command.as_deref(), Some("explain" | "config" | "completions"))
                     && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
@@ -81,6 +83,8 @@ fn run() -> i32 {
         "history" => cli::cmd_history(json),
         "explain" => cli::cmd_explain(extra_arg.as_deref(), json),
         "config" => cli::cmd_config(&cfg, extra_arg.as_deref().unwrap_or("check"), apply),
+        "completions" => cli::cmd_completions(extra_arg.as_deref().unwrap_or("bash")),
+        "report" => cli::cmd_report(&cfg),
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
         "daemon" => daemon::run_daemon(cfg, foreground),
         _ => 2,

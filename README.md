@@ -1,6 +1,25 @@
-# syszen
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="syszen logo" src="assets/logo-dark.svg" width="360">
+  </picture>
+</p>
 
-**syszen** — быстрый и полностью автономный системный оптимизатор и диагностический комбайн на чистом **Rust (`std` без единого стороннего крейта)**. Он работает в фоне, почти не ест память (~1 МиБ RSS) и сам подстраивает систему под нагрузку: в простое экономит ОЗУ без фризов, при сборке отдаёт приоритет компиляции, а при запуске игры автоматически включает игровой режим и так же чисто откатывает всё назад после выхода.
+<p align="center">
+  <strong>Автономный системный оптимизатор и диагностический комбайн на чистом Rust (`std`, 0 сторонних крейтов)</strong>
+</p>
+
+<p align="center">
+  <img alt="Language: Rust std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-34d399?style=flat-square">
+  <img alt="Memory Footprint" src="https://img.shields.io/badge/RAM%20Footprint-~1%20MiB-38bdf8?style=flat-square">
+  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
+</p>
+
+---
+
+**syszen** работает в фоне, почти не расходует память (~1 МиБ RSS) и сам адаптирует систему под сценарий: в простое бережно сжимает неактивный фон без фризов, при компиляции отдаёт приоритет сборке, а при запуске игры мгновенно включает игровой режим и так же чисто откатывает всё после выхода.
 
 ---
 
@@ -85,6 +104,8 @@ sudo make uninstall-system
 - `syszen history [--json]` — хронология PSI-инцидентов и переключений режимов.
 - `syszen explain [last|<ts>|<фрагмент>]` — подробный разбор конкретного события из `incidents.jsonl`.
 - `syszen config <check|show|init>` — проверка инвариантов, просмотр эффективных порогов под ваш объём ОЗУ и создание `~/.config/syszen/config`.
+- `syszen completions <bash|zsh|fish>` — генерация автодополнения команд для вашей оболочки.
+- `syszen report` — обезличенный Markdown-отчёт о системе и здоровье `syszen` для GitHub Issues.
 - `syszen clean [--dry-run|--apply]` — безопасный аудит/очистка пользовательского мусора (`/tmp`, миниатюры, старые логи/кэши; по умолчанию только просмотр).
 - `syszen --version` — версия программы.
 

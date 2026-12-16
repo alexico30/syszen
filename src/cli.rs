@@ -9,7 +9,7 @@ use crate::state::{find_array, find_i64, find_str, find_u64, split_objects, stat
 use crate::sys::{
     clock_nanosleep_abstime, current_uid, disk_free_bytes, is_flock_held, now_monotonic_ms,
     now_monotonic_ns, poll_stdin_key, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
-    set_timerslack_ns, RawTermGuard,
+    set_timerslack_ns, use_color, RawTermGuard,
 };
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
@@ -32,6 +32,24 @@ fn esc(s: &str) -> String {
         }
     }
     out
+}
+
+fn paint(color: bool, code: &str, s: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn meter_bar(used: u64, total: u64, width: usize) -> String {
+    if total == 0 || width == 0 {
+        return String::new();
+    }
+    let ratio = (used.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+    let fill = (ratio * width as f64).round() as usize;
+    let empty = width.saturating_sub(fill);
+    format!("[{}{}] {:.0}%", "#".repeat(fill), "-".repeat(empty), ratio * 100.0)
 }
 
 fn gib_kb(kb: u64) -> f64 { kb as f64 / 1_048_576.0 }
@@ -123,14 +141,21 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         println!("{out}");
         return 0;
     }
-    println!("syszen status");
+    let color = use_color();
+    println!("{} {}", paint(color, "1;36", "syszen"), paint(color, "1", env!("CARGO_PKG_VERSION")));
     if let Some(ref s) = snap {
         let dwell_s = now_ms.saturating_sub(s.mode_since_mono_ms) / 1000;
         let age_ms = now_ms.saturating_sub(s.ts_mono_ms);
+        let mode_colored = match s.mode.as_str() {
+            "gaming" => paint(color, "1;35", &s.mode),
+            "gaming_thermal_backoff" => paint(color, "1;33", &s.mode),
+            "build" => paint(color, "1;34", &s.mode),
+            _ => paint(color, "1;32", &s.mode),
+        };
         println!(
             "Daemon: {} mode={} dwell={}s tick={}ms age={}ms ({}) profiles={}",
-            if daemon_running { "running" } else { "stopped" },
-            s.mode,
+            if daemon_running { paint(color, "32", "running") } else { paint(color, "31", "stopped") },
+            mode_colored,
             dwell_s,
             s.tick_ms,
             age_ms,
@@ -199,9 +224,17 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     println!("PSI {}", psi_line("mem", &m.psi_mem));
     println!("PSI {}", psi_line("io ", &m.psi_io));
     println!("PSI {}", psi_line("irq", &m.psi_irq));
-    println!("Mem: {:.1}/{:.1} GiB avail, cached {:.1} GiB, dirty {} KiB, writeback {} KiB",
-        gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb), gib_kb(m.mem.cached_kb),
-        m.mem.dirty_kb, m.mem.writeback_kb);
+    let used_kb = m.mem.total_kb.saturating_sub(m.mem.avail_kb);
+    println!("Mem: {:.1}/{:.1} GiB avail {} cached {:.1} GiB, dirty {} KiB, writeback {} KiB",
+        gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb), meter_bar(used_kb, m.mem.total_kb, 14),
+        gib_kb(m.mem.cached_kb), m.mem.dirty_kb, m.mem.writeback_kb);
+    if m.power.has_battery {
+        println!(
+            "Power: {} ({}%)",
+            if m.power.on_battery { "Battery" } else { "AC" },
+            m.power.battery_pct.map_or_else(|| "?".into(), |p| p.to_string())
+        );
+    }
     println!("Swap: {:.1}/{:.1} GiB free; zram present={} orig={} compr={} used={} algo={} recomp={}",
         gib_kb(m.mem.swap_free_kb), gib_kb(m.mem.swap_total_kb), m.zram.present,
         m.zram.orig_data_size, m.zram.compr_data_size, m.zram.mem_used_total,
@@ -641,9 +674,17 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         out.push_str("]}");
         println!("{out}");
     } else {
-        println!("syszen doctor");
+        let color = use_color();
+        println!("{}", paint(color, "1;36", "syszen doctor"));
         for c in &checks {
-            println!("[{:<4}] {:<18} {}", c.status.tag(), c.name, c.detail);
+            let tag = format!("{:<4}", c.status.tag());
+            let styled = match c.status {
+                CheckStatus::Ok => paint(color, "1;32", &tag),
+                CheckStatus::Warn => paint(color, "1;33", &tag),
+                CheckStatus::Skip => paint(color, "36", &tag),
+                CheckStatus::Fail => paint(color, "1;31", &tag),
+            };
+            println!("[{styled}] {:<18} {}", c.name, c.detail);
         }
     }
     if all_ok { 0 } else { 1 }
@@ -1026,4 +1067,130 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
     println!("total: {files} files, {bytes} bytes, {errors} errors{}",
         if effective_dry { " (nothing deleted)" } else { "" });
     if errors == 0 { 0 } else { 1 }
+}
+
+pub fn cmd_completions(shell: &str) -> i32 {
+    let cmds = "status watch doctor latency history explain config clean completions report daemon help";
+    match shell {
+        "bash" => {
+            println!(
+r#"_syszen() {{
+    local cur prev
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+        return 0
+    fi
+    case "$prev" in
+        config) COMPREPLY=( $(compgen -W "check show init" -- "$cur") ) ;;
+        completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
+        explain) COMPREPLY=( $(compgen -W "last" -- "$cur") ) ;;
+        *) COMPREPLY=( $(compgen -W "--json --dry-run --apply --foreground --version --help" -- "$cur") ) ;;
+    esac
+}}
+complete -F _syszen syszen"#);
+            0
+        }
+        "zsh" => {
+            println!(
+r#"#compdef syszen
+_syszen() {{
+  local -a subcmds
+  subcmds=(
+    'status:One-shot system + daemon status'
+    'watch:Live top-like monitor'
+    'doctor:System and config health checks'
+    'latency:1ms timer overshoot percentiles'
+    'history:Recent PSI and mode incidents'
+    'explain:Diagnose an incident record'
+    'config:Check, show, or init config'
+    'clean:Safe cache cleanup (dry-run default)'
+    'completions:Generate shell completions'
+    'report:Anonymized Markdown report for issues'
+    'daemon:Run policy daemon'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' subcmds
+  elif [[ "${{words[2]}}" == "config" ]]; then
+    _values 'action' check show init
+  elif [[ "${{words[2]}}" == "completions" ]]; then
+    _values 'shell' bash zsh fish
+  fi
+}}
+_syszen "$@""#);
+            0
+        }
+        "fish" => {
+            for (sub, desc) in [
+                ("status", "One-shot system + daemon status"),
+                ("watch", "Live top-like monitor"),
+                ("doctor", "System and config health checks"),
+                ("latency", "1ms timer overshoot percentiles"),
+                ("history", "Recent PSI and mode incidents"),
+                ("explain", "Diagnose an incident record"),
+                ("config", "Check, show, or init config"),
+                ("clean", "Safe cache cleanup"),
+                ("completions", "Generate shell completions"),
+                ("report", "Anonymized Markdown report"),
+                ("daemon", "Run policy daemon"),
+            ] {
+                println!("complete -c syszen -n '__fish_use_subcommand' -a '{sub}' -d '{desc}'");
+            }
+            println!("complete -c syszen -n '__fish_seen_subcommand_from config' -a 'check show init'");
+            println!("complete -c syszen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'");
+            0
+        }
+        other => {
+            eprintln!("syszen completions: unsupported shell '{other}' (expected bash|zsh|fish)");
+            2
+        }
+    }
+}
+
+pub fn cmd_report(cfg: &Config) -> i32 {
+    let m = collect_metrics();
+    let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
+    let distro = fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("PRETTY_NAME="))
+                .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "Linux".to_string());
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    println!("## syszen Diagnostic Report");
+    println!("- **syszen:** `{}`", env!("CARGO_PKG_VERSION"));
+    println!("- **OS / Kernel:** `{distro}` / `{kernel}`");
+    println!("- **CPU:** `{}`", m.cpu_model);
+    println!(
+        "- **Memory:** `{:.1} GiB` total (`{:.1} GiB` avail) | effective thresholds: cold=`{}M`, pageout=`{}M`, pregame=`{}M`",
+        gib_kb(m.mem.total_kb),
+        gib_kb(m.mem.avail_kb),
+        eff.low_mem_cold_mb,
+        eff.low_mem_pageout_mb,
+        eff.pregame_flush_avail_mb
+    );
+    println!(
+        "- **ZRAM:** present=`{}` algo=`{}` recomp=`{}`",
+        m.zram.present, m.zram.comp_algorithm, m.zram.recomp_algorithm
+    );
+    println!(
+        "- **Scheduler:** `sched_ext={}` (`{}`), MGLRU=`{:?}`, THP=`{}`",
+        m.sched.sched_ext_state, m.sched.sched_ext_ops, m.sched.mglru_enabled, m.sched.thp_enabled
+    );
+    println!(
+        "- **Power:** on_battery=`{}` battery_pct=`{:?}` battery_guard=`{}`",
+        m.power.on_battery, m.power.battery_pct, cfg.enable_battery_guard
+    );
+    for g in &m.gpus {
+        println!("- **GPU `{}`:** `{}` vram=`{:.1} GiB`", g.card, g.model, g.vram_total_b as f64 / 1_073_741_824.0);
+    }
+    let daemon_running = is_flock_held(&daemon::lock_path());
+    println!("- **Daemon running:** `{daemon_running}`");
+    println!("- **Config invariants:** `{}`", if cfg.validate().is_empty() { "OK" } else { "INVALID" });
+    0
 }

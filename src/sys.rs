@@ -312,7 +312,40 @@ extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     fn syscall(num: i64, ...) -> i64;
+}
+
+pub fn stdout_is_tty() -> bool {
+    unsafe { isatty(1) == 1 }
+}
+
+pub fn use_color() -> bool {
+    stdout_is_tty()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("CLICOLOR").as_deref() != Ok("0")
+}
+
+pub fn fadvise_willneed_path(path: &Path, max_bytes: u64) -> u64 {
+    if max_bytes == 0 {
+        return 0;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return 0;
+    }
+    let len = meta.len().min(max_bytes);
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let rc = unsafe { posix_fadvise(file.as_raw_fd(), 0, len as i64, 3) };
+    if rc == 0 {
+        len
+    } else {
+        0
+    }
 }
 
 pub fn current_uid() -> u32 {

@@ -111,6 +111,13 @@ pub struct SchedInfo {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct PowerSupplyInfo {
+    pub has_battery: bool,
+    pub on_battery: bool,
+    pub battery_pct: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SystemMetrics {
     pub cpu_model: String,
     pub k10temp_c: Option<f64>,
@@ -125,6 +132,7 @@ pub struct SystemMetrics {
     pub gpus: Vec<GpuInfo>,
     pub nvmes: Vec<NvmeInfo>,
     pub sched: SchedInfo,
+    pub power: PowerSupplyInfo,
 }
 
 fn read_trim(path: impl AsRef<Path>) -> Option<String> {
@@ -486,6 +494,38 @@ fn collect_sched() -> SchedInfo {
     s
 }
 
+fn collect_power_supply() -> PowerSupplyInfo {
+    let mut info = PowerSupplyInfo::default();
+    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
+        return info;
+    };
+    let mut ac_online: Option<bool> = None;
+    let mut discharging = false;
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        let kind = read_trim(dir.join("type")).unwrap_or_default();
+        if kind == "Mains" || kind == "USB" {
+            if let Some(online) = read_u64(dir.join("online")) {
+                if online == 1 {
+                    ac_online = Some(true);
+                } else if ac_online.is_none() {
+                    ac_online = Some(false);
+                }
+            }
+        } else if kind == "Battery" {
+            info.has_battery = true;
+            if let Some(cap) = read_u64(dir.join("capacity")) {
+                info.battery_pct = Some(cap.min(100) as u8);
+            }
+            if read_trim(dir.join("status")).as_deref() == Some("Discharging") {
+                discharging = true;
+            }
+        }
+    }
+    info.on_battery = info.has_battery && (discharging || ac_online == Some(false));
+    info
+}
+
 pub fn collect_metrics() -> SystemMetrics {
     let (cpu_model, k10temp_c) = collect_cpu_info();
     SystemMetrics {
@@ -510,6 +550,7 @@ pub fn collect_metrics() -> SystemMetrics {
         gpus: collect_gpus(),
         nvmes: collect_nvmes(),
         sched: collect_sched(),
+        power: collect_power_supply(),
     }
 }
 
