@@ -2,12 +2,17 @@ use super::clean::{clean_dir_safe, candidate_roots};
 use super::ffi::*;
 use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
-    collect_metrics, collect_procs, is_game_process, is_game_process_cfg, is_indexer_process,
-    is_protected_process, is_protected_process_cfg, WinProc, WinSystemMetrics,
+    collect_metrics, collect_procs, compute_cpu_pct, is_game_process, is_game_process_cfg,
+    is_indexer_process, is_protected_process, is_protected_process_cfg, WinProc,
+    WinSystemMetrics,
 };
 use crate::config::Config;
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::state::{state_path, ScopeSnapshot, StateSnapshot};
+use crate::stutter::{
+    StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES,
+};
+use crate::webui::stutter_state_path;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -76,13 +81,57 @@ fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &
         ));
     }
     line.push_str("]}\n");
+    append_incident_line(&line);
+}
+
+fn append_incident_line(line: &str) {
     let path = incidents_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let mut rotated = path.clone().into_os_string();
+            rotated.push(".1");
+            let _ = fs::rename(&path, PathBuf::from(rotated));
+        }
+    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+fn write_stutter_incident(mode: &str, inc: &StutterIncident) {
+    let action_json = match &inc.action_taken {
+        Some(a) => format!(r#""{}""#, a.replace('"', "'")),
+        None => "null".to_string(),
+    };
+    let outcome_json = match inc.outcome_pct {
+        Some(pct) if pct.is_finite() => format!("{pct:.2}"),
+        _ => "null".to_string(),
+    };
+    let line = format!(
+        r#"{{"type":"stutter_dna","ts":{},"mode":"{}","reason":"stutter_dna","top_cause":"{}","dur_ms":{},"peak_stall_ms":{:.2},"confidence":{:.3},"target_pid":{},"target_name":"{}","shares":[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}],"unknown":{:.4},"action":{},"outcome_pct":{},"psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":0,"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0}}"#,
+        now_unix_secs(),
+        mode,
+        inc.top_cause.replace('"', "'"),
+        inc.dur_ms,
+        inc.peak_stall_ms,
+        inc.confidence,
+        inc.target_pid,
+        inc.target_name.replace('"', "'"),
+        inc.weighted_shares[0],
+        inc.weighted_shares[1],
+        inc.weighted_shares[2],
+        inc.weighted_shares[3],
+        inc.weighted_shares[4],
+        inc.weighted_shares[5],
+        inc.weighted_shares[6],
+        inc.weighted_unknown,
+        action_json,
+        outcome_json,
+    );
+    append_incident_line(&(line + "\n"));
 }
 
 pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
@@ -115,6 +164,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut timer_guard: Option<TimerResolutionGuard> = None;
     let mut power_guard: Option<PowerSchemeGuard> = None;
     let mut last_clean_ms = 0u64;
+    let mut stutter = StutterTracker::default();
+    let mut prev_cpu_times = collect_metrics().cpu_times;
+    let mut prev_sample_ms = now_mono_ms();
+    let mut win_cpu_cont_us = 0u64;
+    let mut win_mem_full_us = 0u64;
+    let mut win_mem_some_us = 0u64;
+    let mut win_allocstall = 0u64;
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now_ms = now_mono_ms();
@@ -248,7 +304,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
 
         let mut top_procs: Vec<&WinProc> = procs.iter().collect();
         top_procs.sort_by(|a, b| b.working_set_kb.cmp(&a.working_set_kb));
-        for p in top_procs.into_iter().take(6) {
+        for p in top_procs.iter().take(6) {
             snap.scopes.push(ScopeSnapshot {
                 unit: p.name.clone(),
                 kind: if is_game_process(p) {
@@ -271,6 +327,109 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
         let _ = snap.write_atomic(&state_path());
 
+        // Windows Stutter DNA sampling + closed-loop verification
+        let dt_ms = now_ms.saturating_sub(prev_sample_ms).clamp(50, 10_000) as f64;
+        let cpu_pct = compute_cpu_pct(prev_cpu_times, m.cpu_times);
+        prev_cpu_times = m.cpu_times;
+        prev_sample_ms = now_ms;
+        if cpu_pct >= 88.0 {
+            let add_us = ((cpu_pct - 85.0) / 15.0 * dt_ms * 250.0) as u64;
+            win_cpu_cont_us = win_cpu_cont_us.saturating_add(add_us);
+        }
+        if avail_mb < eff.low_mem_cold_mb || m.mem.memory_load_pct >= 88 {
+            let sev = ((m.mem.memory_load_pct as f64 - 84.0).max(1.0) / 16.0).min(1.5);
+            win_mem_some_us = win_mem_some_us.saturating_add((sev * dt_ms * 400.0) as u64);
+            if avail_mb < eff.low_mem_pageout_mb || m.mem.memory_load_pct >= 93 {
+                win_mem_full_us = win_mem_full_us.saturating_add((sev * dt_ms * 300.0) as u64);
+                win_allocstall = win_allocstall.saturating_add(4);
+            }
+        }
+        let fg_target = procs
+            .iter()
+            .find(|p| is_game_process_cfg(p, &cfg.game_whitelist))
+            .or_else(|| procs.iter().find(|p| p.is_foreground));
+        let (tpid, tname) = fg_target.map_or((0i32, String::new()), |p| (p.pid as i32, p.name.clone()));
+        let sample = StutterSample {
+            t_mono_ns: now_ms.saturating_mul(1_000_000),
+            target_pid: tpid,
+            target_name: tname,
+            psi_cpu_some_us: win_cpu_cont_us,
+            psi_mem_some_us: win_mem_some_us,
+            psi_mem_full_us: win_mem_full_us,
+            allocstall: win_allocstall,
+            pgsteal_direct: win_allocstall.saturating_mul(128),
+            psi_irq_supported: false,
+            quality: 0.7,
+            ..Default::default()
+        };
+        let _shares = stutter.observe(sample, now_ms);
+        if let Some(rb) = stutter.take_rollback() {
+            if !cfg.dry_run {
+                if let Ok(pid) = rb.scope.parse::<u32>() {
+                    tweaks.restore_priority_for_pid(pid);
+                }
+            }
+            eprintln!(
+                "syszen stutter-verify: rolled back {} on pid={} ({} stall {:.1}ms -> {:.1}ms)",
+                rb.action.as_str(),
+                rb.scope,
+                rb.cause,
+                rb.pre_stall_ms,
+                rb.post_stall_ms
+            );
+        } else if !stutter.is_verifying() && !cfg.dry_run {
+            if let Some(cause_idx) = stutter.triggered_cause() {
+                let cause = CAUSES[cause_idx];
+                if let Some(bg) = top_procs.iter().find(|p| {
+                    !p.is_foreground
+                        && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
+                        && !is_game_process_cfg(p, &cfg.game_whitelist)
+                }) {
+                    let scope = bg.pid.to_string();
+                    if stutter.can_act(&scope, cause, now_ms) {
+                        match cause_idx {
+                            0 => {
+                                if tweaks
+                                    .set_priority_saved(bg.pid, bg.creation_100ns, IDLE_PRIORITY_CLASS)
+                                    .is_ok()
+                                {
+                                    stutter.record_action_with_verify(
+                                        &scope,
+                                        cause,
+                                        StutterActionKind::CpuClamp,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                            1 => {
+                                if ProcessTweaks::trim_working_set(bg.pid).is_ok() {
+                                    stutter.record_action_with_verify(
+                                        &scope,
+                                        cause,
+                                        StutterActionKind::DirectReclaim,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let mode_str = if gaming_mode { "gaming" } else { "desktop" };
+        for inc in stutter.drain_closed_incidents() {
+            write_stutter_incident(mode_str, &inc);
+        }
+        let st_path = stutter_state_path();
+        if let Some(parent) = st_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let st_tmp = st_path.with_file_name(format!("syszen-stutter.tmp.{}", std::process::id()));
+        if fs::write(&st_tmp, stutter.to_live_json()).is_ok() {
+            let _ = fs::rename(&st_tmp, &st_path);
+        }
+
         let wait_ms = snap.tick_ms.min(5_000) as u32;
         if let Some(ref ev) = stop_event {
             unsafe { WaitForSingleObject(ev.as_raw(), wait_ms) };
@@ -283,6 +442,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     drop(timer_guard);
     tweaks.restore_all();
     let _ = fs::remove_file(state_path());
+    let _ = fs::remove_file(stutter_state_path());
     unsafe {
         STOP_EVENT = ptr::null_mut();
         SetConsoleCtrlHandler(Some(ctrl_handler), 0);

@@ -24,10 +24,14 @@ cargo build --release --locked
 ## Возможности на Windows
 
 - `syszen.exe status [--json]` — ОЗУ с прогресс-баром, commit, CPU%, питание (AC/Battery), схема электропитания, активные окна и топ процессов.
-- `syszen.exe watch` — полноэкранный flicker-free TUI (сортировка: `w` Working Set, `p` Private, `c` CPU ms, `q` выход).
+- `syszen.exe watch` — полноэкранный flicker-free TUI со sparkline-графиками, **Stutter DNA** и сортировкой (`w` Working Set, `p` Private, `c` CPU ms, `q` выход).
 - `syszen.exe doctor [--json]` — цветная проверка API памяти, инвариантов конфига, активной схемы питания, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, прав.
 - `syszen.exe latency [--json]` — замер точности таймера `1 мс` (`QueryPerformanceCounter` + High Resolution Waitable Timer).
+- `syszen.exe explain [live|last|<match>]` — разбор причин статтеров (**Stutter DNA**), проверка отката и сводка за сессию.
+- `syszen.exe ui [--port=7878]` — локальный Web Cockpit (`127.0.0.1` + `#token=` из `BCryptGenRandom` + строгий CSP).
+- `syszen.exe export-html <out.html>` — автономный offline Flight Recorder HTML.
+- `syszen.exe bench [--json]` — воспроизводимый A/B/B/A бенчмарк задержек таймера под фоновой нагрузкой.
 - `syszen.exe completions powershell` — автодополнение команд для PowerShell.
 - `syszen.exe report` — обезличенный Markdown-отчёт для GitHub Issues.
 - `syszen.exe clean [--dry-run|--apply]` — безопасная проверка/очистка `%LOCALAPPDATA%\Temp`, `CrashDumps`, `WER` (по умолчанию только просмотр, симлинки и системные папки не трогает).
-- `syszen.exe daemon --foreground` — фоновая оптимизация с RAII-откатом (`Ctrl+C` возвращает приоритеты, схему питания и `timeEndPeriod(1)`), поддержкой `enable_battery_guard` для ноутбуков, `game_whitelist` и `protect_whitelist` в конфиге.
+- `syszen.exe daemon --foreground` — фоновая оптимизация и closed-loop Stutter DNA с RAII-откатом (`Ctrl+C` возвращает приоритеты, схему питания и `timeEndPeriod(1)`), поддержкой `enable_battery_guard` для ноутбуков, `game_whitelist` и `protect_whitelist` в конфиге.

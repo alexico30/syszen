@@ -1,10 +1,11 @@
 use super::clean::{candidate_roots, clean_dir_safe, dir_usage_bytes};
 use super::daemon;
 use super::ffi::{
-    GetConsoleMode, GetCurrentProcessId, GetStdHandle, PeekConsoleInputW, ReadConsoleInputW,
-    SetConsoleMode, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    INPUT_EVENT_UNION, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, TIMER_ALL_ACCESS,
+    GetConsoleMode, GetCurrentProcessId, GetCurrentThread, GetStdHandle, PeekConsoleInputW,
+    ReadConsoleInputW, SetConsoleMode, SetThreadPriority, SwitchToThread,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ENABLE_VIRTUAL_TERMINAL_PROCESSING, INPUT_EVENT_UNION,
+    INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, TIMER_ALL_ACCESS,
 };
 use super::latency;
 use super::probe::{
@@ -12,13 +13,19 @@ use super::probe::{
 };
 use crate::config::{user_config_path, Config};
 use crate::profile::{profiles_path, ProfileStore};
+use crate::render;
 use crate::state::{
-    find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot,
+    find_array, find_f64, find_i64, find_str, find_u64, parse_shares_7, split_objects, state_path,
+    StateSnapshot,
 };
+use crate::webui::{export_cockpit_html, serve_cockpit, stutter_state_path};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn enable_vt_output() -> bool {
@@ -252,6 +259,12 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
         .into_iter()
         .map(|p| ((p.pid, p.creation_100ns), p.cpu_100ns))
         .collect();
+    let mut cpu_hist: Vec<f64> = Vec::with_capacity(24);
+    let mut stall_hist: Vec<f64> = Vec::with_capacity(24);
+    let mut style = render::UiStyle::detect();
+    if vt {
+        style.color = true;
+    }
     loop {
         std::thread::sleep(Duration::from_millis(500));
         match poll_console_key() {
@@ -264,6 +277,15 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
         let m = collect_metrics();
         let procs = collect_procs();
         let cpu_pct = compute_cpu_pct(prev_m.cpu_times, m.cpu_times);
+        let stutter_json = fs::read_to_string(stutter_state_path()).unwrap_or_default();
+        let cur_stall = find_f64(&stutter_json, "stall_ms").unwrap_or(0.0);
+        let cur_cause = find_str(&stutter_json, "dominant").unwrap_or_else(|| "clean".into());
+        let cur_shares = parse_shares_7(&stutter_json);
+        let cur_unknown = find_f64(&stutter_json, "unknown").unwrap_or(1.0);
+        cpu_hist.push(cpu_pct);
+        if cpu_hist.len() > 24 { cpu_hist.remove(0); }
+        stall_hist.push(cur_stall);
+        if stall_hist.len() > 24 { stall_hist.remove(0); }
         let mut rows: Vec<(usize, f64)> = procs
             .iter()
             .enumerate()
@@ -283,20 +305,43 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
         let snap_mode = StateSnapshot::read_from(&state_path())
             .map(|s| s.mode)
             .unwrap_or_else(|| "offline".into());
+        let used_ratio = if m.mem.total_phys_bytes > 0 {
+            1.0 - (m.mem.avail_phys_bytes as f64 / m.mem.total_phys_bytes as f64)
+        } else {
+            0.0
+        };
+        let box_w = style.width.clamp(72, 104);
+        let hdr = vec![
+            format!("Mode: {:<12} Power: {:<18} Sort: {}",
+                snap_mode, m.power_scheme_name, sort_name),
+            format!("RAM : {} ({:.1}/{:.1}G avail)  CPU: {} {:.1}%",
+                render::bar(used_ratio, 14, style.color, style.unicode),
+                m.mem.avail_phys_bytes as f64 / 1_073_741_824.0,
+                m.mem.total_phys_bytes as f64 / 1_073_741_824.0,
+                render::sparkline(&cpu_hist, 100.0, 14, style.unicode),
+                cpu_pct),
+            format!("DNA : {} stall={:.1}ms cause={}{}",
+                render::sparkline(&stall_hist, 25.0, 16, style.unicode),
+                cur_stall, cur_cause,
+                cur_shares.map_or_else(String::new, |arr| {
+                    let s = crate::stutter::StutterShares {
+                        shares: arr,
+                        unknown: cur_unknown,
+                        ..Default::default()
+                    };
+                    format!(" [{}]", render::dna_bar(&s, 14, style.color, style.unicode))
+                })),
+        ];
         let mut frame = String::new();
-        frame.push_str(&format!(
-            "syszen watch (Windows)  mode={}  cpu={:.1}%  mem {:.1}/{:.1}G  sort={}\x1b[K\n",
-            snap_mode,
-            cpu_pct,
-            m.mem.avail_phys_bytes as f64 / 1_073_741_824.0,
-            m.mem.total_phys_bytes as f64 / 1_073_741_824.0,
-            sort_name
-        ));
+        for row in render::panel("syszen watch (Windows)", &hdr, box_w, style.color, style.unicode) {
+            frame.push_str(&row);
+            frame.push_str("\x1b[K\n");
+        }
         frame.push_str(&format!(
             "{:>7} {:<26} {:>9} {:>9} {:>9} {:>5}\x1b[K\n",
             "PID", "NAME", "WS MiB", "PRIV MiB", "CPU ms", "TAG"
         ));
-        for (idx, dcpu_ms) in rows.iter().take(20) {
+        for (idx, dcpu_ms) in rows.iter().take(16) {
             let p = &procs[*idx];
             let tag = if p.is_foreground {
                 "FG"
@@ -473,6 +518,15 @@ pub fn cmd_history(json: bool) -> i32 {
 }
 
 pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
+    if target == Some("live") {
+        return match fs::read_to_string(stutter_state_path()) {
+            Ok(raw) => render::print_live_stutter_explain(&raw, json),
+            Err(e) => {
+                eprintln!("syszen explain: cannot read live stutter state: {e}");
+                1
+            }
+        };
+    }
     let path = daemon::incidents_path();
     let Ok(text) = fs::read_to_string(&path) else {
         println!("no incidents recorded ({})", path.display());
@@ -480,7 +534,7 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
     };
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let chosen = match target {
-        None | Some("last") => lines.last().copied(),
+        None | Some("last") | Some("summary") => lines.last().copied(),
         Some(q) => lines.iter().rev().find(|l| l.contains(q)).copied(),
     };
     let Some(raw) = chosen else {
@@ -491,23 +545,27 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
         println!("{}", raw.trim());
         return 0;
     }
-    let ts = find_u64(raw, "ts").unwrap_or(0);
-    let mode = find_str(raw, "mode").unwrap_or_else(|| "unknown".into());
-    let reason = find_str(raw, "reason").unwrap_or_else(|| "unknown".into());
-    let avail = find_u64(raw, "mem_avail_kb").unwrap_or(0);
-    println!("syszen incident explain [ts={ts}]");
-    println!("  Mode    : {mode}");
-    println!("  Trigger : {reason}");
-    println!("  Avail   : {:.1} MiB", avail as f64 / 1024.0);
-    if let Some(arr) = find_array(raw, "procs") {
-        println!("  Top Processes:");
-        for obj in split_objects(arr) {
-            let pid = find_i64(obj, "pid").unwrap_or(0);
-            let comm = find_str(obj, "comm").unwrap_or_default();
-            let rss = find_u64(obj, "rss_kb").unwrap_or(0);
-            println!("    - {:<24} pid={:<7} ws={:.1} MiB", comm, pid, rss as f64 / 1024.0);
+    let style = render::UiStyle::detect();
+    if !render::try_print_stutter_dna_incident(raw, style) {
+        let ts = find_u64(raw, "ts").unwrap_or(0);
+        let mode = find_str(raw, "mode").unwrap_or_else(|| "unknown".into());
+        let reason = find_str(raw, "reason").unwrap_or_else(|| "unknown".into());
+        let avail = find_u64(raw, "mem_avail_kb").unwrap_or(0);
+        println!("syszen incident explain [ts={ts}]");
+        println!("  Mode    : {mode}");
+        println!("  Trigger : {reason}");
+        println!("  Avail   : {:.1} MiB", avail as f64 / 1024.0);
+        if let Some(arr) = find_array(raw, "procs") {
+            println!("  Top Processes:");
+            for obj in split_objects(arr) {
+                let pid = find_i64(obj, "pid").unwrap_or(0);
+                let comm = find_str(obj, "comm").unwrap_or_default();
+                let rss = find_u64(obj, "rss_kb").unwrap_or(0);
+                println!("    - {:<24} pid={:<7} ws={:.1} MiB", comm, pid, rss as f64 / 1024.0);
+            }
         }
     }
+    render::print_stutter_rollup(&lines, target, style);
     0
 }
 
@@ -616,7 +674,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
             println!(
 r#"Register-ArgumentCompleter -Native -CommandName syszen,syszen.exe -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
-    $cmds = 'status','watch','doctor','latency','history','explain','config','completions','report','clean','daemon','help'
+    $cmds = 'status','watch','doctor','latency','history','explain','config','completions','report','ui','export-html','bench','clean','daemon','help'
     $cmds | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }}
@@ -651,4 +709,126 @@ pub fn cmd_report(cfg: &Config) -> i32 {
     println!("- **Power Scheme:** `{}` | on_battery=`{}`", m.power_scheme_name, m.on_battery);
     println!("- **Config invariants:** `{}`", if cfg.validate().is_empty() { "OK" } else { "INVALID" });
     0
+}
+
+fn mad(sorted: &[u64], median: u64) -> f64 {
+    if sorted.is_empty() {
+        return 1.0;
+    }
+    let mut devs: Vec<u64> = sorted.iter().map(|&v| v.abs_diff(median)).collect();
+    devs.sort_unstable();
+    (devs[devs.len() / 2] as f64).max(1.0)
+}
+
+pub fn cmd_bench(json: bool) -> i32 {
+    let m = collect_metrics();
+    let base = match latency::measure_timer_5ms_us(200) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("syszen bench: {e}");
+            return 1;
+        }
+    };
+    let base_p50 = latency::percentile(&base, 50.0);
+    let base_p99 = latency::percentile(&base, 99.0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let low_prio = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for tid_idx in 0..4u64 {
+        let s = Arc::clone(&stop);
+        let lp = Arc::clone(&low_prio);
+        handles.push(std::thread::spawn(move || {
+            let mut acc = 0x535a_424eu64 ^ tid_idx;
+            let mut last_low = false;
+            while !s.load(Ordering::Relaxed) {
+                let want_low = lp.load(Ordering::Relaxed);
+                if want_low != last_low {
+                    unsafe {
+                        SetThreadPriority(
+                            GetCurrentThread(),
+                            if want_low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_NORMAL },
+                        );
+                    }
+                    last_low = want_low;
+                }
+                for _ in 0..50_000 {
+                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(acc);
+                }
+                if want_low {
+                    unsafe { SwitchToThread() };
+                }
+            }
+        }));
+    }
+
+    let mut unclamped = Vec::new();
+    let mut clamped = Vec::new();
+    for phase in [false, true, true, false] {
+        low_prio.store(phase, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        if let Ok(mut s) = latency::measure_timer_5ms_us(120) {
+            if phase {
+                clamped.append(&mut s);
+            } else {
+                unclamped.append(&mut s);
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    unclamped.sort_unstable();
+    clamped.sort_unstable();
+    let unc_p50 = latency::percentile(&unclamped, 50.0);
+    let unc_p99 = latency::percentile(&unclamped, 99.0);
+    let clm_p50 = latency::percentile(&clamped, 50.0);
+    let clm_p99 = latency::percentile(&clamped, 99.0);
+    let pooled_mad = ((mad(&unclamped, unc_p50) + mad(&clamped, clm_p50)) / 2.0).max(1.0);
+    let effect_size = (unc_p50 as f64 - clm_p50 as f64) / pooled_mad;
+
+    if json {
+        println!(
+            r#"{{"schema_version":1,"os":"windows","cpus":{},"power_scheme":"{}","base_p50_us":{},"base_p99_us":{},"unclamped_p50_us":{},"unclamped_p99_us":{},"clamped_p50_us":{},"clamped_p99_us":{},"effect_size_mad":{:.3}}}"#,
+            m.cpu_count, m.power_scheme_name,
+            base_p50, base_p99, unc_p50, unc_p99, clm_p50, clm_p99, effect_size
+        );
+    } else {
+        let mut style = render::UiStyle::detect();
+        if enable_vt_output() {
+            style.color = true;
+        }
+        let lines = vec![
+            format!("Logical CPUs: {}   Power: {} (seed=0x535a424e)", m.cpu_count, m.power_scheme_name),
+            format!("Baseline (idle, 5ms)     : p50={}us   p99={}us", base_p50, base_p99),
+            format!("Unclamped 4x CPU hogs    : p50={}us   p99={}us", unc_p50, unc_p99),
+            format!("Isolated (LOWEST/yield)  : p50={}us   p99={}us", clm_p50, clm_p99),
+            format!("Contention reduction     : p50 {:+}us | effect size {:.2} MAD", clm_p50 as i64 - unc_p50 as i64, effect_size),
+        ];
+        for row in render::panel("syszen bench (Windows ABBA)", &lines, style.width.clamp(76, 92), style.color, style.unicode) {
+            println!("{row}");
+        }
+    }
+    0
+}
+
+pub fn cmd_ui(port: u16) -> i32 {
+    serve_cockpit(port)
+}
+
+pub fn cmd_export_html(path: &str) -> i32 {
+    let p = Path::new(path);
+    match export_cockpit_html(p) {
+        Ok(()) => {
+            println!("exported Flight Recorder HTML to {}", p.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("syszen export-html: {e}");
+            1
+        }
+    }
 }

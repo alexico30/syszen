@@ -18,10 +18,13 @@ fn print_help() {
     println!("  config       config management (config check|show|init)");
     println!("  completions  generate shell completions (bash|zsh|fish)");
     println!("  report       print anonymized Markdown diagnostic report");
+    println!("  ui           launch localhost-only web telemetry cockpit (127.0.0.1:7878)");
+    println!("  export-html  export standalone Flight Recorder HTML bundle");
+    println!("  bench        reproducible ABBA scheduler contention benchmark");
     println!("  clean        clean /tmp top and thumbnails (dry-run unless --apply)");
     println!("  daemon       run the policy daemon");
     println!("  help         this help");
-    println!("flags: --json --dry-run --apply --foreground --version --help");
+    println!("flags: --json --dry-run --apply --foreground --port=<N> --version --help");
 }
 
 fn run() -> i32 {
@@ -31,7 +34,14 @@ fn run() -> i32 {
     let mut dry_run_flag = false;
     let mut apply = false;
     let mut foreground = false;
+    let mut port: u16 = 7878;
     for arg in env::args().skip(1) {
+        if let Some(p) = arg.strip_prefix("--port=") {
+            if let Ok(n) = p.parse::<u16>() {
+                port = n;
+                continue;
+            }
+        }
         match arg.as_str() {
             "--json" => json = true,
             "--dry-run" => dry_run_flag = true,
@@ -43,9 +53,12 @@ fn run() -> i32 {
             }
             "--help" | "-h" => { print_help(); return 0; }
             "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "config"
-            | "completions" | "report" | "clean" | "daemon" | "help" => {
+            | "completions" | "report" | "ui" | "export-html" | "bench" | "clean"
+            | "daemon" | "help" => {
                 if command.is_some() {
-                    if matches!(command.as_deref(), Some("explain" | "config" | "completions")) && extra_arg.is_none() {
+                    if matches!(command.as_deref(), Some("explain" | "config" | "completions" | "export-html"))
+                        && extra_arg.is_none()
+                    {
                         extra_arg = Some(arg);
                     } else {
                         eprintln!("syszen: multiple commands given");
@@ -56,7 +69,7 @@ fn run() -> i32 {
                 }
             }
             other => {
-                if matches!(command.as_deref(), Some("explain" | "config" | "completions"))
+                if matches!(command.as_deref(), Some("explain" | "config" | "completions" | "export-html"))
                     && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
@@ -88,6 +101,9 @@ fn run() -> i32 {
         "config" => cli::cmd_config(&cfg, extra_arg.as_deref().unwrap_or("check"), apply),
         "completions" => cli::cmd_completions(extra_arg.as_deref().unwrap_or("bash")),
         "report" => cli::cmd_report(&cfg),
+        "ui" => cli::cmd_ui(port),
+        "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
+        "bench" => cli::cmd_bench(json),
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
         "daemon" => daemon::run_daemon(cfg, foreground),
         _ => 2,

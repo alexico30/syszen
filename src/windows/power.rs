@@ -150,6 +150,24 @@ impl ProcessTweaks {
         Ok(())
     }
 
+    pub fn restore_priority_for_pid(&mut self, pid: u32) {
+        let matches: Vec<(u32, u64)> = self
+            .saved_priorities
+            .keys()
+            .filter(|&&(p, _)| p == pid)
+            .copied()
+            .collect();
+        for key in matches {
+            if let Some(orig) = self.saved_priorities.remove(&key) {
+                if let Some(h) =
+                    OwnedHandle::from_raw(unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) })
+                {
+                    unsafe { SetPriorityClass(h.as_raw(), orig) };
+                }
+            }
+        }
+    }
+
     pub fn restore_all(&mut self) {
         let priorities = std::mem::take(&mut self.saved_priorities);
         for ((pid, _), orig) in priorities {

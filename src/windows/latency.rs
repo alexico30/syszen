@@ -19,7 +19,7 @@ pub struct LatencyResult {
     pub over_1000us: usize,
 }
 
-fn percentile(sorted: &[u64], p: f64) -> u64 {
+pub fn percentile(sorted: &[u64], p: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -98,4 +98,39 @@ pub fn run_latency(cfg: &Config) -> io::Result<LatencyResult> {
         over_500us,
         over_1000us,
     })
+}
+
+pub fn measure_timer_5ms_us(iters: usize) -> io::Result<Vec<u64>> {
+    let raw = unsafe {
+        CreateWaitableTimerExW(
+            ptr::null(),
+            ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    let timer = if let Some(h) = OwnedHandle::from_raw(raw) {
+        h
+    } else {
+        let fb = unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS) };
+        OwnedHandle::from_raw(fb).ok_or_else(last_os_error)?
+    };
+    let _guard = TimerResolutionGuard::one_ms().ok();
+    let freq = qpf() as f64;
+    let due_rel: i64 = -50_000; // 5 ms in 100 ns units
+    let warmup = 20usize;
+    let mut out = Vec::with_capacity(iters);
+    for i in 0..(warmup + iters) {
+        let start = qpc();
+        if unsafe { SetWaitableTimer(timer.as_raw(), &due_rel, 0, None, ptr::null_mut(), 0) } == 0 {
+            return Err(last_os_error());
+        }
+        unsafe { WaitForSingleObject(timer.as_raw(), INFINITE) };
+        let elapsed_us = (((qpc() - start) as f64 / freq) * 1_000_000.0).round() as u64;
+        if i >= warmup {
+            out.push(elapsed_us.saturating_sub(5_000));
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
 }

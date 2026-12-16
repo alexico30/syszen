@@ -22,6 +22,9 @@ pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const THREAD_PRIORITY_LOWEST: i32 = -2;
+pub const THREAD_PRIORITY_NORMAL: i32 = 0;
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
 pub const PROCESS_POWER_THROTTLING: i32 = 4;
 pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
@@ -291,6 +294,9 @@ extern "system" {
     pub fn CloseHandle(handle: HANDLE) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentThread() -> HANDLE;
+    pub fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL;
+    pub fn SwitchToThread() -> BOOL;
     pub fn QueryFullProcessImageNameW(
         process: HANDLE,
         flags: u32,

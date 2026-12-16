@@ -189,6 +189,29 @@ impl CgroupManager {
         }
     }
 
+    pub fn set_cpu_weight(&mut self, rel_cgroup: &str, weight: Option<u32>) -> io::Result<()> {
+        self.set_weight_file(rel_cgroup, "cpu.weight", weight, |s| &s.cpu_weight)
+    }
+
+    pub fn set_io_weight(&mut self, rel_cgroup: &str, weight: Option<u32>) -> io::Result<()> {
+        self.set_weight_file(rel_cgroup, "io.weight", weight, |s| &s.io_weight)
+    }
+
+    fn set_weight_file(
+        &mut self,
+        rel_cgroup: &str,
+        file: &str,
+        weight: Option<u32>,
+        saved_field: fn(&SavedScope) -> &Option<String>,
+    ) -> io::Result<()> {
+        let dir = self.dir_or_err(rel_cgroup)?;
+        let saved = self.ensure_saved(&dir);
+        match weight {
+            Some(w) => write_opt(&dir, file, &w.clamp(1, 10_000).to_string()),
+            None => write_opt(&dir, file, &saved_or(saved_field(&saved), "100")),
+        }
+    }
+
     pub fn read_memory_current_bytes(&self, rel_cgroup: &str) -> Option<u64> {
         let dir = self.dir_or_err(rel_cgroup).ok()?;
         read_trim(&dir, "memory.current")?.parse::<u64>().ok()
