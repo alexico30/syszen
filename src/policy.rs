@@ -4262,6 +4262,31 @@ mod tests {
     }
 
     #[test]
+    fn ready_room_and_janitor_guardrails() {
+        assert_eq!(ready_room_budget_bytes(1_000, 2_000, 4_000), 0);
+        assert_eq!(ready_room_budget_bytes(3_000, 2_000, 4_000), 16 * MIB);
+        assert_eq!(ready_room_budget_bytes(8_000, 2_000, 4_000), 64 * MIB);
+
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.cfg.dry_run = false;
+        engine.cfg.enable_ready_room = true;
+        engine.cfg.enable_shader_warmup = true;
+        engine.current_now_ms = 1_000;
+        engine.last_ready_room_ms = Some(0);
+        engine.run_ready_room(8_000, 2_000, 4_000);
+        assert_eq!(engine.last_ready_room_ms, Some(0));
+
+        engine.mode = Mode::Gaming;
+        engine.cfg.enable_janitor = true;
+        engine.last_clean_ms = Some(0);
+        engine.periodic_clean(CLEAN_MS);
+        assert_eq!(engine.last_clean_ms, Some(0));
+
+        engine.cfg.enable_janitor = false;
+        assert_eq!(engine.clean_all(), CleanStats::default());
+    }
+
+    #[test]
     fn enrichment_cache_reuses_recent_proc_data() {
         let mut cfg = test_cfg();
         cfg.min_rss_kb = 1;

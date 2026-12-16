@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-34d399?style=flat-square"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.2.0" src="https://img.shields.io/badge/release-v1.2.0-34d399?style=flat-square"></a>
   <img alt="Language: Rust pure std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
   <img alt="Daemon RSS" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
@@ -39,6 +39,11 @@
 | **Diff-in-Diff + Policy Memory** | Проверяет эффект каждого действия относительно контрольного канала (`psi_irq`). Ведёт каузальную память по приложениям (`profiles.tsv`) с полураспадом 21 день, статистической усадкой (LCB/UCB), карантином вредных мер и 3-уровневой эскалацией дозы. |
 | **Freeze Black Box + `syszen why`** | Использует уже существующее кольцо из 60 точек в памяти: показывает цель, пик фриза, его возраст и вероятную причину без нового цикла, постоянного хранилища или лишних записей на диск. |
 | **Micro-experiments** | Каждое обратимое действие только по отдельному фоновому scope становится проверяемой карточкой: гипотеза, действие, stall до/после, reward, качество оценки и автоматический rollback при ухудшении. |
+| **Resource Arbiter + Culprit Strike** | Ограничения cgroup имеют владельцев (`Role`, `Phase`, `Stutter`, `Thermal`, `Freeze`, `Deferrable`, `DynamicMemory`): снятие одного overlay не стирает чужие, внешние изменения systemd/GameMode/администратора не перезаписываются, а виновный scope выбирается по дельтам счётчиков именно для доминирующей причины фриза и никогда не совпадает с foreground. |
+| **I/O Latency Shield + Deferrable Governor** | При устойчивом I/O-давлении фоновые deferrable scope ступенчато получают `io.latency`, `io.max`, веса и, на верхнем уровне, ограниченную заморозку с duty-cycle и staggered resume. Существующие caps никогда не ослабляются; `deferrable_whitelist` применяется только когда весь scope deferrable. |
+| **Anon PSS Attribution + THP Guard** | `smaps_rollup` разделяет `Pss_Anon`, `Pss_File` и `Pss_Shmem`: бюджет `MADV_COLD/PAGEOUT` ограничен реальной анонимной памятью, file-heavy scope уходит в cgroup reclaim, а THP defrag в игре мягко переводится из `always/defer` в `defer+madvise` с восстановлением и без вмешательства в явную политику администратора. |
+| **Daemon Overhead Budget** | Демон измеряет собственный tick/CPU/RSS, коалесцирует записи runtime JSON по hash и heartbeat, спит в `epoll` до ближайшего реального дедлайна и при устойчивой перегрузке плавно откладывает вспомогательную работу, не задерживая I/O governor. |
+| **Ready Room + Janitor** | При входе в игру shader-кэши прогреваются по бюджету доступной памяти и свежести файлов с cooldown от флаппинга режима; безопасная чистка кэшей не конкурирует с игрой за I/O, агрегирует статистику и фиксирует результат в `last_action`. |
 | **WorkloadPhase State Machine** | Различает реальный геймплей, `Loading`, `ShaderCompile` и `MenuIdle` — автоматически останавливает агрессивное вытеснение на экранах загрузки, чтобы не замедлять подгрузку ассетов. |
 | **Predictive PSI + Refault PD** | Упреждает рост давления памяти по тренду PSI и мгновенно тормозит при всплеске `workingset_refault_anon > 100 pages/s`. |
 | **Core/SMT & IRQ `cpuset` Steering** | Строит топологию ядер (`SMT` / `L3` / гибридные `P+E`) + читает дельты `/proc/interrupts`, мягко уводя фоновые скоупы с горячих ядер игры/IRQ и строго откатывая `cpuset.cpus` по RAII (не затирая чужие лимиты). |
@@ -64,7 +69,7 @@
 ## Пример вывода в терминале
 
 ```text
-◈ syszen 1.1.0 — pure-std causal governor
+◈ syszen 1.2.0 — pure-std causal governor
 Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
 Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
 Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT
