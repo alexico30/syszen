@@ -304,17 +304,39 @@ pub fn compute_responsiveness_risk(inp: &ResponsivenessInput) -> ResponsivenessS
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Phase2Telemetry<'a> {
+    pub phase: &'a str,
+    pub pred_psi: f64,
+    pub refault_halt: bool,
+    pub thermal_tier: u8,
+    pub bg_cpuset: &'a str,
+}
+
+impl Default for Phase2Telemetry<'_> {
+    fn default() -> Self {
+        Self {
+            phase: "desktop",
+            pred_psi: 0.0,
+            refault_halt: false,
+            thermal_tier: 0,
+            bg_cpuset: "auto",
+        }
+    }
+}
+
 pub fn telemetry_live_json(
     score: &ResponsivenessScore,
     ft: &FrameTimeMetrics,
     drm_busy_pct: Option<f64>,
     thermal_ttl_s: Option<u32>,
     canary_jitter_ms: f64,
+    p2: &Phase2Telemetry<'_>,
 ) -> String {
     let drm_s = drm_busy_pct.map_or_else(|| "null".to_string(), |v| format!("{v:.1}"));
     let ttl_s = thermal_ttl_s.map_or_else(|| "null".to_string(), |v| v.to_string());
     format!(
-        r#"{{"risk":{},"dominant":"{}","frame_source":"{}","ft_median_ms":{:.2},"ft_p95_ms":{:.2},"ft_p99_ms":{:.2},"fps_avg":{:.1},"fps_1pct_low":{:.1},"ft_samples":{},"drm_busy_pct":{},"thermal_ttl_s":{},"canary_jitter_ms":{:.2}}}"#,
+        r#"{{"risk":{},"dominant":"{}","frame_source":"{}","ft_median_ms":{:.2},"ft_p95_ms":{:.2},"ft_p99_ms":{:.2},"fps_avg":{:.1},"fps_1pct_low":{:.1},"ft_samples":{},"drm_busy_pct":{},"thermal_ttl_s":{},"canary_jitter_ms":{:.2},"phase":"{}","pred_psi":{:.2},"refault_halt":{},"thermal_tier":{},"bg_cpuset":"{}"}}"#,
         score.risk_0_100,
         score.dominant_signal,
         ft.source,
@@ -326,7 +348,12 @@ pub fn telemetry_live_json(
         ft.samples,
         drm_s,
         ttl_s,
-        canary_jitter_ms
+        canary_jitter_ms,
+        p2.phase,
+        p2.pred_psi,
+        p2.refault_halt,
+        p2.thermal_tier,
+        p2.bg_cpuset
     )
 }
 

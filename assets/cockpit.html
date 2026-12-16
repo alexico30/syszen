@@ -330,12 +330,15 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
   function applyState(state, stutter, incidents, policy, telemetry) {
     const s = state || {};
     const mode = s.mode || "desktop";
+    const tel = telemetry || {};
+    const phaseTxt = tel.phase && tel.phase !== mode ? " [" + tel.phase + "]" : "";
     const pillMode = el("pill-mode");
-    pillMode.textContent = "mode: " + mode;
+    pillMode.textContent = "mode: " + mode + phaseTxt;
     pillMode.className = "pill " + (mode.includes("gaming") ? "gaming" : "desktop");
 
     const h = s.helper || {};
-    setText("pill-hw", "hw_boost: " + (h.hw_boost ? "ON" : "off") + (h.pp_profile ? " (" + h.pp_profile + ")" : ""));
+    const cpusetTxt = tel.bg_cpuset && tel.bg_cpuset !== "auto" ? " | bg_cpus=" + tel.bg_cpuset : "";
+    setText("pill-hw", "hw_boost: " + (h.hw_boost ? "ON" : "off") + (h.pp_profile ? " (" + h.pp_profile + ")" : "") + cpusetTxt);
     const rf = s.refault || {};
     setText("pill-refault", "refault: " + (rf.health || "good") + " (" + ((rf.calibrated_factor_x1000 || 1000)/1000).toFixed(2) + "x)");
     const th = s.thermal || {};
@@ -355,18 +358,17 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     const pol = policy || {};
     setText("zram-sub", "swap " + ((s.swap_disk_used_kb||0)/1024).toFixed(0) + "M | policy " + (pol.cells||0) + "c");
 
-    const tel = telemetry || {};
     setText("risk-kpi", (tel.risk ?? 0) + " / 100");
-    setText("risk-dom", tel.dominant || "clean");
+    setText("risk-dom", (tel.phase || "desktop") + " / " + (tel.dominant || "clean"));
     if (tel.frame_source === "mangohud") {
       setText("risk-sub", "MangoHud: " + (tel.fps_avg||0).toFixed(0) + " FPS (1% " + (tel.fps_1pct_low||0).toFixed(0) + ") p95=" + (tel.ft_p95_ms||0).toFixed(1) + "ms");
     } else {
-      setText("risk-sub", "frame: unavailable | jitter=" + (tel.canary_jitter_ms||0).toFixed(1) + "ms");
+      setText("risk-sub", "frame: unavailable | pred_psi=" + (tel.pred_psi||0).toFixed(1) + "ms/s" + (tel.refault_halt ? " [HALT]" : ""));
     }
 
     setText("helper-calls", (h.calls_ok || 0) + " ok / " + (h.calls_err || 0) + " err");
     setText("profiles-kpi", (s.learned_profiles || 0) + " apps");
-    const ttlTxt = tel.thermal_ttl_s != null ? tel.thermal_ttl_s + "s" : "cool";
+    const ttlTxt = tel.thermal_ttl_s != null ? tel.thermal_ttl_s + "s (T" + (tel.thermal_tier||0) + ")" : "cool";
     const drmTxt = tel.drm_busy_pct != null ? tel.drm_busy_pct.toFixed(0) + "%" : "-";
     setText("helper-sub", "watermark: " + (h.watermark_scale_factor||0) + " | dma: " + (h.dma_latency_us >= 0 ? h.dma_latency_us + "us" : "off") + " | drm: " + drmTxt + " | therm_ttl: " + ttlTxt);
     setText("psi-lbl", "mem some10: " + ((s.psi_mem_some_avg10_x1000||0)/1000).toFixed(2) + "%");

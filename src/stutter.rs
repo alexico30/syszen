@@ -114,6 +114,7 @@ pub struct StutterPoint {
     pub runq_ms: f64,
     pub mem_full_ms: f64,
     pub io_full_ms: f64,
+    pub irq_ms: f64,
     pub vram_pct: f64,
     pub cause: String,
     pub confidence: f64,
@@ -166,9 +167,12 @@ struct StutterActionVerify {
     action: StutterActionKind,
     pre_stalls: Vec<f64>,
     post_stalls: Vec<f64>,
+    pre_ctrls: Vec<f64>,
+    post_ctrls: Vec<f64>,
     pre_quality: Vec<f64>,
     post_quality: Vec<f64>,
     triggered_at_ms: u64,
+    verify_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,14 @@ fn median_f64(vals: &[f64]) -> f64 {
     } else {
         (s[mid - 1] + s[mid]) * 0.5
     }
+}
+
+fn mad_f64(vals: &[f64], med: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
+    median_f64(&devs)
 }
 
 fn s_delta(cur: u64, prev: u64) -> u64 {
@@ -370,6 +382,7 @@ pub struct StutterTracker {
     pending_verify: Option<StutterActionVerify>,
     last_rollback: Option<StutterRollback>,
     last_outcome: Option<StutterOutcome>,
+    epoch: u64,
     consec_mild: u8,
     enter_streak: [u8; 7],
     exit_streak: [u8; 7],
@@ -392,6 +405,7 @@ impl Default for StutterTracker {
             pending_verify: None,
             last_rollback: None,
             last_outcome: None,
+            epoch: 0,
             consec_mild: 0,
             enter_streak: [0; 7],
             exit_streak: [0; 7],
@@ -443,6 +457,7 @@ impl StutterTracker {
             runq_ms: shares.runq_ms,
             mem_full_ms: shares.mem_full_ms,
             io_full_ms: shares.io_full_ms,
+            irq_ms: shares.irq_ms,
             vram_pct,
             cause: shares.dominant_label().to_string(),
             confidence: shares.confidence,
@@ -527,6 +542,13 @@ impl StutterTracker {
             .take(3)
             .map(|p| p.stall_ms)
             .collect();
+        let pre_ctrls: Vec<f64> = self
+            .ring
+            .iter()
+            .rev()
+            .take(3)
+            .map(|p| p.irq_ms)
+            .collect();
         let pre_q: Vec<f64> = self
             .ring
             .iter()
@@ -550,24 +572,33 @@ impl StutterTracker {
             action,
             pre_stalls: pre,
             post_stalls: Vec::with_capacity(3),
+            pre_ctrls,
+            post_ctrls: Vec::with_capacity(3),
             pre_quality: pre_q,
             post_quality: Vec::with_capacity(3),
             triggered_at_ms: now_ms,
+            verify_epoch: self.epoch,
         });
     }
 
-    pub fn cancel_pending_verify(&mut self) {
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
         self.pending_verify = None;
+    }
+
+    pub fn cancel_pending_verify(&mut self) {
+        self.bump_epoch();
     }
 
     fn advance_verification(&mut self, shares: &StutterShares, now_ms: u64) {
         let Some(mut v) = self.pending_verify.take() else {
             return;
         };
-        if now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+        if v.verify_epoch != self.epoch || now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
             return;
         }
         v.post_stalls.push(shares.stall_ms);
+        v.post_ctrls.push(shares.irq_ms);
         v.post_quality.push(shares.confidence.clamp(0.25, 1.0));
         if v.post_stalls.len() < 3 {
             self.pending_verify = Some(v);
@@ -575,11 +606,29 @@ impl StutterTracker {
         }
         let pre_med = median_f64(&v.pre_stalls);
         let post_med = median_f64(&v.post_stalls);
-        let reward_pct = ((pre_med - post_med) / pre_med.max(5.0) * 100.0).clamp(-100.0, 100.0);
+        let pre_ctrl = median_f64(&v.pre_ctrls);
+        let post_ctrl = median_f64(&v.post_ctrls);
+
+        let c_lim = 5.0_f64.max(2.0 * pre_ctrl);
+        let dc = (post_ctrl - pre_ctrl).clamp(-c_lim, c_lim);
+        let beta_cap = if v.cause == "io_wait_contention" { 0.5 } else { 1.0 };
+        let beta = (pre_med / pre_ctrl.max(0.2)).clamp(0.0, beta_cap);
+        let dt_raw = post_med - pre_med;
+        let did = dt_raw - beta * dc;
+
+        let floor_t = if v.cause == "cpu_runqueue_contention" { 1.0 } else { 0.5 };
+        let reward_pct = ((-did) / pre_med.max(5.0) * 100.0).clamp(-100.0, 100.0);
         let improvement_pct = ((pre_med - post_med) / pre_med.max(0.5)) * 100.0;
-        let q_pre = median_f64(&v.pre_quality).max(0.35);
-        let q_post = median_f64(&v.post_quality).max(0.35);
-        let quality = (q_pre * q_post).sqrt().clamp(0.25, 1.0);
+
+        let mad_pre = mad_f64(&v.pre_stalls, pre_med);
+        let mad_post = mad_f64(&v.post_stalls, post_med);
+        let scale = 1.4826 * ((mad_pre + mad_post) * 0.5) + 0.15 * pre_med.max(floor_t) + 0.1;
+        let snr = did.abs() / scale;
+        let ctrl_stab = 1.0 / (1.0 + dc.abs() / pre_ctrl.max(0.2));
+        let io_mul = if v.cause == "io_wait_contention" { 0.85 } else { 1.0 };
+        let q_snr = (0.25 + 0.75 * (snr / (1.0 + snr)) * ctrl_stab) * io_mul;
+        let q_sensor = (median_f64(&v.pre_quality).max(0.35) * median_f64(&v.post_quality).max(0.35)).sqrt();
+        let quality = (q_snr * q_sensor).clamp(0.25, 1.0);
 
         let expected_tag = format!("{}:{}", v.action.as_str(), v.scope);
         if let Some((ref mut inc, _, _)) = self.active_incident {
@@ -615,17 +664,19 @@ impl StutterTracker {
                 post_stall_ms: post_med,
             });
         }
-        self.last_outcome = Some(StutterOutcome {
-            app_key: v.app_key,
-            scope: v.scope,
-            cause: v.cause,
-            action: v.action,
-            reward_pct,
-            quality,
-            rolled_back,
-            pre_stall_ms: pre_med,
-            post_stall_ms: post_med,
-        });
+        if pre_med >= floor_t && quality >= 0.40 {
+            self.last_outcome = Some(StutterOutcome {
+                app_key: v.app_key,
+                scope: v.scope,
+                cause: v.cause,
+                action: v.action,
+                reward_pct,
+                quality,
+                rolled_back,
+                pre_stall_ms: pre_med,
+                post_stall_ms: post_med,
+            });
+        }
     }
 
     pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
@@ -949,5 +1000,45 @@ mod tests {
         assert_eq!(closed.len(), 1);
         let pct = closed[0].outcome_pct.expect("outcome_pct recorded");
         assert!(pct > 50.0, "expected >50% improvement, got {pct}");
+    }
+
+    #[test]
+    fn counterfactual_did_downweights_global_ctrl_drop() {
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            let s = StutterSample {
+                t_mono_ns: (i + 1) * 250_000_000,
+                target_pid: 42,
+                psi_mem_full_us: i * 10_000,
+                psi_irq_us: i * 10_000,
+                psi_irq_supported: true,
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (i + 1) * 250);
+        }
+        tracker.record_action_with_verify(
+            "cs2",
+            "bg.scope",
+            "direct_reclaim_stall",
+            StutterActionKind::DirectReclaim,
+            1_000,
+        );
+        for i in 0..3 {
+            let base = 4 + i;
+            let s = StutterSample {
+                t_mono_ns: (base + 1) * 250_000_000,
+                target_pid: 42,
+                psi_mem_full_us: 30_000 + (i + 1) * 2_000,
+                psi_irq_us: 30_000 + (i + 1) * 2_000,
+                psi_irq_supported: true,
+                quality: 0.95,
+                ..Default::default()
+            };
+            tracker.observe(s, (base + 1) * 250);
+        }
+        if let Some(out) = tracker.take_outcome() {
+            assert!(out.reward_pct.abs() < 10.0, "false credit on global quietdown: {}", out.reward_pct);
+        }
     }
 }

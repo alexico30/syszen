@@ -311,7 +311,7 @@ pub fn build_policy_payload() -> String {
 pub fn build_telemetry_payload() -> String {
     read_json_or(
         &telemetry_state_path(),
-        r#"{"risk":0,"dominant":"clean","frame_source":"unavailable","ft_median_ms":0,"ft_p95_ms":0,"ft_p99_ms":0,"fps_avg":0,"fps_1pct_low":0,"ft_samples":0,"drm_busy_pct":null,"thermal_ttl_s":null,"canary_jitter_ms":0}"#,
+        r#"{"risk":0,"dominant":"clean","frame_source":"unavailable","ft_median_ms":0,"ft_p95_ms":0,"ft_p99_ms":0,"fps_avg":0,"fps_1pct_low":0,"ft_samples":0,"drm_busy_pct":null,"thermal_ttl_s":null,"canary_jitter_ms":0,"phase":"desktop","pred_psi":0,"refault_halt":false,"thermal_tier":0,"bg_cpuset":"auto"}"#,
     )
 }
 
