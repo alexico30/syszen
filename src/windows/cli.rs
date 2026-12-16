@@ -162,11 +162,16 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     }
 
     let color = enable_vt_output();
+    let ui = crate::render::UiStyle::detect();
+    let mark = if ui.unicode { "◈" } else { "*" };
     println!(
-        "{} {} {}",
-        paint(color, "1;36", "syszen"),
+        "{} {}{} {} {} {}",
+        paint(color, "1;36", mark),
+        paint(color, "1;37", "sys"),
+        paint(color, "1;36", "zen"),
         paint(color, "1", env!("CARGO_PKG_VERSION")),
-        paint(color, "36", "(Windows)")
+        paint(color, "36", "(Windows)"),
+        paint(color, "2", "— pure-std causal governor")
     );
     if let Some(ref s) = snap {
         let mode_c = if s.mode == "gaming" {

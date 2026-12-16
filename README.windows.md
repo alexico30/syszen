@@ -9,9 +9,11 @@
 ```powershell
 cargo test --all-targets --locked
 cargo build --release --locked
+# или сборка + упаковка релизного ZIP-архива в 1 команду:
+.\packaging\windows\build-release.ps1
 ```
 
-Бинарник появится в `target\release\syszen.exe`.
+Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.0-windows-x86_64.zip`).
 
 ## Автозапуск в 1 команду (без прав администратора)
 

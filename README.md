@@ -2,95 +2,125 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-    <img alt="syszen logo" src="assets/logo-dark.svg" width="360">
+    <img alt="syszen logo" src="assets/logo-dark.svg" width="380">
   </picture>
 </p>
 
 <p align="center">
-  <strong>Автономный системный оптимизатор и диагностический комбайн на чистом Rust (`std`, 0 сторонних крейтов)</strong>
+  <strong>Автономный каузальный оптимизатор задержек и памяти на чистом Rust (<code>std</code>, 0 сторонних крейтов)</strong>
 </p>
 
 <p align="center">
-  <img alt="Language: Rust std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
-  <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-34d399?style=flat-square">
-  <img alt="Memory Footprint" src="https://img.shields.io/badge/RAM%20Footprint-~1%20MiB-38bdf8?style=flat-square">
-  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
+  <img alt="Version: v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-34d399?style=flat-square">
+  <img alt="Language: Rust pure std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
+  <img alt="Daemon RSS" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-a78bfa?style=flat-square">
 </p>
 
 ---
 
-**syszen** работает в фоне, почти не расходует память (~1 МиБ RSS) и сам адаптирует систему под сценарий: в простое бережно сжимает неактивный фон без фризов, при компиляции отдаёт приоритет сборке, а при запуске игры мгновенно включает игровой режим и так же чисто откатывает всё после выхода.
+**syszen** работает в фоне, почти не расходует ОЗУ (~4 МиБ RSS для демона и ~2.5 МиБ для по требованию запускаемого `syszen-helper`) и в реальном времени адаптирует систему под сценарий: в простое бережно охлаждает и сжимает неактивный фон без фризов, при компиляции отдаёт приоритет сборке, а при запуске игры мгновенно переводит ресурсы на кадры и так же чисто откатывает все изменения после выхода.
+
+<p align="center">
+  <img alt="syszen closed-loop causal architecture" src="assets/architecture.svg" width="880">
+</p>
 
 ---
 
-## Зачем он нужен и как работает
+## Чем `syszen` отличается от обычных оптимизаторов
 
-Обычные «ускорители» либо висят тяжёлым интерфейсом, либо делают вредные вещи вроде `drop_caches` и `swapoff`, после которых система только тормозит. **syszen** работает по-человечески — через штатные механизмы ядра Linux и две разделённые роли:
+Большинство «ускорителей» либо висят тяжёлым Electron-окном, либо дёргают вредные рубильники вроде `drop_caches` и `swapoff`, провоцируя микрофризы. **`syszen`** устроен как замкнутая система управления на штатных механизмах ядра:
 
-1. **`syszen`** (пользовательский демон + CLI)
-   - Спит в `epoll` с нулевой нагрузкой на CPU, просыпаясь только по таймеру, событиям **PSI** (`/proc/pressure/{memory,io}`) и `inotify` при появлении новых cgroup-скоупов (запуск игры детектируется практически мгновенно).
-   - Управляет лимитами **cgroup v2** (`cpu.weight`, `io.weight`, `cpu.uclamp.min`/`max`, `memory.low`, `memory.high`, заморозкой фоновых индексеров в играх) с **RAII-откатом** всех параметров при выходе.
-   - Постепенно охлаждает и вытесняет действительно неактивный фон (`MADV_COLD` -> динамический `memory.high` -> `MADV_PAGEOUT` в ZRAM), опираясь на `workingset_refault_anon` — если приложение сразу начинает запрашивать страницы обратно, демон автоматически сбавляет агрессивность.
-   - Учится на ваших приложениях (`profiles.tsv`) и запоминает реальный рабочий объём ОЗУ игр, чтобы не отдавать их память под своп.
-   - **Stutter DNA (причинная диагностика фризов):** читает `schedstat` (`run_delay` по потокам цели), PSI, `pgsteal_direct`, `workingset_refault_anon`, VRAM/GTT и раскладывает любую задержку на точные доли причин (`cpu_runqueue_contention`, `direct_reclaim_stall`, `swap_thrash_refault`, `vram_gtt_spill`, `io_wait_contention`, `irq_dpc_latency`, `thermal_limit`) с проверкой результата каждого шага.
-   - Публикует живой снимок телеметрии в `$XDG_RUNTIME_DIR/syszen-state.json` + `$XDG_RUNTIME_DIR/syszen-stutter.json` и ведёт журнал инцидентов/переходов `incidents.jsonl`.
+| Возможность | Как это работает в `syszen` |
+| --- | --- |
+| **Stutter DNA (7 осей)** | Читает `schedstat` (`run_delay`), PSI (`/proc/pressure/*`), `vmstat`, DRM `fdinfo` и температуру, раскладывая любой фриз на 7 точных причин: `cpu_runqueue`, `direct_reclaim`, `swap_thrash`, `vram_gtt`, `io_wait`, `irq_dpc`, `thermal`. |
+| **Diff-in-Diff + Policy Memory** | Проверяет эффект каждого действия относительно контрольного канала (`psi_irq`). Ведёт каузальную память по приложениям (`profiles.tsv`) с полураспадом 21 день, статистической усадкой (LCB/UCB), карантином вредных мер и 3-уровневой эскалацией дозы. |
+| **WorkloadPhase State Machine** | Различает реальный геймплей, `Loading`, `ShaderCompile` и `MenuIdle` — автоматически останавливает агрессивное вытеснение на экранах загрузки, чтобы не замедлять подгрузку ассетов. |
+| **Predictive PSI + Refault PD** | Упреждает рост давления памяти по тренду PSI и мгновенно тормозит при всплеске `workingset_refault_anon > 100 pages/s`. |
+| **Core/SMT & IRQ `cpuset` Steering** | Строит топологию ядер (`SMT` / `L3` / гибридные `P+E`) + читает дельты `/proc/interrupts`, мягко уводя фоновые скоупы с горячих ядер игры/IRQ и строго откатывая `cpuset.cpus` по RAII (не затирая чужие лимиты). |
+| **Thermal Horizon Governor** | Вычисляет прогноз времени до троттлинга (`TTL <= 60s / 30s / 15s`) и плавно приглушает перегрев заранее, не дожидаясь жёсткого срыва частот на `83°C`. |
+| **Zero-Crate Cockpit & Flight Recorder** | Локальный веб-кокпит (`syszen ui`) на `127.0.0.1` с SSE-потоком, компактным Mini-HUD (`?mini=1`), защитой от DNS-rebinding, экспортом оффлайн HTML-отчёта (`export-html`) и панель-апплетом для Cinnamon. |
+
+---
+
+## Две изолированные роли (Linux)
+
+1. **`syszen`** (пользовательский демон, TUI, Cockpit и CLI)
+   - Спит в `epoll` с нулевой нагрузкой на CPU, просыпаясь только по таймеру, событиям `POLLPRI` **PSI** и `inotify` на `app.slice`.
+   - Управляет пользовательским поддеревом **cgroup v2** (`cpu.weight`, `io.weight`, `cpuset.cpus`, `cpu.uclamp`, `memory.low`, `memory.high`, мягкая приостановка фоновых индексеров в играх) с **RAII-откатом**.
+   - Публикует телеметрию в `$XDG_RUNTIME_DIR/syszen-{state,stutter,telemetry}.json` и пишет журнал переходов `incidents.jsonl`.
 
 2. **`syszen-helper`** (привилегированный системный помощник)
-   - Запускается **по запросу через systemd socket activation** (`/run/syszen-helper.sock`, `SOCK_SEQPACKET`, ~0.5 МиБ RSS).
-   - Проверяет UID вызывающего (`SO_PEERCRED`), `pidfd` (`SCM_RIGHTS`) и время старта процесса (`starttime`), а `VmLck > 0` процессы пропускает.
-   - Изолирован systemd-песочницей (`systemd-analyze security`: ~`2.1 OK`) и выполняет только точечные системные вызовы: `process_madvise`, `zram0/compact`, фоновую перепаковку `zram0` (`lzo-rle -> zstd`), а в игровом режиме — RAII-ускорение (`/dev/cpu_dma_latency`, `amdgpu` power profile при включении в конфиге, `amd-pstate-epp`, `vm.watermark_scale_factor`) с мгновенным откатом при выходе, обрыве связи или таймауте heartbeat.
+   - Поднимается **по требованию** через `systemd` socket activation (`/run/syszen-helper.sock`, `SOCK_SEQPACKET`).
+   - Проверяет вызывающего через `SO_PEERCRED`, `pidfd` (`SCM_RIGHTS`) и `starttime` процесса, пропускает `VmLck > 0` процессы.
+   - Изолирован systemd-песочницей и выполняет только разрешённые действия (`process_madvise`, перепаковку `zram0` `lzo-rle -> zstd`, `/dev/cpu_dma_latency`, `amdgpu` power profile, `vm.watermark_scale_factor`) с мгновенным откатом по таймауту, выходу или `SIGINT`/`SIGTERM`.
+
+---
+
+## Пример вывода в терминале
+
+```text
+◈ syszen 1.0.0 — pure-std causal governor
+Daemon: running  mode=desktop  phase=MenuIdle  dwell=412s  tick=500ms  (live)  profiles=14
+Advised: cold=128.4 MiB  pageout=42.0 MiB  5m_net=+38.5 MiB  refault_health=nominal (0.012/GiB)
+Memory:  31.2 GiB total | 22.8 GiB avail | ZRAM ratio=3.42x (lzo-rle -> zstd) | Risk=8/100
+Stutter DNA [live]: cpu_runq 14% · reclaim 0% · thrash 0% · vram_gtt 0% · io 4% · irq 2% · thermal 0%
+```
 
 ---
 
 ## Ветки репозитория
 
-Репозиторий разделён на три понятные ветки под разные задачи:
-
-| Ветка | Для кого и для чего |
+| Ветка | Назначение и целевая платформа |
 | --- | --- |
-| **`main`** | **Универсальный Linux (любой ПК и дистрибутив с `systemd` + cgroup v2).** Портативная сборка без привязки к конкретному CPU, авто-масштабирование порогов под любой объём ОЗУ (`0 = auto`), мягкий `doctor` с `OK` / `WARN` / `SKIP` / `FAIL`. |
-| **`my-pc`** | **Личная конфигурация автора** под Ryzen 7 7800X3D (`-C target-cpu=znver4`), RX 6700 (`gpu_profile = 1`), CachyOS (`sched_ext`) и гибридный ZRAM. Хороший пример тюнинга под конкретное железо. |
-| **`windows`** | **Нативный порт под Windows 10/11** на чистом Rust + Win32 FFI (`EmptyWorkingSet`, `EcoQoS` для фона, `SetPriorityClass`, `timeBeginPeriod` + `High Resolution Waitable Timer` с RAII-откатом). |
+| **`main`** | **Универсальный Linux (любой дистрибутив с `systemd` + cgroup v2).** Портативная сборка `x86_64`, авто-масштабирование порогов под любой объём ОЗУ (`0 = auto`), мульти-вендорные сенсоры CPU/GPU. |
+| **`my-pc`** | **Боевая конфигурация автора** под Ryzen 7 7800X3D (`-C target-cpu=znver4`), RX 6700 (`gpu_profile = 1`), CachyOS (`sched_ext`) и гибридный ZRAM. См. [README.my-pc.md](README.my-pc.md). |
+| **`windows`** | **Нативный порт под Windows 10/11** на чистом Rust + Win32 FFI (`EmptyWorkingSet`, `EcoQoS`, `SetPriorityClass`, `timeBeginPeriod` + High-Res Waitable Timer, Web Cockpit и Task Scheduler инсталлятор). См. [README.windows.md](README.windows.md). |
 
 ---
 
-## Требования (Linux)
+## Быстрая установка (Linux)
 
+### Требования
 - Linux с **cgroup v2**, **PSI** (`/proc/pressure/memory`, `/proc/pressure/io`) и `systemd`.
-- Rust toolchain (`rustc` + `cargo`, без интернета и без загрузки сторонних крейтов!).
-- Опционально (подхватываются автоматически, если есть): **ZRAM** (в т.ч. `lzo-rle` + `zstd` recompression), **MGLRU**, **sched_ext**, **AMDGPU** (`pp_power_profile_mode`).
+- Rust toolchain (`rustc` + `cargo` — без интернета и загрузки крейтов!).
+- Опционально подхватываются автоматически: **ZRAM** (`lzo-rle` / `zstd`), **MGLRU**, **sched_ext**, **AMDGPU**, **MangoHud**.
 
----
-
-## Быстрая установка и запуск
+### Сборка и запуск
 
 ```bash
-# 1. Тесты и релизная сборка
+# 1. Полная проверка тестов и релизная сборка
 make test
 make build
-# (если хотите скомпилировать с оптимизациями ровно под ваш процессор:)
+# Опционально под процессор текущей машины:
 # OPT_NATIVE=1 make build
 
 # 2. Установка пользовательского демона и системного helper'а
 make install-user
 sudo make install-system
 
-# 3. Включение фоновой автоработы
+# 3. (Опционально) Апплет для панели Cinnamon
+make install-applet
+
+# 4. Включение фоновой автоработы
 sudo systemctl enable --now syszen-helper.socket
 systemctl --user enable --now syszen.service
 ```
 
-Проверка здоровья после запуска:
+Проверка здоровья и запуск веб-кокпита:
 ```bash
 syszen doctor
 syszen status
+syszen ui --port=7878
 ```
 
-Удаление (конфиг и накопленная история при этом сохраняются):
+Удаление (конфигурация и накопленный `profiles.tsv` сохраняются):
 ```bash
 systemctl --user disable --now syszen.service
 sudo systemctl disable --now syszen-helper.socket
 make uninstall-user
+make uninstall-applet
 sudo make uninstall-system
 ```
 
@@ -98,20 +128,22 @@ sudo make uninstall-system
 
 ## Все команды CLI
 
-- `syszen status [--json]` — живое состояние демона, PSI, памяти, ZRAM, GPU, NVMe, активных cgroup-лимитов и топ процессов с `PSS`/`SwapPss`.
-- `syszen watch` — плавный терминальный TUI со спарклайнами (`▁▂▃▄▅▆▇█`), прогресс-барами ОЗУ/ZRAM и Stutter DNA (`r`/`w`/`c`/`q`).
-- `syszen ui [--port=7878]` — встроенный локальный Web Cockpit на `127.0.0.1` (0 зависимостей, OS-RNG токен в `#token=...`, защита от DNS-rebinding/CSRF) с графиками реального времени и лентой инцидентов.
-- `syszen export-html <file.html>` — экспорт автономного HTML Flight Recorder (работает офлайн в любом браузере, удобно прикладывать к баг-репортам).
-- `syszen bench [--json]` — воспроизводимый ABBA-бенчмарк задержек планировщика под синтетической нагрузкой (`p50`/`p99` и effect size в MAD).
-- `syszen doctor [--json]` — комплексная проверка ядра, демона, сокета, ZRAM, PSI, дисков и инвариантов конфига (`[OK]`, `[WARN]`, `[SKIP]`, `[FAIL]`).
-- `syszen latency [--json]` — 5 000 замеров точности сна `clock_nanosleep` на 1 мс (перцентили `p50`/`p95`/`p99`/`p99.9`/`max`) + дельта IRQ PSI.
-- `syszen history [--json]` — хронология PSI-инцидентов и переключений режимов.
-- `syszen explain [last|<ts>|<фрагмент>]` — подробный разбор конкретного события из `incidents.jsonl`.
-- `syszen config <check|show|init>` — проверка инвариантов, просмотр эффективных порогов под ваш объём ОЗУ и создание `~/.config/syszen/config`.
-- `syszen completions <bash|zsh|fish>` — генерация автодополнения команд для вашей оболочки.
-- `syszen report` — обезличенный Markdown-отчёт о системе и здоровье `syszen` для GitHub Issues.
-- `syszen clean [--dry-run|--apply]` — безопасный аудит/очистка пользовательского мусора (`/tmp`, миниатюры, старые логи/кэши; по умолчанию только просмотр).
-- `syszen --version` — версия программы.
+| Команда | Описание |
+| --- | --- |
+| `syszen status [--json]` | Мгновенный срез состояния демона, PSI, ОЗУ, ZRAM, GPU, NVMe и топ процессов |
+| `syszen watch` | Живой терминальный TUI со спарклайнами и Stutter DNA (`r`/`w`/`c`/`q`) |
+| `syszen ui [--port=7878]` | Локальный Web Cockpit (`127.0.0.1`, SSE-поток, `#token=`, Mini-HUD `?mini=1`) |
+| `syszen export-html <file>` | Автономный HTML Flight Recorder (работает оффлайн в любом браузере) |
+| `syszen bench [--json]` | Воспроизводимый ABBA-бенчмарк задержек планировщика (`p50`/`p99`, MAD effect size) |
+| `syszen doctor [--json]` | Аудит ядра, сокета, ZRAM, PSI, топологии и инвариантов конфига (`OK`/`WARN`/`SKIP`/`FAIL`) |
+| `syszen latency [--json]` | 5 000 замеров точности `clock_nanosleep` (1 мс) + дельта IRQ PSI |
+| `syszen history [--json]` | Хронология инцидентов PSI, переходов режимов и фаз нагрузки |
+| `syszen explain [last\|live\|policy\|<ts>]` | Причинный разбор инцидента, текущего состояния или таблицы Policy Memory |
+| `syszen config <check\|show\|init>` | Проверка инвариантов, эффективные пороги и создание `~/.config/syszen/config` |
+| `syszen completions <bash\|zsh\|fish>` | Генерация автодополнения команд для оболочки |
+| `syszen report` | Обезличенный Markdown-отчёт для GitHub Issues |
+| `syszen clean [--dry-run\|--apply]` | Безопасная ревизия/очистка `/tmp`, миниатюр и кэшей (по умолчанию dry-run) |
+| `syszen --version` | Версия сборки |
 
 ---
 
@@ -121,22 +153,11 @@ sudo make uninstall-system
 ```bash
 syszen config init
 ```
-Проверить, что в настройках нет противоречий (и применить без перезапуска демона):
+Проверить инварианты и применить без перезапуска демона (при ошибке демон отвергнет новый конфиг и останется на рабочей конфигурации):
 ```bash
 syszen config check
 systemctl --user reload syszen.service
 ```
-Если после правки конфиг окажется некорректным, `syszen` отклонит перезагрузку и **останется работать на предыдущей валидной конфигурации**.
 
----
-
-## Совет для гибридного ZRAM (по желанию)
-
-На свежих ядрах (с поддержкой `zram` recompression) можно в `/etc/systemd/zram-generator.conf` задать быструю первичную компрессию `lzo-rle` и вторичную `zstd`:
-```ini
-[zram0]
-compression-algorithm = lzo-rle zstd(level=3)
-zram-size = ram / 2
-swap-priority = 100
-```
-В этом случае при резкой нехватке ОЗУ вытеснение идёт с минимальной задержкой через `lzo-rle`, а когда система простаивает, `syszen` незаметно переупаковывает холодные страницы в `zstd`, освобождая ещё больше памяти.
+Подробнее об архитектуре замкнутого контура: [docs/NEXT_LEVEL_ARCHITECTURE.md](docs/NEXT_LEVEL_ARCHITECTURE.md).  
+История релизов: [CHANGELOG.md](CHANGELOG.md) · Правила участия: [CONTRIBUTING.md](CONTRIBUTING.md) · Безопасность: [SECURITY.md](SECURITY.md).

@@ -1,30 +1,50 @@
 use std::env;
 use syszen::config::Config;
+use syszen::render::{paint, UiStyle};
 #[cfg(target_os = "linux")]
 use syszen::{cli, daemon};
 #[cfg(target_os = "windows")]
 use syszen::windows::{cli, daemon};
 
 fn print_help() {
-    println!("syszen {} - system zen daemon and diagnostics", env!("CARGO_PKG_VERSION"));
-    println!("usage: syszen [command] [args] [flags]");
-    println!("commands:");
-    println!("  status    one-shot system + live daemon status (default)");
-    println!("  watch     live top-like view (r/w/c sort, q quit)");
-    println!("  doctor    system & invariant health checks");
-    println!("  latency   1ms nanosleep overshoot percentiles");
-    println!("  history      recent PSI & mode transition incidents");
-    println!("  explain      diagnose an incident (explain [last|<ts>|<match>])");
-    println!("  config       config management (config check|show|init)");
-    println!("  completions  generate shell completions (bash|zsh|fish)");
-    println!("  report       print anonymized Markdown diagnostic report");
-    println!("  ui           launch localhost-only web telemetry cockpit (127.0.0.1:7878)");
-    println!("  export-html  export standalone Flight Recorder HTML bundle");
-    println!("  bench        reproducible ABBA scheduler contention benchmark");
-    println!("  clean        clean /tmp top and thumbnails (dry-run unless --apply)");
-    println!("  daemon       run the policy daemon");
-    println!("  help         this help");
-    println!("flags: --json --dry-run --apply --foreground --port=<N> --version --help");
+    let ui = UiStyle::detect();
+    let ver = env!("CARGO_PKG_VERSION");
+    let mark = if ui.unicode { "◉" } else { "*" };
+    println!(
+        "{} {}{}  {}",
+        paint(ui.color, "1;36", mark),
+        paint(ui.color, "1;37", "sys"),
+        paint(ui.color, "1;36", "zen"),
+        paint(ui.color, "2", &format!("v{ver} — autonomous causal latency & memory governor"))
+    );
+    println!();
+    println!("{}  syszen [command] [args] [flags]", paint(ui.color, "1", "Usage:"));
+    println!();
+    println!("{}", paint(ui.color, "1;36", "Telemetry & Cockpit"));
+    println!("  status              one-shot system + live daemon status (default)");
+    println!("  watch               live TUI dashboard (r/w/c sort, q quit)");
+    println!("  ui [--port=7878]    localhost web cockpit (SSE, Mini-HUD, DNS-rebinding safe)");
+    println!("  export-html <file>  export standalone offline Flight Recorder HTML bundle");
+    println!();
+    println!("{}", paint(ui.color, "1;36", "Causal Diagnostics"));
+    println!("  doctor              system, cgroup v2, PSI & invariant health checks");
+    println!("  latency             1ms clock_nanosleep overshoot percentiles + IRQ PSI");
+    println!("  history             recent PSI, Mode, Phase & Refault incidents");
+    println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
+    println!("  bench               reproducible ABBA scheduler contention benchmark");
+    println!("  report              anonymized Markdown system report for GitHub Issues");
+    println!();
+    println!("{}", paint(ui.color, "1;36", "Config & Maintenance"));
+    println!("  config <action>     check | show | init user config");
+    println!("  completions <sh>    generate shell completions (bash|zsh|fish)");
+    println!("  clean               audit/clean /tmp top & thumbnails (dry-run unless --apply)");
+    println!("  daemon              run policy daemon (--foreground for non-systemd)");
+    println!("  help                show this help");
+    println!();
+    println!(
+        "{}  --json  --dry-run  --apply  --foreground  --port=<N>  --version (-V)  --help (-h)",
+        paint(ui.color, "1", "Flags:")
+    );
 }
 
 fn run() -> i32 {
@@ -48,7 +68,10 @@ fn run() -> i32 {
             "--apply" => apply = true,
             "--foreground" => foreground = true,
             "--version" | "-V" => {
-                println!("syszen {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "syszen {} (pure-std causal latency & memory governor)",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return 0;
             }
             "--help" | "-h" => { print_help(); return 0; }
