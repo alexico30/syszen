@@ -290,7 +290,166 @@ struct DaemonTelemetry {
     mangohud: MangoHudTailer,
     prev_drm: Option<(i32, u64, u64, u64)>,
     prev_majflt: Option<(u64, u64)>,
-    last_policy_json: String,
+    overhead: OverheadBudget,
+    last_stutter_ms: u64,
+    last_stutter_check_ms: u64,
+    last_stutter_hash: u64,
+    last_policy_ms: u64,
+    last_policy_check_ms: u64,
+    last_policy_hash: u64,
+    last_telemetry_ms: u64,
+    last_telemetry_check_ms: u64,
+    last_telemetry_hash: u64,
+}
+
+#[derive(Default)]
+struct OverheadBudget {
+    level: u8,
+    tick_ema_ms: f64,
+    last_self_sample_ms: u64,
+    prev_cpu_ticks: Option<u64>,
+    self_cpu_pct: f64,
+    rss_bytes: u64,
+    hot_since_ms: Option<u64>,
+    cool_since_ms: Option<u64>,
+}
+
+impl OverheadBudget {
+    fn observe_tick(&mut self, now_ms: u64, duration_ms: u64, interval_ms: u64) {
+        if self.prev_cpu_ticks.is_none() || now_ms.saturating_sub(self.last_self_sample_ms) >= 5_000
+        {
+            if let Some((cpu_ticks, rss_pages)) = sample_self() {
+                if let Some(prev_ticks) = self.prev_cpu_ticks {
+                    let elapsed_ms = now_ms.saturating_sub(self.last_self_sample_ms);
+                    if elapsed_ms >= 1_000 {
+                        // USER_HZ is 100 on the supported Linux targets:
+                        // ticks / elapsed_seconds is already percent of one CPU.
+                        self.self_cpu_pct = cpu_ticks.saturating_sub(prev_ticks) as f64 * 1_000.0
+                            / elapsed_ms as f64;
+                    }
+                }
+                self.prev_cpu_ticks = Some(cpu_ticks);
+                self.rss_bytes = rss_pages.saturating_mul(4096);
+            }
+            self.last_self_sample_ms = now_ms;
+        }
+        self.observe_sample(
+            now_ms,
+            duration_ms,
+            interval_ms,
+            self.self_cpu_pct,
+            self.rss_bytes,
+        );
+    }
+
+    fn observe_sample(
+        &mut self,
+        now_ms: u64,
+        duration_ms: u64,
+        interval_ms: u64,
+        cpu_pct: f64,
+        rss_bytes: u64,
+    ) {
+        // Cap one-off maintenance work (doctor/clean) so a single long
+        // tick cannot masquerade as sustained daemon overhead.
+        let sample_ms = duration_ms.min(100) as f64;
+        self.tick_ema_ms = if self.tick_ema_ms == 0.0 {
+            sample_ms
+        } else {
+            self.tick_ema_ms * 0.8 + sample_ms * 0.2
+        };
+        let interval = interval_ms.max(50) as f64;
+        let hot = self.tick_ema_ms > 25.0f64.max(interval * 0.05)
+            || cpu_pct > 2.0
+            || rss_bytes > 16 * 1024 * 1024;
+        let cool = self.tick_ema_ms <= 12.5f64.max(interval * 0.025)
+            && cpu_pct <= 1.0
+            && rss_bytes <= 12 * 1024 * 1024;
+        if hot {
+            self.cool_since_ms = None;
+            let since = *self.hot_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= 10_000 && self.level < 4 {
+                self.level += 1;
+                self.hot_since_ms = Some(now_ms);
+            }
+        } else if cool {
+            self.hot_since_ms = None;
+            if self.level > 0 {
+                let since = *self.cool_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= 60_000 {
+                    self.level -= 1;
+                    self.cool_since_ms = Some(now_ms);
+                }
+            } else {
+                self.cool_since_ms = None;
+            }
+        } else {
+            self.hot_since_ms = None;
+            self.cool_since_ms = None;
+        }
+    }
+
+    fn state_interval_ms(&self) -> u64 {
+        [200, 1_000, 2_000, 5_000, 10_000][usize::from(self.level.min(4))]
+    }
+
+    fn aux_interval_ms(&self) -> u64 {
+        [200, 5_000, 10_000, 15_000, 30_000][usize::from(self.level.min(4))]
+    }
+
+    fn poll_floor_ms(&self) -> u64 {
+        [0, 0, 0, 2_000, 5_000][usize::from(self.level.min(4))]
+    }
+}
+
+fn parse_self_stat(text: &str) -> Option<(u64, u64)> {
+    let close = text.rfind(')')?;
+    let fields: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let rss_pages = fields.get(21)?.parse::<i64>().ok()?.max(0) as u64;
+    Some((utime.saturating_add(stime), rss_pages))
+}
+
+fn sample_self() -> Option<(u64, u64)> {
+    parse_self_stat(&fs::read_to_string("/proc/self/stat").ok()?)
+}
+
+fn body_hash(body: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in body.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn body_write_due(
+    force: bool,
+    now_ms: u64,
+    last_ms: u64,
+    interval_ms: u64,
+    hash: u64,
+    last_hash: u64,
+) -> bool {
+    let elapsed = now_ms.saturating_sub(last_ms);
+    force || (elapsed >= interval_ms && (hash != last_hash || elapsed >= 30_000))
+}
+
+fn epoll_timeout_ms(
+    now_ms: u64,
+    next_timer_ms: u64,
+    pending_deadline_ms: Option<u64>,
+    last_watchdog_ms: u64,
+) -> i32 {
+    let mut deadline = next_timer_ms.min(last_watchdog_ms.saturating_add(10_000));
+    if let Some(pending) = pending_deadline_ms {
+        deadline = deadline.min(pending);
+    }
+    // A deadline in the past still gets a small timeout: the timer/PSI/
+    // signal fds wake epoll immediately, and this avoids a busy loop if
+    // the expected tick time drifts slightly ahead of the real timer.
+    deadline.saturating_sub(now_ms).clamp(50, 10_000) as i32
 }
 
 fn write_runtime_json(path: &PathBuf, body: &str) {
@@ -374,85 +533,136 @@ fn tick_once(
         write_stutter_incident(mode, &inc);
     }
 
-    if force_doctor || mode_changed || now_ms.saturating_sub(*last_state_write_ms) >= 200 {
+    let force_write = force_doctor || mode_changed;
+    if force_write
+        || now_ms.saturating_sub(*last_state_write_ms) >= telemetry.overhead.state_interval_ms()
+    {
         *state_seq = state_seq.saturating_add(1);
         *last_state_write_ms = now_ms;
         let snap = policy.snapshot(&m, now_ms, *state_seq);
         let _ = snap.write_atomic(&state_path());
-        write_runtime_json(&stutter_state_path(), &policy.stutter_live_json());
-        let pjson = policy.policy_live_json();
-        if pjson != telemetry.last_policy_json {
-            write_runtime_json(&policy_state_path(), &pjson);
-            telemetry.last_policy_json = pjson;
+        let aux_interval = telemetry.overhead.aux_interval_ms();
+        if force_write || now_ms.saturating_sub(telemetry.last_stutter_check_ms) >= aux_interval {
+            let body = policy.stutter_live_json();
+            let hash = body_hash(&body);
+            if body_write_due(
+                force_write,
+                now_ms,
+                telemetry.last_stutter_ms,
+                0,
+                hash,
+                telemetry.last_stutter_hash,
+            ) {
+                write_runtime_json(&stutter_state_path(), &body);
+                telemetry.last_stutter_hash = hash;
+                telemetry.last_stutter_ms = now_ms;
+            }
+            telemetry.last_stutter_check_ms = now_ms;
+        }
+        if force_write || now_ms.saturating_sub(telemetry.last_policy_check_ms) >= aux_interval {
+            let body = policy.policy_live_json();
+            let hash = body_hash(&body);
+            if body_write_due(
+                force_write,
+                now_ms,
+                telemetry.last_policy_ms,
+                0,
+                hash,
+                telemetry.last_policy_hash,
+            ) {
+                write_runtime_json(&policy_state_path(), &body);
+                telemetry.last_policy_hash = hash;
+                telemetry.last_policy_ms = now_ms;
+            }
+            telemetry.last_policy_check_ms = now_ms;
         }
 
-        let fg_pid = procs.iter().max_by_key(|p| p.rss_kb).map_or(0, |p| p.pid);
-        let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid)
-            .and_then(|(ns, eng)| {
-                let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
-                    let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
-                    if ppid == fg_pid && dt_ns >= 100_000_000 {
-                        let busy = ns.saturating_sub(pns) as f64
-                            / (dt_ns as f64 * eng.max(1) as f64)
-                            * 100.0;
-                        Some(busy.clamp(0.0, 100.0))
+        if force_write || now_ms.saturating_sub(telemetry.last_telemetry_check_ms) >= aux_interval {
+            let fg_pid = procs.iter().max_by_key(|p| p.rss_kb).map_or(0, |p| p.pid);
+            let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid)
+                .and_then(|(ns, eng)| {
+                    let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
+                        let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
+                        if ppid == fg_pid && dt_ns >= 100_000_000 {
+                            let busy = ns.saturating_sub(pns) as f64
+                                / (dt_ns as f64 * eng.max(1) as f64)
+                                * 100.0;
+                            Some(busy.clamp(0.0, 100.0))
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
+                    };
+                    telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
+                    res
+                })
+                .or_else(|| {
+                    m.gpus
+                        .iter()
+                        .map(|g| g.gpu_busy_pct as f64)
+                        .filter(|v| *v >= 0.0)
+                        .reduce(f64::max)
+                });
+
+            let majflt_s = telemetry.prev_majflt.map_or(0.0, |(pm, pms)| {
+                let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
+                if dt >= 0.2 {
+                    m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt
                 } else {
-                    None
-                };
-                telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
-                res
-            })
-            .or_else(|| {
-                m.gpus
-                    .iter()
-                    .map(|g| g.gpu_busy_pct as f64)
-                    .filter(|v| *v >= 0.0)
-                    .reduce(f64::max)
+                    0.0
+                }
             });
+            telemetry.prev_majflt = Some((m.vmstat.pgmajfault, now_ms));
 
-        let majflt_s = telemetry.prev_majflt.map_or(0.0, |(pm, pms)| {
-            let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
-            if dt >= 0.2 {
-                m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt
-            } else {
-                0.0
+            let ft = telemetry.mangohud.poll(now_ms, None);
+            let st = policy.last_stutter();
+            let wait_ratio =
+                (st.runq_ms / policy.poll_interval_ms().max(100) as f64).clamp(0.0, 1.0);
+            let score = compute_responsiveness_risk(&ResponsivenessInput {
+                cpu_wait_ratio: wait_ratio,
+                mem_psi_some10: m.psi_mem.some10,
+                cpu_psi_some10: m.psi_cpu.some10,
+                io_psi_some10: m.psi_io.some10,
+                majflt_per_sec: majflt_s,
+                gpu_busy_ratio: drm_busy_pct.unwrap_or(0.0) / 100.0,
+                canary_p95_ms: wake_jitter_ms,
+            });
+            let tel_json = telemetry_live_json(
+                &score,
+                &ft,
+                drm_busy_pct,
+                policy.thermal_time_to_limit_s(),
+                wake_jitter_ms,
+                &Phase2Telemetry {
+                    phase: policy.workload_phase_str(),
+                    pred_psi: policy.last_predictive_psi(),
+                    refault_halt: policy.refault_halt_active(),
+                    thermal_tier: policy.thermal_horizon_tier(),
+                    bg_cpuset: policy.active_bg_cpuset(),
+                },
+            );
+            let hash = body_hash(&tel_json);
+            if body_write_due(
+                force_write,
+                now_ms,
+                telemetry.last_telemetry_ms,
+                0,
+                hash,
+                telemetry.last_telemetry_hash,
+            ) {
+                write_runtime_json(&telemetry_state_path(), &tel_json);
+                telemetry.last_telemetry_hash = hash;
+                telemetry.last_telemetry_ms = now_ms;
             }
-        });
-        telemetry.prev_majflt = Some((m.vmstat.pgmajfault, now_ms));
-
-        let ft = telemetry.mangohud.poll(now_ms, None);
-        let st = policy.last_stutter();
-        let wait_ratio = (st.runq_ms / policy.poll_interval_ms().max(100) as f64).clamp(0.0, 1.0);
-        let score = compute_responsiveness_risk(&ResponsivenessInput {
-            cpu_wait_ratio: wait_ratio,
-            mem_psi_some10: m.psi_mem.some10,
-            cpu_psi_some10: m.psi_cpu.some10,
-            io_psi_some10: m.psi_io.some10,
-            majflt_per_sec: majflt_s,
-            gpu_busy_ratio: drm_busy_pct.unwrap_or(0.0) / 100.0,
-            canary_p95_ms: wake_jitter_ms,
-        });
-        let tel_json = telemetry_live_json(
-            &score,
-            &ft,
-            drm_busy_pct,
-            policy.thermal_time_to_limit_s(),
-            wake_jitter_ms,
-            &Phase2Telemetry {
-                phase: policy.workload_phase_str(),
-                pred_psi: policy.last_predictive_psi(),
-                refault_halt: policy.refault_halt_active(),
-                thermal_tier: policy.thermal_horizon_tier(),
-                bg_cpuset: policy.active_bg_cpuset(),
-            },
-        );
-        write_runtime_json(&telemetry_state_path(), &tel_json);
+            telemetry.last_telemetry_check_ms = now_ms;
+        }
     }
 
-    if force_doctor || now_ms.saturating_sub(*last_doctor_ms) >= 30 * 60 * 1000 {
+    let defer_maintenance = telemetry.overhead.level >= 2 && !force_doctor;
+    if !defer_maintenance
+        && (force_doctor || now_ms.saturating_sub(*last_doctor_ms) >= 30 * 60 * 1000)
+    {
         *last_doctor_ms = now_ms;
         let issues = doctor_issues(&m);
         for (_, msg) in &issues {
@@ -460,7 +670,8 @@ fn tick_once(
         }
         notify_issues(&issues, mode, enable_notify, notify_last, children);
     }
-    if (force_doctor || now_ms.saturating_sub(*last_clean_ms) >= 30 * 60 * 1000)
+    if !defer_maintenance
+        && (force_doctor || now_ms.saturating_sub(*last_clean_ms) >= 30 * 60 * 1000)
         && !matches!(mode, Mode::Gaming)
     {
         *last_clean_ms = now_ms;
@@ -572,7 +783,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut pending_mem_full_trigger = false;
     let mut last_watchdog_ms = now_monotonic_ms();
     let mut telemetry = DaemonTelemetry::default();
-    let mut next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
+    let mut next_expected_tick_ms;
+    let initial_tick_started_ms = now_monotonic_ms();
     let _ = tick_once(
         &mut policy,
         &mut telemetry,
@@ -591,12 +803,29 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         0.0,
         true,
     );
+    telemetry.overhead.observe_tick(
+        now_monotonic_ms(),
+        now_monotonic_ms().saturating_sub(initial_tick_started_ms),
+        cur_interval,
+    );
+    policy.set_overhead_poll_floor_ms(telemetry.overhead.poll_floor_ms());
+    cur_interval = policy.poll_interval_ms().max(50);
+    let _ = timer.set_interval_ms(cur_interval);
+    next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
     last_tick_ms = now_monotonic_ms();
     let mut exit_code = 0;
     'main: loop {
         reap(&mut children);
         let mut events: [EpollEvent; 16] = std::array::from_fn(|_| EpollEvent::default());
-        let n = match epoll.wait(&mut events, 1000) {
+        let pending_deadline_ms =
+            pending_event_min_ms.map(|min_ms| last_tick_ms.saturating_add(min_ms));
+        let timeout_ms = epoll_timeout_ms(
+            now_monotonic_ms(),
+            next_expected_tick_ms,
+            pending_deadline_ms,
+            last_watchdog_ms,
+        );
+        let n = match epoll.wait(&mut events, timeout_ms) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -689,6 +918,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             let tick_now = now_monotonic_ms();
             let wake_jitter_ms =
                 (tick_now.saturating_sub(next_expected_tick_ms) as f64).clamp(0.0, 50.0);
+            let tick_started_ms = now_monotonic_ms();
             let _ = tick_once(
                 &mut policy,
                 &mut telemetry,
@@ -707,6 +937,12 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 wake_jitter_ms,
                 false,
             );
+            telemetry.overhead.observe_tick(
+                now_monotonic_ms(),
+                now_monotonic_ms().saturating_sub(tick_started_ms),
+                cur_interval,
+            );
+            policy.set_overhead_poll_floor_ms(telemetry.overhead.poll_floor_ms());
             last_tick_ms = now_monotonic_ms();
             let interval = policy.poll_interval_ms().max(50);
             if interval != cur_interval {
@@ -746,5 +982,37 @@ mod tests {
         assert_eq!(io_event_min_interval_ms(1_000), 2_000);
         assert_eq!(io_event_min_interval_ms(15_000), 7_500);
         assert_eq!(io_event_min_interval_ms(120_000), 10_000);
+    }
+
+    #[test]
+    fn self_stat_parser_handles_parentheses_in_comm() {
+        let text =
+            "123 (sys zen (daemon)) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 4 0 999 123456 512";
+        assert_eq!(parse_self_stat(text), Some((150, 512)));
+        assert_eq!(parse_self_stat("broken"), None);
+    }
+
+    #[test]
+    fn overhead_budget_escalates_and_recovers_with_hysteresis() {
+        let mut budget = OverheadBudget::default();
+        budget.observe_sample(0, 100, 1_000, 3.0, 20 * 1024 * 1024);
+        assert_eq!(budget.level, 0);
+        budget.observe_sample(10_000, 100, 1_000, 3.0, 20 * 1024 * 1024);
+        assert_eq!(budget.level, 1);
+        for now_ms in (11_000..=80_000).step_by(1_000) {
+            budget.observe_sample(now_ms, 0, 1_000, 0.0, 0);
+        }
+        assert_eq!(budget.level, 0);
+    }
+
+    #[test]
+    fn write_coalescing_and_epoll_deadlines() {
+        assert!(!body_write_due(false, 4_999, 0, 5_000, 2, 1));
+        assert!(body_write_due(false, 5_000, 0, 5_000, 2, 1));
+        assert!(!body_write_due(false, 5_000, 0, 5_000, 1, 1));
+        assert!(body_write_due(false, 30_000, 0, 5_000, 1, 1));
+        assert_eq!(epoll_timeout_ms(1_000, 16_000, None, 0), 9_000);
+        assert_eq!(epoll_timeout_ms(1_000, 16_000, Some(3_000), 0), 2_000);
+        assert_eq!(epoll_timeout_ms(20_000, 16_000, None, 0), 50);
     }
 }

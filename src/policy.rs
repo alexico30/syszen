@@ -273,6 +273,7 @@ pub struct PolicyEngine {
     io_frozen_scopes: HashSet<String>,
     io_resume_queue: VecDeque<String>,
     io_resume_next_ms: u64,
+    overhead_poll_floor_ms: u64,
     scope_counters: HashMap<String, ScopeCounterState>,
     stutter_clamp_expiry: HashMap<String, (bool, u64)>,
     ioprio_applied_ms: HashMap<(i32, u64), u64>,
@@ -375,6 +376,7 @@ impl PolicyEngine {
             io_frozen_scopes: HashSet::new(),
             io_resume_queue: VecDeque::new(),
             io_resume_next_ms: 0,
+            overhead_poll_floor_ms: 0,
             scope_counters: HashMap::new(),
             stutter_clamp_expiry: HashMap::new(),
             ioprio_applied_ms: HashMap::new(),
@@ -484,18 +486,30 @@ impl PolicyEngine {
 
     pub fn poll_interval_ms(&self) -> u64 {
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
-        if self.mode != Mode::Desktop
+        let io_governor_active = self.io_governor_tier > 0
+            || !self.io_frozen_scopes.is_empty()
+            || !self.io_resume_queue.is_empty();
+        let base = if self.mode != Mode::Desktop
             || self.gaming_candidate_since.is_some()
             || self.gaming_absent_since.is_some()
-            || self.io_governor_tier > 0
-            || !self.io_frozen_scopes.is_empty()
-            || !self.io_resume_queue.is_empty()
+            || io_governor_active
             || self.last_avail_mb < eff.low_mem_cold_mb
         {
             self.cfg.active_poll_ms.max(50)
         } else {
             self.cfg.idle_poll_ms.max(self.cfg.active_poll_ms).max(50)
+        };
+        // Overhead degradation may slow ordinary polling, but it must not
+        // delay thaw/resume decisions while the I/O governor owns scopes.
+        if io_governor_active {
+            base
+        } else {
+            base.max(self.overhead_poll_floor_ms)
         }
+    }
+
+    pub fn set_overhead_poll_floor_ms(&mut self, floor_ms: u64) {
+        self.overhead_poll_floor_ms = floor_ms;
     }
 
     pub fn tick(&mut self, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
