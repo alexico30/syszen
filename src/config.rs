@@ -26,15 +26,19 @@ pub struct Config {
     pub enable_epp: bool,
     pub enable_gpu_boost: bool,
     pub enable_dma_latency: bool,
+    pub enable_thp_tuning: bool,
     pub enable_cgroup_freeze: bool,
     pub enable_battery_guard: bool,
     pub enable_shader_warmup: bool,
+    pub enable_ready_room: bool,
+    pub enable_janitor: bool,
     pub enable_topology_steering: bool,
     pub enable_notify: bool,
     pub dry_run: bool,
     pub doctor_require: Vec<String>,
     pub game_whitelist: Vec<String>,
     pub protect_whitelist: Vec<String>,
+    pub deferrable_whitelist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,15 +74,19 @@ impl Default for Config {
             enable_epp: true,
             enable_gpu_boost: true,
             enable_dma_latency: true,
+            enable_thp_tuning: true,
             enable_cgroup_freeze: true,
             enable_battery_guard: true,
             enable_shader_warmup: true,
+            enable_ready_room: true,
+            enable_janitor: true,
             enable_topology_steering: true,
             enable_notify: true,
             dry_run: false,
             doctor_require: Vec::new(),
             game_whitelist: Vec::new(),
             protect_whitelist: Vec::new(),
+            deferrable_whitelist: Vec::new(),
         }
     }
 }
@@ -233,6 +241,10 @@ impl Config {
                     Some(b) => self.enable_dma_latency = b,
                     None => bad = true,
                 },
+                "enable_thp_tuning" => match parse_bool(val) {
+                    Some(b) => self.enable_thp_tuning = b,
+                    None => bad = true,
+                },
                 "enable_cgroup_freeze" => match parse_bool(val) {
                     Some(b) => self.enable_cgroup_freeze = b,
                     None => bad = true,
@@ -243,6 +255,14 @@ impl Config {
                 },
                 "enable_shader_warmup" => match parse_bool(val) {
                     Some(b) => self.enable_shader_warmup = b,
+                    None => bad = true,
+                },
+                "enable_ready_room" => match parse_bool(val) {
+                    Some(b) => self.enable_ready_room = b,
+                    None => bad = true,
+                },
+                "enable_janitor" => match parse_bool(val) {
+                    Some(b) => self.enable_janitor = b,
                     None => bad = true,
                 },
                 "enable_topology_steering" => match parse_bool(val) {
@@ -273,6 +293,13 @@ impl Config {
                 }
                 "protect_whitelist" => {
                     self.protect_whitelist = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "deferrable_whitelist" => {
+                    self.deferrable_whitelist = val
                         .split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty())
@@ -394,15 +421,19 @@ impl Config {
                 "enable_epp = {}\n",
                 "enable_gpu_boost = {}\n",
                 "enable_dma_latency = {}\n",
+                "enable_thp_tuning = {}\n",
                 "enable_cgroup_freeze = {}\n",
                 "enable_battery_guard = {}\n",
                 "enable_shader_warmup = {}\n",
+                "enable_ready_room = {}\n",
+                "enable_janitor = {}\n",
                 "enable_topology_steering = {}\n",
                 "enable_notify = {}\n",
                 "dry_run = {}\n",
                 "doctor_require = {}\n",
                 "game_whitelist = {}\n",
                 "protect_whitelist = {}\n",
+                "deferrable_whitelist = {}\n",
             ),
             self.active_poll_ms,
             self.idle_poll_ms,
@@ -427,15 +458,19 @@ impl Config {
             self.enable_epp,
             self.enable_gpu_boost,
             self.enable_dma_latency,
+            self.enable_thp_tuning,
             self.enable_cgroup_freeze,
             self.enable_battery_guard,
             self.enable_shader_warmup,
+            self.enable_ready_room,
+            self.enable_janitor,
             self.enable_topology_steering,
             self.enable_notify,
             self.dry_run,
             self.doctor_require.join(", "),
             self.game_whitelist.join(", "),
             self.protect_whitelist.join(", "),
+            self.deferrable_whitelist.join(", "),
         )
     }
 
@@ -478,6 +513,9 @@ mod tests {
             gpu_profile = 4
             dma_latency_us = 18
             enable_cgroup_freeze = false
+            enable_thp_tuning = false
+            enable_ready_room = false
+            enable_janitor = false
             unknown_key = 123
             gaming_watermark_scale = 9999
             game_whitelist = My Game, foo#bar
@@ -490,6 +528,9 @@ mod tests {
         assert_eq!(cfg.gpu_profile, 4);
         assert_eq!(cfg.dma_latency_us, 18);
         assert!(!cfg.enable_cgroup_freeze);
+        assert!(!cfg.enable_thp_tuning);
+        assert!(!cfg.enable_ready_room);
+        assert!(!cfg.enable_janitor);
         assert_eq!(cfg.gaming_watermark_scale, 50); // untouched on invalid range
         assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
         assert_eq!(cfg.protect_whitelist, ["helium", "discord"]);

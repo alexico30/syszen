@@ -16,6 +16,15 @@ pub struct CleanStats {
     pub errors: u64,
 }
 
+impl CleanStats {
+    pub fn absorb(&mut self, other: Self) {
+        self.files_removed = self.files_removed.saturating_add(other.files_removed);
+        self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
+        self.dirs_removed = self.dirs_removed.saturating_add(other.dirs_removed);
+        self.errors = self.errors.saturating_add(other.errors);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FileEntry {
     rel: PathBuf,
@@ -327,6 +336,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(fs::create_dir_all(dir.join("nested")).is_ok());
         dir
+    }
+
+    #[test]
+    fn clean_stats_absorb_saturates() {
+        let mut stats = CleanStats {
+            files_removed: u64::MAX,
+            bytes_freed: 10,
+            dirs_removed: 1,
+            errors: 2,
+        };
+        stats.absorb(CleanStats {
+            files_removed: 1,
+            bytes_freed: 5,
+            dirs_removed: 3,
+            errors: 4,
+        });
+        assert_eq!(stats.files_removed, u64::MAX);
+        assert_eq!(stats.bytes_freed, 15);
+        assert_eq!(stats.dirs_removed, 4);
+        assert_eq!(stats.errors, 6);
     }
 
     #[test]

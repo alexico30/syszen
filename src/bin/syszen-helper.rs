@@ -11,7 +11,7 @@ use syszen::procfs::{read_pid_starttime, read_pid_uid};
 use syszen::proto::{
     GpuProfile, HelperCmd, HelperRequest, HelperResponse, HELPER_MADV_CHUNK_BYTES, HELPER_MAX_IOV,
     HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE, HW_FLAG_DMA_LATENCY,
-    HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
+    HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_THP_DEFRAG, HW_FLAG_WATERMARK,
 };
 use syszen::sys::{
     open_raw_fd, owned_fd_write_i32, peer_cred, process_madvise_slices, seqpacket_accept,
@@ -32,6 +32,7 @@ const MIN_ANON_REGION_BYTES: usize = 1024 * 1024;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const WATERMARK_PATH: &str = "/proc/sys/vm/watermark_scale_factor";
+const THP_DEFRAG_PATH: &str = "/sys/kernel/mm/transparent_hugepage/defrag";
 const DMA_LATENCY_PATH: &str = "/dev/cpu_dma_latency";
 const ZRAM_MM_STAT: &str = "/sys/block/zram0/mm_stat";
 const ZRAM_COMPACT: &str = "/sys/block/zram0/compact";
@@ -110,6 +111,19 @@ fn amd_gpu_devices() -> Vec<PathBuf> {
     devices
 }
 
+fn parse_thp_defrag_mode(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        if let Some(value) = token
+            .strip_prefix('[')
+            .and_then(|token| token.strip_suffix(']'))
+        {
+            return Some(value.to_string());
+        }
+    }
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && !trimmed.contains(char::is_whitespace)).then(|| trimmed.to_string())
+}
+
 fn parse_pp_active_index(text: &str) -> Option<String> {
     for line in text.lines() {
         if !line.contains('*') {
@@ -127,12 +141,15 @@ struct HwBoostGuard {
     saved_epp: Vec<(PathBuf, String)>,
     saved_gpu: Vec<(PathBuf, String, String)>,
     saved_watermark: Option<String>,
+    saved_thp_defrag: Option<String>,
+    written_thp_defrag: Option<String>,
     dma_latency_fd: Option<OwnedFd>,
     active_owner_uid: Option<u32>,
     last_heartbeat: Instant,
     epp_saved: bool,
     gpu_saved: bool,
     watermark_saved: bool,
+    thp_saved: bool,
 }
 
 impl HwBoostGuard {
@@ -141,12 +158,15 @@ impl HwBoostGuard {
             saved_epp: Vec::new(),
             saved_gpu: Vec::new(),
             saved_watermark: None,
+            saved_thp_defrag: None,
+            written_thp_defrag: None,
             dma_latency_fd: None,
             active_owner_uid: None,
             last_heartbeat: Instant::now(),
             epp_saved: false,
             gpu_saved: false,
             watermark_saved: false,
+            thp_saved: false,
         }
     }
 
@@ -191,6 +211,29 @@ impl HwBoostGuard {
         }
         self.watermark_saved = true;
         self.saved_watermark = read_trim(Path::new(WATERMARK_PATH));
+    }
+
+    fn ensure_thp_saved(&mut self) {
+        if self.thp_saved {
+            return;
+        }
+        self.thp_saved = true;
+        self.saved_thp_defrag =
+            read_trim(Path::new(THP_DEFRAG_PATH)).and_then(|text| parse_thp_defrag_mode(&text));
+    }
+
+    fn restore_thp_defrag(&mut self) {
+        if let Some(written) = self.written_thp_defrag.take() {
+            let current =
+                read_trim(Path::new(THP_DEFRAG_PATH)).and_then(|text| parse_thp_defrag_mode(&text));
+            if current.as_deref() == Some(written.as_str()) {
+                if let Some(saved) = self.saved_thp_defrag.take() {
+                    let _ = write_value(Path::new(THP_DEFRAG_PATH), &saved);
+                }
+            }
+        }
+        self.saved_thp_defrag = None;
+        self.thp_saved = false;
     }
 
     fn apply_dma_latency(&mut self, latency_us: i32) -> io::Result<()> {
@@ -254,6 +297,24 @@ impl HwBoostGuard {
             }
         }
 
+        if req.flags & HW_FLAG_THP_DEFRAG != 0 {
+            self.ensure_thp_saved();
+            // Only synchronous-compaction modes are changed. An explicit
+            // madvise/never policy belongs to the administrator.
+            if matches!(self.saved_thp_defrag.as_deref(), Some("always" | "defer"))
+                && self.written_thp_defrag.is_none()
+            {
+                match write_value(Path::new(THP_DEFRAG_PATH), "defer+madvise") {
+                    Ok(()) => {
+                        self.written_thp_defrag = Some("defer+madvise".to_string());
+                    }
+                    Err(error) => note(Err(error)),
+                }
+            }
+        } else if self.written_thp_defrag.is_some() {
+            self.restore_thp_defrag();
+        }
+
         if req.flags & HW_FLAG_DMA_LATENCY != 0 {
             note(self.apply_dma_latency(req.dma_latency_us));
         }
@@ -281,6 +342,8 @@ impl HwBoostGuard {
             let _ = write_value(Path::new(WATERMARK_PATH), &value);
         }
         self.watermark_saved = false;
+
+        self.restore_thp_defrag();
 
         let _ = self.dma_latency_fd.take();
         self.active_owner_uid = None;
@@ -717,5 +780,15 @@ mod tests {
         assert!(has_active_recomp_algorithm("zstd [lz4]\n"));
         assert!(!has_active_recomp_algorithm("zstd lz4\n"));
         assert!(!has_active_recomp_algorithm("[]\n"));
+    }
+
+    #[test]
+    fn parse_thp_defrag_mode_finds_active_value() {
+        assert_eq!(
+            parse_thp_defrag_mode("always defer [defer+madvise] madvise never"),
+            Some("defer+madvise".to_string())
+        );
+        assert_eq!(parse_thp_defrag_mode("never"), Some("never".to_string()));
+        assert_eq!(parse_thp_defrag_mode("always defer"), None);
     }
 }

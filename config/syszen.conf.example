@@ -28,17 +28,25 @@ enable_madv_pageout = true
 enable_epp = true
 enable_gpu_boost = true
 enable_dma_latency = true
+enable_thp_tuning = true
 enable_cgroup_freeze = true
 enable_battery_guard = true
 enable_shader_warmup = true
+# Ready Room: bounded shader-cache warmup on entering Gaming mode
+enable_ready_room = true
+# Janitor: periodic safe cache housekeeping outside Gaming mode
+enable_janitor = true
 enable_notify = true
 enable_topology_steering = true
 
 # Optional process classification overrides (comma-separated, case-insensitive
-# substrings matched against comm, exe, cmdline and cgroup). Protect wins if
-# a process matches both lists. Example: game_whitelist = mygame, protect_whitelist = helium, discord
+# substrings). Game/protect match comm, exe, cmdline and cgroup; protect wins
+# if a process matches both lists. Deferrable matches process identity only
+# (not cgroup) and applies only when every process in a scope is deferrable.
+# Example: game_whitelist = mygame, protect_whitelist = helium, discord
 game_whitelist =
 protect_whitelist =
+deferrable_whitelist =
 
 doctor_require = daemon, helper_ping, sched_ext, zram, mglru
 

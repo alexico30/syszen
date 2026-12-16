@@ -675,7 +675,17 @@ impl StutterTracker {
 
     pub fn bump_epoch(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
-        self.pending_verify = None;
+        if let Some(v) = self.pending_verify.take() {
+            if v.action != StutterActionKind::DirectReclaim && self.last_rollback.is_none() {
+                self.last_rollback = Some(StutterRollback {
+                    scope: v.scope,
+                    cause: v.cause,
+                    action: v.action,
+                    pre_stall_ms: self.last_shares.stall_ms,
+                    post_stall_ms: self.last_shares.stall_ms,
+                });
+            }
+        }
     }
 
     pub fn cancel_pending_verify(&mut self) {
@@ -687,6 +697,15 @@ impl StutterTracker {
             return;
         };
         if v.verify_epoch != self.epoch || now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+            if v.action != StutterActionKind::DirectReclaim && self.last_rollback.is_none() {
+                self.last_rollback = Some(StutterRollback {
+                    scope: v.scope,
+                    cause: v.cause,
+                    action: v.action,
+                    pre_stall_ms: median_f64(&v.pre_stalls),
+                    post_stall_ms: shares.stall_ms,
+                });
+            }
             return;
         }
         v.post_stalls.push(shares.stall_ms);
