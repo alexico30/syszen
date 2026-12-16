@@ -13,7 +13,8 @@ use crate::stutter::{
     StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES,
 };
 use crate::telemetry::{
-    compute_responsiveness_risk, telemetry_live_json, FrameTimeMetrics, ResponsivenessInput,
+    compute_responsiveness_risk, telemetry_live_json, FrameTimeMetrics, Phase2Telemetry,
+    ResponsivenessInput,
 };
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use std::collections::{HashMap, VecDeque};
@@ -484,6 +485,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             None,
             None,
             0.0,
+            &Phase2Telemetry {
+                phase: mode_str,
+                ..Default::default()
+            },
         );
         write_rt(telemetry_state_path(), &tel_body);
 

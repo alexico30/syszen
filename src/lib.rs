@@ -4,11 +4,12 @@ pub mod render;
 pub mod state;
 pub mod stutter;
 pub mod telemetry;
-pub mod topology;
 pub mod webui;
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod topology;
 #[cfg(target_os = "linux")]
 pub mod clean;
 #[cfg(target_os = "linux")]
