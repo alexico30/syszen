@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 88" width="360" height="88" role="img" aria-label="syszen logo">
+  <defs>
+    <linearGradient id="zenGradDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(44,44)">
+    <path d="M 21 -15 A 26 26 0 1 0 26 4" fill="none" stroke="url(#zenGradDark)" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M -12 2 L -4 2 L 1 -7 L 6 9 L 11 0 L 18 0" fill="none" stroke="#e2e8f0" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="92" y="48" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.8" fill="#f8fafc">sys<tspan fill="url(#zenGradDark)">zen</tspan></text>
+  <text x="94" y="67" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="1.4" fill="#94a3b8">ZERO-DEPS RUST OPTIMIZER</text>
+</svg>

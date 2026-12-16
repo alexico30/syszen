@@ -36,6 +36,8 @@ enable_epp = true
 enable_gpu_boost = true
 enable_dma_latency = true
 enable_cgroup_freeze = true
+enable_battery_guard = true
+enable_shader_warmup = true
 enable_notify = true
 
 # Optional: comma-separated doctor checks to promote to strict [FAIL]
