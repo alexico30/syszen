@@ -1,14 +1,28 @@
 # Changelog
 
-## Unreleased
+## v1.0.1 (2026-12-16)
 
-- Coalesce chronic IO PSI wakeups and rate-limit incident recording so the idle daemon does not repeatedly perform full process scans or flood `incidents.jsonl`.
-- Exclude the foreground application scope from stutter CPU/IO/reclaim actions, cache heavy `/proc` enrichment briefly, and make verified rollbacks reliably teach Policy Memory.
-- Honor `game_whitelist` and `protect_whitelist` on Linux with the same config keys as Windows; warn on duplicate or unreadable config entries.
-- Require an interactive-user UID for helper zram/gaming-hardware actions without letting zram maintenance claim hardware ownership.
-- Sandbox the user systemd service, make `make check` enforce formatting and clippy, and align CI/release handling for `main`, `my-pc`, and `windows` branches.
-- On Windows, honor whitelist classification in daemon snapshots, exclude the foreground app from stutter actions, throttle profile/runtime JSON writes, prune stale process tracking, and harden the release/autostart PowerShell scripts.
-- Add a Windows bootstrap installer and prerequisites-first README so Git, Rust/MSVC, the `windows` checkout, config, build, and logon task can be set up with one PowerShell command.
+Patch-релиз с исправлениями производительности, безопасности и установки. Формат конфига обратно совместим; новых обязательных настроек нет.
+
+### Исправлено
+
+- Linux-daemon больше не просыпается на каждый хронический IO PSI сигнал: события коалесцируются, а `incidents.jsonl` пишется не чаще раза в 60 секунд, кроме смены режима. Это убирает лишние полные сканы процессов и раздувание журнала в простое.
+- Stutter-действия больше не применяются к foreground-приложению и его scope: Chromium/Helium и другие активные приложения не будут сами себя душить CPU/IO clamp или reclaim.
+- Подтверждённый rollback теперь надёжно учит Policy Memory даже при шумной Diff-in-Diff оценке, а cooldown вредного scope увеличен до 5 минут.
+- Windows-daemon исключает foreground-приложение из stutter-действий, троттлит запись profile/runtime JSON, чистит stale process tracking и не запускает clean сразу при старте на давно включённой машине.
+
+### Улучшено
+
+- `game_whitelist` и `protect_whitelist` теперь работают и на Linux с теми же ключами конфига, что и на Windows; дубли и нечитаемые конфиги дают предупреждения.
+- Тяжёлое обогащение процессов из `/proc` кратко кэшируется, поэтому активный tick стал дешевле.
+- Привилегированный helper требует интерактивный UID для zram и gaming-hardware действий; zram-обслуживание не захватывает владение игровым железом.
+- Пользовательский systemd unit получил sandboxing, а `make check` теперь честно проверяет форматирование, clippy и тесты.
+- Ветка `my-pc`: deploy сохраняет существующий `/etc/syszen.conf`, обновляет его только явно и с backup, безопасно перезапускает helper socket/service; PKGBUILD переведён на Arch-пути и помечен как host-specific `znver4` пакет.
+- Ветка `windows`: добавлены раздел «Требования (Prerequisites)», установка одной PowerShell-командой через bootstrap, понятные ошибки при отсутствующих `cargo`/`syszen.exe`, а release/autostart скрипты стали строже и безопаснее.
+
+### Сборка и релизы
+
+- CI и release handling выровнены для веток `main`, `my-pc` и `windows`; patch-фиксы выходят как `1.0.1`, `1.0.2` и далее, серьёзные обновления — как `1.1.0`, `1.2.0` и далее.
 
 ## v1.0.0 (2026-12-16)
 

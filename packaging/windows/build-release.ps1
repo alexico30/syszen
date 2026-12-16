@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.0.0"
+    [string]$Version = "v1.0.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +11,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "cargo was not found. Install Rust via rustup, reopen PowerShell, or run packaging/windows/bootstrap.ps1 from the repository root."
 }
 if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
-    throw "Invalid version '$Version' (expected something like v1.0.0)"
+    throw "Invalid version '$Version' (expected something like v1.0.1)"
 }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $Root

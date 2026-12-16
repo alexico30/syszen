@@ -49,7 +49,7 @@ cargo build --release --locked
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build-release.ps1
 ```
 
-Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.0-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
+Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.1-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
 
 Частые ошибки: `cargo` не найден — закройте и заново откройте PowerShell после установки Rust или выполните `$env:Path += ";$HOME\.cargo\bin"`; запуск `.ps1` запрещён политикой — используйте форму с `-ExecutionPolicy Bypass -File`, как выше; `linker.exe` не найден — не установлен C++ workload из Build Tools, проще всего прогнать bootstrap одной командой.
 

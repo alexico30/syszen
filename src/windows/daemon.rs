@@ -304,10 +304,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             last_prune_ms = now_ms;
         }
 
-        if profiles.is_dirty() && now_ms.saturating_sub(last_profile_save_ms) >= 60_000 {
-            if profiles.save_atomic(&profiles_path()).is_ok() {
-                last_profile_save_ms = now_ms;
-            }
+        if profiles.is_dirty()
+            && now_ms.saturating_sub(last_profile_save_ms) >= 60_000
+            && profiles.save_atomic(&profiles_path()).is_ok()
+        {
+            last_profile_save_ms = now_ms;
         }
 
         while let Some(&(ts, _)) = trimmed_events.front() {

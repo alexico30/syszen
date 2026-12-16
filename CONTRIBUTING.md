@@ -20,3 +20,12 @@ RUSTFLAGS="-D warnings" cargo test --all-targets --locked
 Before opening a Pull Request:
 - Note which branch you are targeting (`main` for portable Linux, `windows` for native Win32, `my-pc` stays aligned with Anton's hardware profile).
 - Include `syszen report` or `cargo test --all-targets --locked` output if fixing a bug or kernel compatibility quirk.
+
+## Versioning and Releases
+
+- **Patch releases** (`1.0.1`, `1.0.2`, …) are for fixes, documentation, packaging, and installer polish without breaking config or CLI behavior.
+- **Minor releases** (`1.1.0`, `1.2.0`, …) are for substantial features or behavior upgrades; fixes after a minor release continue as `1.1.1`, `1.2.1`, and so on.
+- **Major releases** (`2.0.0`, …) are reserved for breaking config, CLI, protocol, or architecture changes.
+- Common changes land in `main` first, then merge into `my-pc` and `windows` while preserving each branch overlay.
+- Every release updates `Cargo.toml`/`Cargo.lock`, `CHANGELOG.md`, `.github/release-notes/vX.Y.Z.md`, README/assets version strings, and branch-specific version defaults (`packaging/arch/PKGBUILD`, `packaging/windows/build-release.ps1`).
+- After checks pass, push all three branches immediately. Tag `my-pc` as `mypc-vX.Y.Z` and `windows` as `windows-vX.Y.Z`, push those tags, then tag `main` as `vX.Y.Z` last; the `vX.Y.Z` tag publishes one GitHub Release with patch notes and Linux, `my-pc`, and Windows artifacts.
