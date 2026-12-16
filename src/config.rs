@@ -26,6 +26,7 @@ pub struct Config {
     pub enable_epp: bool,
     pub enable_gpu_boost: bool,
     pub enable_dma_latency: bool,
+    pub enable_thp_tuning: bool,
     pub enable_cgroup_freeze: bool,
     pub enable_battery_guard: bool,
     pub enable_shader_warmup: bool,
@@ -71,6 +72,7 @@ impl Default for Config {
             enable_epp: true,
             enable_gpu_boost: true,
             enable_dma_latency: true,
+            enable_thp_tuning: true,
             enable_cgroup_freeze: true,
             enable_battery_guard: true,
             enable_shader_warmup: true,
@@ -233,6 +235,10 @@ impl Config {
                 },
                 "enable_dma_latency" => match parse_bool(val) {
                     Some(b) => self.enable_dma_latency = b,
+                    None => bad = true,
+                },
+                "enable_thp_tuning" => match parse_bool(val) {
+                    Some(b) => self.enable_thp_tuning = b,
                     None => bad = true,
                 },
                 "enable_cgroup_freeze" => match parse_bool(val) {
@@ -403,6 +409,7 @@ impl Config {
                 "enable_epp = {}\n",
                 "enable_gpu_boost = {}\n",
                 "enable_dma_latency = {}\n",
+                "enable_thp_tuning = {}\n",
                 "enable_cgroup_freeze = {}\n",
                 "enable_battery_guard = {}\n",
                 "enable_shader_warmup = {}\n",
@@ -437,6 +444,7 @@ impl Config {
             self.enable_epp,
             self.enable_gpu_boost,
             self.enable_dma_latency,
+            self.enable_thp_tuning,
             self.enable_cgroup_freeze,
             self.enable_battery_guard,
             self.enable_shader_warmup,
@@ -489,6 +497,7 @@ mod tests {
             gpu_profile = 4
             dma_latency_us = 18
             enable_cgroup_freeze = false
+            enable_thp_tuning = false
             unknown_key = 123
             gaming_watermark_scale = 9999
             game_whitelist = My Game, foo#bar
@@ -501,6 +510,7 @@ mod tests {
         assert_eq!(cfg.gpu_profile, 4);
         assert_eq!(cfg.dma_latency_us, 18);
         assert!(!cfg.enable_cgroup_freeze);
+        assert!(!cfg.enable_thp_tuning);
         assert_eq!(cfg.gaming_watermark_scale, 50); // untouched on invalid range
         assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
         assert_eq!(cfg.protect_whitelist, ["helium", "discord"]);

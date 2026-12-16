@@ -54,6 +54,7 @@ pub const HW_FLAG_EPP_PERF: u32 = 1 << 1;
 pub const HW_FLAG_GPU_BOOST: u32 = 1 << 2;
 pub const HW_FLAG_DMA_LATENCY: u32 = 1 << 3;
 pub const HW_FLAG_WATERMARK: u32 = 1 << 4;
+pub const HW_FLAG_THP_DEFRAG: u32 = 1 << 5;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

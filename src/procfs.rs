@@ -22,6 +22,9 @@ pub struct ProcEntry {
     pub state: char,
     pub rss_kb: u64,
     pub pss_kb: u64,
+    pub pss_anon_kb: u64,
+    pub pss_file_kb: u64,
+    pub pss_shmem_kb: u64,
     pub swap_pss_kb: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
@@ -227,6 +230,9 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
             state,
             rss_kb,
             pss_kb: rss_kb,
+            pss_anon_kb: rss_kb,
+            pss_file_kb: 0,
+            pss_shmem_kb: 0,
             swap_pss_kb: 0,
             read_bytes: 0,
             write_bytes: 0,
@@ -264,6 +270,26 @@ pub fn read_proc_cmdline(pid: i32) -> Option<String> {
     Some(s.trim().to_string())
 }
 
+fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(k) = it.next() else {
+            continue;
+        };
+        let Some(v) = it.next().and_then(|x| x.parse::<u64>().ok()) else {
+            continue;
+        };
+        match k {
+            "Pss:" => p.pss_kb = v,
+            "Pss_Anon:" => p.pss_anon_kb = v,
+            "Pss_File:" => p.pss_file_kb = v,
+            "Pss_Shmem:" => p.pss_shmem_kb = v,
+            "SwapPss:" => p.swap_pss_kb = v,
+            _ => {}
+        }
+    }
+}
+
 pub fn enrich_proc(p: &mut ProcEntry) {
     if p.enriched {
         return;
@@ -273,20 +299,7 @@ pub fn enrich_proc(p: &mut ProcEntry) {
         p.exe = exe.to_string_lossy().to_string();
     }
     if let Ok(smaps) = fs::read_to_string(base.join("smaps_rollup")) {
-        for line in smaps.lines() {
-            let mut it = line.split_whitespace();
-            let Some(k) = it.next() else {
-                continue;
-            };
-            let Some(v) = it.next().and_then(|x| x.parse::<u64>().ok()) else {
-                continue;
-            };
-            match k {
-                "Pss:" => p.pss_kb = v,
-                "SwapPss:" => p.swap_pss_kb = v,
-                _ => {}
-            }
-        }
+        apply_smaps_rollup(p, &smaps);
     }
     if let Ok(io_raw) = fs::read_to_string(base.join("io")) {
         for line in io_raw.lines() {
@@ -348,5 +361,19 @@ mod tests {
         assert_eq!(stime, 120);
         assert_eq!(thr, 12);
         assert_eq!(start, 987654);
+    }
+
+    #[test]
+    fn smaps_rollup_splits_anon_file_and_shmem() {
+        let mut proc_entry = ProcEntry::default();
+        apply_smaps_rollup(
+            &mut proc_entry,
+            "Pss: 900 kB\nPss_Anon: 300 kB\nPss_File: 550 kB\nPss_Shmem: 50 kB\nSwapPss: 20 kB\n",
+        );
+        assert_eq!(proc_entry.pss_kb, 900);
+        assert_eq!(proc_entry.pss_anon_kb, 300);
+        assert_eq!(proc_entry.pss_file_kb, 550);
+        assert_eq!(proc_entry.pss_shmem_kb, 50);
+        assert_eq!(proc_entry.swap_pss_kb, 20);
     }
 }

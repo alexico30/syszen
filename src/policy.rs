@@ -6,7 +6,8 @@ use crate::procfs::{enrich_proc, list_tids, ProcEntry};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::proto::{
     HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE,
-    HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
+    HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_THP_DEFRAG,
+    HW_FLAG_WATERMARK,
 };
 use crate::state::{
     AdvisedSnapshot, HelperSnapshot, LastActionSnapshot, RefaultSnapshot, ScopeSnapshot,
@@ -130,12 +131,39 @@ struct Candidate {
     cgroup: String,
     role: Role,
     private_pss_kb: u64,
+    anon_pss_kb: u64,
+    file_pss_kb: u64,
     idle_ms: u64,
 }
 
 impl Candidate {
     fn score(&self) -> u128 {
-        self.idle_ms as u128 * self.private_pss_kb as u128
+        // MADV_COLD/PAGEOUT act on anonymous pages; file PSS is mostly a
+        // cgroup-reclaim opportunity, so it must not outrank real anon.
+        self.idle_ms as u128 * (self.anon_pss_kb + self.file_pss_kb / 4) as u128
+    }
+}
+
+fn attributed_anon_kb(proc_entry: &ProcEntry) -> u64 {
+    let attributed = proc_entry
+        .pss_anon_kb
+        .saturating_add(proc_entry.pss_file_kb)
+        .saturating_add(proc_entry.pss_shmem_kb);
+    if attributed > 0 {
+        proc_entry
+            .pss_anon_kb
+            .saturating_sub(proc_entry.swap_pss_kb)
+    } else {
+        proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb)
+    }
+}
+
+fn madv_bytes(anon_kb: u64, requested: u64, budget: u64, min_bytes: u64) -> u64 {
+    let bytes = requested.min(budget).min(anon_kb.saturating_mul(1024));
+    if bytes < min_bytes {
+        0
+    } else {
+        bytes
     }
 }
 
@@ -143,6 +171,9 @@ impl Candidate {
 struct CachedEnrichment {
     exe: String,
     pss_kb: u64,
+    pss_anon_kb: u64,
+    pss_file_kb: u64,
+    pss_shmem_kb: u64,
     swap_pss_kb: u64,
     read_bytes: u64,
     write_bytes: u64,
@@ -1321,6 +1352,9 @@ impl PolicyEngine {
             if let Some(cached) = cached {
                 owned[idx].exe = cached.exe;
                 owned[idx].pss_kb = cached.pss_kb;
+                owned[idx].pss_anon_kb = cached.pss_anon_kb;
+                owned[idx].pss_file_kb = cached.pss_file_kb;
+                owned[idx].pss_shmem_kb = cached.pss_shmem_kb;
                 owned[idx].swap_pss_kb = cached.swap_pss_kb;
                 owned[idx].read_bytes = cached.read_bytes;
                 owned[idx].write_bytes = cached.write_bytes;
@@ -1334,6 +1368,9 @@ impl PolicyEngine {
                     CachedEnrichment {
                         exe: owned[idx].exe.clone(),
                         pss_kb: owned[idx].pss_kb,
+                        pss_anon_kb: owned[idx].pss_anon_kb,
+                        pss_file_kb: owned[idx].pss_file_kb,
+                        pss_shmem_kb: owned[idx].pss_shmem_kb,
                         swap_pss_kb: owned[idx].swap_pss_kb,
                         read_bytes: owned[idx].read_bytes,
                         write_bytes: owned[idx].write_bytes,
@@ -1970,6 +2007,8 @@ impl PolicyEngine {
                     cgroup: proc_entry.cgroup.clone(),
                     role: self.role_for(proc_entry),
                     private_pss_kb: proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb),
+                    anon_pss_kb: attributed_anon_kb(proc_entry),
+                    file_pss_kb: proc_entry.pss_file_kb,
                     idle_ms,
                 }
             })
@@ -2024,8 +2063,8 @@ impl PolicyEngine {
             if budget == 0 {
                 break;
             }
-            let bytes = (64 * MIB).min(budget);
-            if self.cfg.enable_madv_cold {
+            let bytes = madv_bytes(candidate.anon_pss_kb, 64 * MIB, budget, 16 * MIB);
+            if self.cfg.enable_madv_cold && bytes > 0 {
                 let mut req = HelperRequest::new(HelperCmd::MadvCold);
                 req.pid = candidate.pid;
                 req.starttime = candidate.starttime;
@@ -2035,7 +2074,12 @@ impl PolicyEngine {
                 budget = budget.saturating_sub(bytes);
             }
             if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
-                self.try_reclaim(&candidate.cgroup, 32 * MIB);
+                let reclaim = if candidate.file_pss_kb >= 128 * 1024 {
+                    64 * MIB
+                } else {
+                    32 * MIB
+                };
+                self.try_reclaim(&candidate.cgroup, reclaim);
             }
         }
     }
@@ -2057,8 +2101,8 @@ impl PolicyEngine {
             if budget == 0 {
                 break;
             }
-            let bytes = per_proc.min(budget);
-            if self.cfg.enable_madv_cold {
+            let bytes = madv_bytes(candidate.anon_pss_kb, per_proc, budget, 16 * MIB);
+            if self.cfg.enable_madv_cold && bytes > 0 {
                 let mut req = HelperRequest::new(HelperCmd::MadvCold);
                 req.pid = candidate.pid;
                 req.starttime = candidate.starttime;
@@ -2068,7 +2112,12 @@ impl PolicyEngine {
                 budget = budget.saturating_sub(bytes);
             }
             if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
-                self.try_reclaim(&candidate.cgroup, 64 * MIB);
+                let reclaim = if candidate.file_pss_kb >= 256 * 1024 {
+                    128 * MIB
+                } else {
+                    64 * MIB
+                };
+                self.try_reclaim(&candidate.cgroup, reclaim);
             }
         }
     }
@@ -2089,7 +2138,7 @@ impl PolicyEngine {
             .filter(|c| {
                 c.role == Role::Background
                     && c.idle_ms >= min_idle_ms
-                    && c.private_pss_kb >= 128 * 1024
+                    && c.anon_pss_kb >= 128 * 1024
                     && !self.profiles.is_pageout_sensitive(&normalize_app_key(
                         if c.cgroup.is_empty() {
                             &c.comm
@@ -2105,9 +2154,8 @@ impl PolicyEngine {
             if budget == 0 {
                 break;
             }
-            let private_bytes = candidate.private_pss_kb.saturating_mul(1024);
-            let bytes = per_proc_bytes.min(private_bytes).min(budget);
-            if bytes < MIB {
+            let bytes = madv_bytes(candidate.anon_pss_kb, per_proc_bytes, budget, MIB);
+            if bytes == 0 {
                 continue;
             }
             let mut req = HelperRequest::new(HelperCmd::MadvPageout);
@@ -2618,6 +2666,9 @@ impl PolicyEngine {
         }
         if self.cfg.enable_dma_latency {
             flags |= HW_FLAG_DMA_LATENCY;
+        }
+        if self.cfg.enable_thp_tuning {
+            flags |= HW_FLAG_THP_DEFRAG;
         }
         flags | HW_FLAG_WATERMARK
     }
@@ -3526,6 +3577,9 @@ mod tests {
             state: 'S',
             rss_kb,
             pss_kb: rss_kb,
+            pss_anon_kb: rss_kb,
+            pss_file_kb: 0,
+            pss_shmem_kb: 0,
             swap_pss_kb: 0,
             read_bytes: 0,
             write_bytes: 0,
@@ -4082,6 +4136,9 @@ mod tests {
             CachedEnrichment {
                 exe: "/usr/bin/helium".to_string(),
                 pss_kb: 700_000,
+                pss_anon_kb: 500_000,
+                pss_file_kb: 180_000,
+                pss_shmem_kb: 20_000,
                 swap_pss_kb: 1_000,
                 read_bytes: 10,
                 write_bytes: 20,
@@ -4094,6 +4151,24 @@ mod tests {
         proc.pss_kb = proc.rss_kb;
         let owned = engine.enriched_copy(1_000, &[proc]);
         assert_eq!(owned[0].pss_kb, 700_000);
+        assert_eq!(owned[0].pss_anon_kb, 500_000);
+        assert_eq!(owned[0].pss_file_kb, 180_000);
         assert_eq!(owned[0].exe, "/usr/bin/helium");
+    }
+
+    #[test]
+    fn memory_candidates_use_anon_attribution() {
+        let mut proc_entry = proc_entry(301, "browser", "app-browser.scope", 900_000);
+        proc_entry.pss_kb = 900_000;
+        proc_entry.pss_anon_kb = 300_000;
+        proc_entry.pss_file_kb = 550_000;
+        proc_entry.pss_shmem_kb = 50_000;
+        proc_entry.swap_pss_kb = 20_000;
+        assert_eq!(attributed_anon_kb(&proc_entry), 280_000);
+        assert_eq!(
+            madv_bytes(280_000, 128 * MIB, 512 * MIB, 16 * MIB),
+            128 * MIB
+        );
+        assert_eq!(madv_bytes(8 * 1024, 128 * MIB, 512 * MIB, 16 * MIB), 0);
     }
 }
