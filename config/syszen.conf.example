@@ -39,6 +39,13 @@ enable_cgroup_freeze = true
 enable_battery_guard = true
 enable_shader_warmup = true
 enable_notify = true
+enable_topology_steering = true
+
+# Optional process classification overrides (comma-separated, case-insensitive
+# substrings matched against comm, exe, cmdline and cgroup). Protect wins if
+# a process matches both lists. Example: game_whitelist = mygame, protect_whitelist = helium, discord
+game_whitelist =
+protect_whitelist =
 
 # Optional: comma-separated doctor checks to promote to strict [FAIL]
 # e.g. doctor_require = sched_ext, zram, mglru

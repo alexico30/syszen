@@ -3,22 +3,41 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
+    throw "Invalid version '$Version' (expected something like v1.0.0)"
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $Root
 try {
+    cargo fmt --all -- --check
+    if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
+
+    cargo clippy --all-targets --locked -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+
     cargo test --all-targets --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    if (-not (Test-Path "target\release\syszen.exe")) {
+        throw "target\release\syszen.exe was not produced"
+    }
 
-    $Stage = Join-Path $Root "dist\syszen-$Version-windows-x86_64"
+    $Dist = Join-Path $Root "dist"
+    $DistFull = [System.IO.Path]::GetFullPath($Dist)
+    $Stage = [System.IO.Path]::GetFullPath((Join-Path $Dist "syszen-$Version-windows-x86_64"))
+    if (-not $Stage.StartsWith($DistFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clean staging path outside dist: $Stage"
+    }
+    if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
     New-Item -ItemType Directory -Force $Stage | Out-Null
     Copy-Item "target\release\syszen.exe", "README.md", "README.windows.md", "CHANGELOG.md", "LICENSE" $Stage
+    Copy-Item "config\syszen.conf.example" (Join-Path $Stage "syszen.conf.example")
     Copy-Item -Recurse "assets" (Join-Path $Stage "assets")
     Copy-Item -Recurse "packaging\windows" (Join-Path $Stage "packaging-windows")
 
-    $ZipPath = Join-Path $Root "dist\syszen-$Version-windows-x86_64.zip"
+    $ZipPath = Join-Path $Dist "syszen-$Version-windows-x86_64.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path $Stage -DestinationPath $ZipPath
 

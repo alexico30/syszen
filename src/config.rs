@@ -96,25 +96,34 @@ impl Config {
         let mut cfg = Self::default();
         let mut warnings = Vec::new();
         let etc_path = PathBuf::from("/etc/syszen.conf");
-        if etc_path.exists() {
-            if let Ok(text) = fs::read_to_string(&etc_path) {
-                cfg.apply_str(&text, &etc_path.display().to_string(), &mut warnings);
-            }
-        }
+        let mut paths = vec![etc_path];
         if let Some(user_path) = user_config_path() {
-            if user_path.exists() {
-                if let Ok(text) = fs::read_to_string(&user_path) {
-                    cfg.apply_str(&text, &user_path.display().to_string(), &mut warnings);
-                }
+            paths.push(user_path);
+        }
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            match fs::read_to_string(&path) {
+                Ok(text) => cfg.apply_str(&text, &path.display().to_string(), &mut warnings),
+                Err(e) => warnings.push(format!("{}: cannot read config: {e}", path.display())),
             }
         }
         (cfg, warnings)
     }
 
     pub fn apply_str(&mut self, text: &str, source: &str, warnings: &mut Vec<String>) {
+        let mut seen_keys = std::collections::HashSet::new();
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let trimmed = raw_line.trim();
+            // A '#' starts a comment only at line start or after whitespace,
+            // so whitelist values may contain '#'.
+            let line = if trimmed.starts_with('#') {
+                ""
+            } else {
+                trimmed.split(" #").next().unwrap_or("").trim()
+            };
             if line.is_empty() {
                 continue;
             }
@@ -124,6 +133,9 @@ impl Config {
             };
             let key = k.trim();
             let val = v.trim();
+            if !seen_keys.insert(key.to_string()) {
+                warnings.push(format!("{source}:{line_no}: duplicate key '{key}'"));
+            }
             let mut bad = false;
             match key {
                 "active_poll_ms" => match val.parse::<u64>() {
@@ -182,7 +194,7 @@ impl Config {
                     _ => bad = true,
                 },
                 "gpu_profile" => match val.parse::<u64>() {
-                    Ok(0 | 1 | 4) => self.gpu_profile = val.parse().unwrap(),
+                    Ok(n @ (0 | 1 | 4)) => self.gpu_profile = n,
                     _ => bad = true,
                 },
                 "dma_latency_us" => match val.parse::<i32>() {
@@ -248,7 +260,7 @@ impl Config {
                 "doctor_require" => {
                     self.doctor_require = val
                         .split(',')
-                        .map(|s| s.trim().to_string())
+                        .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
@@ -476,6 +488,8 @@ mod tests {
             enable_cgroup_freeze = false
             unknown_key = 123
             gaming_watermark_scale = 9999
+            game_whitelist = My Game, foo#bar
+            protect_whitelist = Helium, Discord
             ",
             "test.conf",
             &mut warn,
@@ -485,6 +499,8 @@ mod tests {
         assert_eq!(cfg.dma_latency_us, 18);
         assert!(!cfg.enable_cgroup_freeze);
         assert_eq!(cfg.gaming_watermark_scale, 50); // untouched on invalid range
+        assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
+        assert_eq!(cfg.protect_whitelist, ["helium", "discord"]);
         assert_eq!(warn.len(), 2);
     }
 

@@ -13,7 +13,7 @@ cargo build --release --locked
 .\packaging\windows\build-release.ps1
 ```
 
-Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.0-windows-x86_64.zip`).
+Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.0-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
 
 ## Автозапуск в 1 команду (без прав администратора)
 
@@ -22,6 +22,8 @@ cargo build --release --locked
 # удалить задачу автозапуска:
 .\packaging\windows\uninstall-task.ps1
 ```
+
+Задача запускается для текущего пользователя с небольшой задержкой после входа (по умолчанию 15 с, меняется через `-DelaySeconds`), не плодит дубли (`MultipleInstances=IgnoreNew`) и перезапускается при сбое.
 
 ## Возможности на Windows
 
@@ -36,4 +38,4 @@ cargo build --release --locked
 - `syszen.exe completions powershell` — автодополнение команд для PowerShell.
 - `syszen.exe report` — обезличенный Markdown-отчёт для GitHub Issues.
 - `syszen.exe clean [--dry-run|--apply]` — безопасная проверка/очистка `%LOCALAPPDATA%\Temp`, `CrashDumps`, `WER` (по умолчанию только просмотр, симлинки и системные папки не трогает).
-- `syszen.exe daemon --foreground` — фоновая оптимизация и closed-loop Stutter DNA с RAII-откатом (`Ctrl+C` возвращает приоритеты, схему питания и `timeEndPeriod(1)`), поддержкой `enable_battery_guard` для ноутбуков, `game_whitelist` и `protect_whitelist` в конфиге.
+- `syszen.exe daemon --foreground` — фоновая оптимизация и closed-loop Stutter DNA с RAII-откатом (`Ctrl+C` возвращает приоритеты, схему питания и `timeEndPeriod(1)`), поддержкой `enable_battery_guard` для ноутбуков, `game_whitelist` и `protect_whitelist` в конфиге. Для обнаружения игр и верификации статтеров daemon просыпается не реже чем раз в 5 с, а runtime JSON и профили пишет с троттлингом по `active_poll_ms`/`idle_poll_ms`.

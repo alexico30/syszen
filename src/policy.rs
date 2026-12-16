@@ -129,6 +129,18 @@ impl Candidate {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedEnrichment {
+    exe: String,
+    pss_kb: u64,
+    swap_pss_kb: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    ctxt_switches: u64,
+    oom_score_adj: i32,
+    enriched_at_ms: u64,
+}
+
 pub struct PolicyEngine {
     cfg: Config,
     mode: Mode,
@@ -208,6 +220,7 @@ pub struct PolicyEngine {
     on_battery: bool,
     oomd_avoid_applied: HashSet<String>,
     stutter: StutterTracker,
+    enrich_cache: HashMap<(i32, u64), CachedEnrichment>,
     shutdown_done: bool,
 }
 
@@ -293,6 +306,7 @@ impl PolicyEngine {
             on_battery: false,
             oomd_avoid_applied: HashSet::new(),
             stutter: StutterTracker::default(),
+            enrich_cache: HashMap::new(),
             shutdown_done: false,
         }
     }
@@ -321,6 +335,10 @@ impl PolicyEngine {
         self.cfg = cfg;
     }
 
+    fn role_for(&self, proc_entry: &ProcEntry) -> Role {
+        classify_role_cfg(proc_entry, &self.cfg)
+    }
+
     pub fn poll_interval_ms(&self) -> u64 {
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
         if self.mode != Mode::Desktop
@@ -341,7 +359,7 @@ impl PolicyEngine {
     pub fn tick_at(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
         self.current_now_ms = now_ms;
         self.shutdown_done = false;
-        let owned = self.enriched_copy(procs);
+        let owned = self.enriched_copy(now_ms, procs);
         self.update_proc_states(now_ms, &owned);
         self.update_profiles(now_ms, &owned);
         self.calibrate_refault(now_ms, metrics);
@@ -458,17 +476,17 @@ impl PolicyEngine {
     ) {
         let target = procs
             .iter()
-            .filter(|p| is_game_process(p))
+            .filter(|p| self.role_for(p) == Role::Game)
             .max_by_key(|p| p.rss_kb)
             .or_else(|| {
                 procs
                     .iter()
-                    .filter(|p| classify_role(p) != Role::Protected)
+                    .filter(|p| self.role_for(p) != Role::Protected)
                     .max_by_key(|p| p.utime_ticks + p.stime_ticks)
             });
-        let (target_pid, target_name, fg_majflt) = match target {
-            Some(p) => (p.pid, p.comm.clone(), p.majflt),
-            None => (0, String::new(), 0),
+        let (target_pid, target_name, target_cgroup, fg_majflt) = match target {
+            Some(p) => (p.pid, p.comm.clone(), p.cgroup.clone(), p.majflt),
+            None => (0, String::new(), String::new(), 0),
         };
         let (fg_run_delay_ns, fg_run_delay_sum_ns) = if target_pid > 0 {
             read_target_schedstat_ns(target_pid)
@@ -594,22 +612,30 @@ impl PolicyEngine {
                     // Only intervene cleanly on single dominant cause (>=55%, clear lead over 2nd)
                     if top_s >= 0.55 && second_s < top_s * 0.70 {
                         let cause = CAUSES[cause_idx];
+                        let fg_scopes: HashSet<&str> = procs
+                            .iter()
+                            .filter(|p| {
+                                !p.cgroup.is_empty()
+                                    && (p.cgroup == target_cgroup
+                                        || normalize_app_key(&p.comm) == fg_app_key)
+                            })
+                            .map(|p| p.cgroup.as_str())
+                            .collect();
                         let mut bg_load: HashMap<&str, (u64, u64)> = HashMap::new();
                         for p in procs {
-                            if !p.cgroup.is_empty() {
+                            if !p.cgroup.is_empty() && self.role_for(p) == Role::Background {
                                 let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
                                 e.0 = e.0.saturating_add(p.rss_kb);
                                 e.1 =
                                     e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
                             }
                         }
-                        if let Some((cg, _)) = self
-                            .active_roles
-                            .iter()
-                            .filter(|(_, r)| *r == Role::Background)
-                            .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or((0, 0)))
-                            .cloned()
-                        {
+                        if let Some(cg) = select_background_scope(
+                            &self.active_roles,
+                            &bg_load,
+                            &fg_scopes,
+                            &fg_app_key,
+                        ) {
                             if self.stutter.can_act(&cg, cause, now_ms) {
                                 let now_unix = now_unix_secs();
                                 match cause_idx {
@@ -706,12 +732,12 @@ impl PolicyEngine {
         }
         let fg = procs
             .iter()
-            .filter(|p| is_game_process(p))
+            .filter(|p| self.role_for(p) == Role::Game)
             .max_by_key(|p| p.rss_kb)
             .or_else(|| {
                 procs
                     .iter()
-                    .filter(|p| classify_role(p) == Role::Game || self.mode == Mode::Build)
+                    .filter(|p| self.role_for(p) == Role::Game || self.mode == Mode::Build)
                     .max_by_key(|p| p.utime_ticks + p.stime_ticks)
             });
         let (fg_pid, fg_ticks, fg_rss) = fg.map_or((0, 0, 0), |p| {
@@ -973,7 +999,7 @@ impl PolicyEngine {
         // Pick heaviest idle Background scope cleanly
         let mut bg_load: HashMap<&str, u64> = HashMap::new();
         for p in procs {
-            if !p.cgroup.is_empty() && classify_role(p) == Role::Background {
+            if !p.cgroup.is_empty() && self.role_for(p) == Role::Background {
                 *bg_load.entry(p.cgroup.as_str()).or_default() += p.rss_kb;
             }
         }
@@ -989,10 +1015,10 @@ impl PolicyEngine {
         }
     }
 
-    fn read_fg_hot_cpumask(procs: &[ProcEntry]) -> u128 {
+    fn read_fg_hot_cpumask(&self, procs: &[ProcEntry]) -> u128 {
         let Some(fg) = procs
             .iter()
-            .filter(|p| classify_role(p) == Role::Game)
+            .filter(|p| self.role_for(p) == Role::Game)
             .max_by_key(|p| p.rss_kb)
         else {
             return 0;
@@ -1049,7 +1075,7 @@ impl PolicyEngine {
         self.last_topo_ms = now_ms;
         let topo = cached_topology();
         let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
-        let fg_hot = Self::read_fg_hot_cpumask(procs);
+        let fg_hot = self.read_fg_hot_cpumask(procs);
 
         let bg_sample = self
             .active_roles
@@ -1105,8 +1131,19 @@ impl PolicyEngine {
         }
     }
 
-    fn enriched_copy(&self, procs: &[ProcEntry]) -> Vec<ProcEntry> {
+    fn enriched_copy(&mut self, now_ms: u64, procs: &[ProcEntry]) -> Vec<ProcEntry> {
         let mut owned = procs.to_vec();
+        let current_keys: HashSet<(i32, u64)> =
+            owned.iter().map(|p| (p.pid, p.starttime)).collect();
+        self.enrich_cache.retain(|key, cached| {
+            current_keys.contains(key) && now_ms.saturating_sub(cached.enriched_at_ms) < 120_000
+        });
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        let ttl_ms = if self.mode == Mode::Desktop && self.last_avail_mb >= eff.low_mem_cold_mb {
+            10_000
+        } else {
+            2_000
+        };
         let mut heavy: Vec<usize> = owned
             .iter()
             .enumerate()
@@ -1115,7 +1152,37 @@ impl PolicyEngine {
             .collect();
         heavy.sort_by(|a, b| owned[*b].rss_kb.cmp(&owned[*a].rss_kb));
         for idx in heavy.into_iter().take(25) {
-            enrich_proc(&mut owned[idx]);
+            let key = (owned[idx].pid, owned[idx].starttime);
+            let cached = self
+                .enrich_cache
+                .get(&key)
+                .cloned()
+                .filter(|cached| now_ms.saturating_sub(cached.enriched_at_ms) < ttl_ms);
+            if let Some(cached) = cached {
+                owned[idx].exe = cached.exe;
+                owned[idx].pss_kb = cached.pss_kb;
+                owned[idx].swap_pss_kb = cached.swap_pss_kb;
+                owned[idx].read_bytes = cached.read_bytes;
+                owned[idx].write_bytes = cached.write_bytes;
+                owned[idx].ctxt_switches = cached.ctxt_switches;
+                owned[idx].oom_score_adj = cached.oom_score_adj;
+                owned[idx].enriched = true;
+            } else {
+                enrich_proc(&mut owned[idx]);
+                self.enrich_cache.insert(
+                    key,
+                    CachedEnrichment {
+                        exe: owned[idx].exe.clone(),
+                        pss_kb: owned[idx].pss_kb,
+                        swap_pss_kb: owned[idx].swap_pss_kb,
+                        read_bytes: owned[idx].read_bytes,
+                        write_bytes: owned[idx].write_bytes,
+                        ctxt_switches: owned[idx].ctxt_switches,
+                        oom_score_adj: owned[idx].oom_score_adj,
+                        enriched_at_ms: now_ms,
+                    },
+                );
+            }
             if owned[idx].pss_kb == 0 {
                 owned[idx].pss_kb = owned[idx].rss_kb;
             }
@@ -1168,7 +1235,7 @@ impl PolicyEngine {
     }
 
     fn decide_mode(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
-        let game_present = procs.iter().any(is_game_process);
+        let game_present = procs.iter().any(|p| self.role_for(p) == Role::Game);
         let gpu_load = is_gpu_gaming_load(metrics);
         let build_present = is_build_load(procs);
 
@@ -1260,7 +1327,7 @@ impl PolicyEngine {
             if proc_entry.cgroup.is_empty() {
                 continue;
             }
-            let role = classify_role(proc_entry);
+            let role = self.role_for(proc_entry);
             let replace = by_cgroup
                 .get(&proc_entry.cgroup)
                 .is_none_or(|old| role.priority() > old.priority());
@@ -1312,7 +1379,7 @@ impl PolicyEngine {
                     starttime: proc_entry.starttime,
                     comm: proc_entry.comm.clone(),
                     cgroup: proc_entry.cgroup.clone(),
-                    role: classify_role(proc_entry),
+                    role: self.role_for(proc_entry),
                     private_pss_kb: proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb),
                     idle_ms,
                 }
@@ -2449,6 +2516,7 @@ fn is_indexer_process(proc_entry: &ProcEntry) -> bool {
         || comm == "gvfsd"
 }
 
+#[cfg(test)]
 fn classify_role(proc_entry: &ProcEntry) -> Role {
     if is_protected_process(proc_entry) {
         Role::Protected
@@ -2459,6 +2527,52 @@ fn classify_role(proc_entry: &ProcEntry) -> Role {
     } else {
         Role::Background
     }
+}
+
+fn whitelist_matches(proc_entry: &ProcEntry, list: &[String]) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let haystacks = [
+        lower(&proc_entry.comm),
+        lower(&proc_entry.exe),
+        lower(&proc_entry.cmdline),
+        lower(&proc_entry.cgroup),
+    ];
+    list.iter().any(|entry| {
+        let needle = lower(entry.trim());
+        needle.len() >= 2 && haystacks.iter().any(|haystack| haystack.contains(&needle))
+    })
+}
+
+fn classify_role_cfg(proc_entry: &ProcEntry, cfg: &Config) -> Role {
+    if whitelist_matches(proc_entry, &cfg.protect_whitelist) || is_protected_process(proc_entry) {
+        Role::Protected
+    } else if whitelist_matches(proc_entry, &cfg.game_whitelist) || is_game_process(proc_entry) {
+        Role::Game
+    } else if is_indexer_process(proc_entry) {
+        Role::Indexer
+    } else {
+        Role::Background
+    }
+}
+
+fn select_background_scope(
+    active_roles: &[(String, Role)],
+    bg_load: &HashMap<&str, (u64, u64)>,
+    fg_scopes: &HashSet<&str>,
+    fg_app_key: &str,
+) -> Option<String> {
+    active_roles
+        .iter()
+        .filter(|(cgroup, role)| {
+            *role == Role::Background
+                && !fg_scopes.contains(cgroup.as_str())
+                && normalize_app_key(cgroup) != fg_app_key
+                && bg_load.get(cgroup.as_str()).is_some_and(|load| load.0 > 0)
+        })
+        .max_by_key(|(cgroup, _)| bg_load.get(cgroup.as_str()).copied().unwrap_or((0, 0)))
+        .map(|(cgroup, _)| cgroup.clone())
 }
 
 fn is_build_load(procs: &[ProcEntry]) -> bool {
@@ -2837,5 +2951,63 @@ mod tests {
             "expected proactive horizon tier >= 1, got {}",
             engine.thermal_horizon_tier()
         );
+    }
+
+    #[test]
+    fn whitelist_roles_override_heuristics_and_protect_wins() {
+        let mut cfg = test_cfg();
+        cfg.game_whitelist = vec!["mygame".to_string(), "helium".to_string()];
+        cfg.protect_whitelist = vec!["helium".to_string()];
+        let engine = PolicyEngine::new(cfg);
+        let game = proc_entry(501, "mygame", "app-mygame.scope", 500_000);
+        let browser = proc_entry(502, "helium", "app-helium.scope", 500_000);
+        assert_eq!(engine.role_for(&game), Role::Game);
+        assert_eq!(engine.role_for(&browser), Role::Protected);
+    }
+
+    #[test]
+    fn stutter_background_selection_excludes_foreground_scope() {
+        let active_roles = vec![
+            ("app-helium.scope".to_string(), Role::Background),
+            ("app-other.scope".to_string(), Role::Background),
+        ];
+        let mut bg_load = HashMap::new();
+        bg_load.insert("app-helium.scope", (2_000_000, 100));
+        bg_load.insert("app-other.scope", (500_000, 100));
+        let fg_scopes = HashSet::from(["app-helium.scope"]);
+        assert_eq!(
+            select_background_scope(&active_roles, &bg_load, &fg_scopes, "helium"),
+            Some("app-other.scope".to_string())
+        );
+        assert_eq!(
+            select_background_scope(&active_roles[..1], &bg_load, &fg_scopes, "helium"),
+            None
+        );
+    }
+
+    #[test]
+    fn enrichment_cache_reuses_recent_proc_data() {
+        let mut cfg = test_cfg();
+        cfg.min_rss_kb = 1;
+        let mut engine = PolicyEngine::new(cfg);
+        let mut proc = proc_entry(999_999, "helium", "browser.scope", 800_000);
+        engine.enrich_cache.insert(
+            (proc.pid, proc.starttime),
+            CachedEnrichment {
+                exe: "/usr/bin/helium".to_string(),
+                pss_kb: 700_000,
+                swap_pss_kb: 1_000,
+                read_bytes: 10,
+                write_bytes: 20,
+                ctxt_switches: 30,
+                oom_score_adj: 5,
+                enriched_at_ms: 0,
+            },
+        );
+        proc.enriched = false;
+        proc.pss_kb = proc.rss_kb;
+        let owned = engine.enriched_copy(1_000, &[proc]);
+        assert_eq!(owned[0].pss_kb, 700_000);
+        assert_eq!(owned[0].exe, "/usr/bin/helium");
     }
 }

@@ -10,8 +10,8 @@ This document captures the production systems design developed for **syszen** wh
 - **Tuple model:** Each `(app_key, cause, action)` cell stores exponentially decayed sufficient statistics (`W`, `mean_reward`, `m2`, Beta-Bernoulli `alpha`/`beta`, `consecutive_failures`, `decisive_failures`, `escalation_level`, `distinct_sessions`, `cooldown_until_unix`).
 - **21-day half-life decay:** Effective evidence weight `W`, deviance `m2`, and Beta pseudo-counts decay exponentially over elapsed days without zeroing observed sample means until shrinkage pulls weak/old cells toward zero (`W0 = 2.0`).
 - **Safety asymmetry (`LCB` vs `UCB`, 80% one-sided z = 1.28):**
-  - **Suppression:** Only when `W >= 2.0`, `decisive_failures >= 2`, `shrunk_mean < -5.0%`, and optimistic `UCB < 0%` -> 14-day cooldown, followed by a single lowest-dose probation test (extended to 30 days on repeat failure).
-  - **Escalation:** Only when `W >= 3.0`, pessimistic `LCB > +8.0%`, `p_success >= 65%`, `consecutive_failures == 0`, and `distinct_sessions >= 3` -> step up dose (`cpu.weight` `20 -> 15 -> 10`, `io.weight` `40 -> 20 -> 10`, `memory.reclaim` `64M -> 128M -> 192M`). Decisive failure immediately resets escalation to level `0`.
+  - **Suppression:** Only when `W >= 1.25`, `decisive_failures >= 2`, `shrunk_mean < -5.0%`, and optimistic `UCB < 0%` -> 14-day cooldown, followed by a single lowest-dose probation test (extended to 30 days on repeat failure). A verified rollback always reaches policy memory with quality at least `0.65`, even if the Diff-in-Diff quality estimate is noisy.
+  - **Escalation:** Only when `W >= 2.85`, pessimistic `LCB > +8.0%`, `p_success >= 65%`, `consecutive_failures == 0`, and `distinct_sessions >= 3` -> step up dose (`cpu.weight` `20 -> 15 -> 10`, `io.weight` `40 -> 20 -> 10`, `memory.reclaim` `64M -> 128M -> 192M`). Decisive failure immediately resets escalation to level `0`.
 - **Backwards-compatible `profiles.tsv`:** Appends `pol1=...` trailing columns while preserving the first 6 columns and unknown trailing fields verbatim.
 
 ### 2. Three-Tier Honest Frame-Pacing & Responsiveness Telemetry ([`src/telemetry.rs`](../src/telemetry.rs))

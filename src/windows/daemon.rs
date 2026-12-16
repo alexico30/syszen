@@ -2,8 +2,8 @@ use super::clean::{candidate_roots, clean_dir_safe};
 use super::ffi::*;
 use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
-    collect_metrics, collect_procs, compute_cpu_pct, is_game_process, is_game_process_cfg,
-    is_indexer_process, is_protected_process, is_protected_process_cfg, WinProc, WinSystemMetrics,
+    collect_metrics, collect_procs, compute_cpu_pct, is_game_process_cfg, is_indexer_process,
+    is_protected_process_cfg, WinProc, WinSystemMetrics,
 };
 use crate::config::Config;
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
@@ -14,7 +14,7 @@ use crate::telemetry::{
     ResponsivenessInput,
 };
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -165,7 +165,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut mode_since_ms = now_mono_ms();
     let mut timer_guard: Option<TimerResolutionGuard> = None;
     let mut power_guard: Option<PowerSchemeGuard> = None;
-    let mut last_clean_ms = 0u64;
+    let mut last_clean_ms = mode_since_ms;
+    let mut last_profile_observe_ms = mode_since_ms.saturating_sub(60_000);
+    let mut last_profile_save_ms = mode_since_ms.saturating_sub(60_000);
+    let mut last_runtime_write_ms = mode_since_ms.saturating_sub(60_000);
+    let mut last_prune_ms = mode_since_ms;
     let mut stutter = StutterTracker::default();
     let mut prev_cpu_times = collect_metrics().cpu_times;
     let mut prev_sample_ms = now_mono_ms();
@@ -186,7 +190,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             .iter()
             .any(|p| is_game_process_cfg(p, &cfg.game_whitelist));
         let battery_guard = cfg.enable_battery_guard && m.on_battery;
+        let mut mode_changed = false;
         if game_active != gaming_mode {
+            mode_changed = true;
             stutter.cancel_pending_verify();
             gaming_mode = game_active;
             mode_since_ms = now_ms;
@@ -210,6 +216,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             }
         }
 
+        let profile_observe_due = now_ms.saturating_sub(last_profile_observe_ms) >= 10_000;
         for p in &procs {
             let key = (p.pid, p.creation_100ns);
             match proc_activity.get_mut(&key) {
@@ -223,7 +230,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     proc_activity.insert(key, (p.cpu_100ns, now_ms));
                 }
             }
-            if p.working_set_kb >= 64 * 1024 {
+            if profile_observe_due && p.working_set_kb >= 64 * 1024 {
                 profiles.observe(
                     &normalize_app_key(&p.name),
                     p.private_kb.max(p.working_set_kb),
@@ -246,6 +253,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     let _ = tweaks.set_eco_qos(p.pid, p.creation_100ns, true);
                 }
             }
+        }
+        if profile_observe_due {
+            last_profile_observe_ms = now_ms;
         }
 
         // Conservative working set trim ONLY when RAM is genuinely under pressure
@@ -284,8 +294,20 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             }
         }
 
-        if profiles.is_dirty() {
-            let _ = profiles.save_atomic(&profiles_path());
+        if now_ms.saturating_sub(last_prune_ms) >= 60_000 {
+            let current: HashSet<(u32, u64)> =
+                procs.iter().map(|p| (p.pid, p.creation_100ns)).collect();
+            proc_activity.retain(|key, _| current.contains(key));
+            trim_cooldown.retain(|key, trimmed_at| {
+                current.contains(key) && now_ms.saturating_sub(*trimmed_at) < 60_000
+            });
+            last_prune_ms = now_ms;
+        }
+
+        if profiles.is_dirty() && now_ms.saturating_sub(last_profile_save_ms) >= 60_000 {
+            if profiles.save_atomic(&profiles_path()).is_ok() {
+                last_profile_save_ms = now_ms;
+            }
         }
 
         while let Some(&(ts, _)) = trimmed_events.front() {
@@ -297,6 +319,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
         let cold_5m: u64 = trimmed_events.iter().map(|(_, b)| *b).sum();
 
+        let runtime_write_interval_ms = if gaming_mode || avail_mb < eff.low_mem_cold_mb {
+            cfg.active_poll_ms.max(1_000)
+        } else {
+            cfg.idle_poll_ms.max(5_000)
+        };
+        let runtime_write_due = mode_changed
+            || now_ms.saturating_sub(last_runtime_write_ms) >= runtime_write_interval_ms;
         seq = seq.saturating_add(1);
         let mut snap = StateSnapshot {
             seq,
@@ -305,11 +334,15 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             ts_wall_s: now_unix_secs(),
             mode: if gaming_mode { "gaming" } else { "desktop" }.to_string(),
             mode_since_mono_ms: mode_since_ms,
-            tick_ms: if gaming_mode || avail_mb < eff.low_mem_cold_mb {
+            // Detection and stutter verification wake at most every 5 s, even
+            // when idle_poll_ms is longer; runtime JSON writes use the longer
+            // idle interval above.
+            tick_ms: (if gaming_mode || avail_mb < eff.low_mem_cold_mb {
                 cfg.active_poll_ms
             } else {
                 cfg.idle_poll_ms
-            },
+            })
+            .min(5_000),
             mem_total_kb: m.mem.total_phys_bytes / 1024,
             mem_available_kb: m.mem.avail_phys_bytes / 1024,
             learned_profiles: profiles.len(),
@@ -325,9 +358,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         for p in top_procs.iter().take(6) {
             snap.scopes.push(ScopeSnapshot {
                 unit: p.name.clone(),
-                kind: if is_game_process(p) {
+                kind: if is_game_process_cfg(p, &cfg.game_whitelist) {
                     "game"
-                } else if is_protected_process(p, self_pid) {
+                } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
                     "protected"
                 } else {
                     "background"
@@ -339,11 +372,16 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 cpu_weight: 100,
                 uclamp_min_x1000: 0,
                 io_weight: 100,
-                boosted: gaming_mode && is_game_process(p),
-                clamped: trim_cooldown.contains_key(&(p.pid, p.creation_100ns)),
+                boosted: gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist),
+                clamped: trim_cooldown
+                    .get(&(p.pid, p.creation_100ns))
+                    .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000),
             });
         }
-        let _ = snap.write_atomic(&state_path());
+        if runtime_write_due {
+            let _ = snap.write_atomic(&state_path());
+            last_runtime_write_ms = now_ms;
+        }
 
         // Windows Stutter DNA sampling + closed-loop verification
         let dt_ms = now_ms.saturating_sub(prev_sample_ms).clamp(50, 10_000) as f64;
@@ -426,7 +464,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             if let Some(cause_idx) = stutter.triggered_cause() {
                 let cause = CAUSES[cause_idx];
                 if let Some(bg) = top_procs.iter().find(|p| {
-                    !p.is_foreground
+                    p.pid as i32 != tpid
+                        && normalize_app_key(&p.name) != fg_app_key
+                        && p.working_set_kb >= 64 * 1024
+                        && !p.is_foreground
                         && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
                         && !is_game_process_cfg(p, &cfg.game_whitelist)
                 }) {
@@ -502,11 +543,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 let _ = fs::rename(&tmp, &p);
             }
         };
-        write_rt(stutter_state_path(), &stutter.to_live_json());
-        let pjson = profiles.policy_json(now_u);
-        if pjson != last_policy_json {
-            write_rt(policy_state_path(), &pjson);
-            last_policy_json = pjson;
+        if runtime_write_due {
+            write_rt(stutter_state_path(), &stutter.to_live_json());
+            let pjson = profiles.policy_json(now_u);
+            if pjson != last_policy_json {
+                write_rt(policy_state_path(), &pjson);
+                last_policy_json = pjson;
+            }
         }
         let tel_body = telemetry_live_json(
             &compute_responsiveness_risk(&ResponsivenessInput {
@@ -535,9 +578,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 ..Default::default()
             },
         );
-        write_rt(telemetry_state_path(), &tel_body);
+        if runtime_write_due {
+            write_rt(telemetry_state_path(), &tel_body);
+        }
 
-        let wait_ms = snap.tick_ms.min(5_000) as u32;
+        let wait_ms = snap.tick_ms as u32;
         if let Some(ref ev) = stop_event {
             unsafe { WaitForSingleObject(ev.as_raw(), wait_ms) };
         } else {
@@ -545,6 +590,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
     }
 
+    if profiles.is_dirty() {
+        let _ = profiles.save_atomic(&profiles_path());
+    }
     drop(power_guard);
     drop(timer_guard);
     tweaks.restore_all();

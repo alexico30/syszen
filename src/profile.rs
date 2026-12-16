@@ -222,7 +222,7 @@ impl PolicyCell {
             self.consecutive_failures = 0;
         }
 
-        if self.weight >= 1.90
+        if self.weight >= 1.25
             && self.decisive_failures >= 2
             && self.shrunk_mean() < -5.0
             && self.ucb() < 0.0

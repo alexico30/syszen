@@ -306,6 +306,16 @@ fn write_runtime_json(path: &PathBuf, body: &str) {
     }
 }
 
+const INCIDENT_MIN_INTERVAL_MS: u64 = 60_000;
+
+fn incident_due(mode_changed: bool, now_ms: u64, last_incident_ms: u64) -> bool {
+    mode_changed || now_ms.saturating_sub(last_incident_ms) >= INCIDENT_MIN_INTERVAL_MS
+}
+
+fn io_event_min_interval_ms(poll_interval_ms: u64) -> u64 {
+    (poll_interval_ms / 2).clamp(2_000, 10_000)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tick_once(
     policy: &mut PolicyEngine,
@@ -321,6 +331,7 @@ fn tick_once(
     last_clean_ms: &mut u64,
     state_seq: &mut u64,
     last_state_write_ms: &mut u64,
+    last_incident_ms: &mut u64,
     wake_jitter_ms: f64,
     force_doctor: bool,
 ) -> Mode {
@@ -336,7 +347,9 @@ fn tick_once(
         Some((pm, pi)) => cur.0.saturating_sub(pm) > 100_000 || cur.1.saturating_sub(pi) > 100_000,
         None => false,
     };
-    if grew || mem_full_trigger || mode_changed {
+    let write_incident_now = (grew || mem_full_trigger || mode_changed)
+        && incident_due(mode_changed, now_ms, *last_incident_ms);
+    if write_incident_now {
         let reason = if mem_full_trigger {
             "memory_full_psi_trigger"
         } else if mode_changed {
@@ -349,8 +362,13 @@ fn tick_once(
             "psi_full_growth"
         };
         write_incident(&m, &mut procs, mode, reason);
+        *last_incident_ms = now_ms;
     }
-    *prev_full = Some(cur);
+    // Keep the old baseline while an incident is rate-limited so the next
+    // eligible record aggregates the whole stall instead of losing it.
+    if write_incident_now || !grew {
+        *prev_full = Some(cur);
+    }
 
     for inc in policy.drain_stutter_incidents() {
         write_stutter_incident(mode, &inc);
@@ -548,6 +566,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut last_clean_ms = 0u64;
     let mut state_seq = 0u64;
     let mut last_state_write_ms = 0u64;
+    let mut last_incident_ms = 0u64;
+    let mut last_tick_ms;
+    let mut pending_event_min_ms: Option<u64> = None;
+    let mut pending_mem_full_trigger = false;
     let mut last_watchdog_ms = now_monotonic_ms();
     let mut telemetry = DaemonTelemetry::default();
     let mut next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
@@ -565,9 +587,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         &mut last_clean_ms,
         &mut state_seq,
         &mut last_state_write_ms,
+        &mut last_incident_ms,
         0.0,
         true,
     );
+    last_tick_ms = now_monotonic_ms();
     let mut exit_code = 0;
     'main: loop {
         reap(&mut children);
@@ -582,6 +606,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             }
         };
         let mut do_tick = false;
+        let mut timer_tick = false;
+        let mut urgent_tick = false;
+        let mut event_min_ms: Option<u64> = None;
         let mut mem_full_trigger = false;
         for ev in &events[..n.min(events.len())] {
             match ev.data {
@@ -593,7 +620,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                                     dry_run = new_cfg.dry_run;
                                     enable_notify = new_cfg.enable_notify;
                                     policy.update_config(new_cfg);
-                                    do_tick = true;
+                                    urgent_tick = true;
                                     eprintln!("syszen: config reloaded");
                                 }
                                 Err(errs) => {
@@ -610,7 +637,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 }
                 2 => {
                     timer.drain();
-                    do_tick = true;
+                    timer_tick = true;
                 }
                 3..=5 => {
                     if let Some((_, f)) = psi_files.iter().find(|(t, _)| *t == ev.data) {
@@ -620,17 +647,43 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     if ev.data == 4 {
                         mem_full_trigger = true;
                     }
-                    do_tick = true;
+                    // Memory PSI is urgent. Chronic IO PSI must not turn the
+                    // idle daemon into a full process scan every trigger.
+                    let min_ms = if ev.data == 5 {
+                        io_event_min_interval_ms(policy.poll_interval_ms())
+                    } else {
+                        1_000
+                    };
+                    event_min_ms = Some(event_min_ms.map_or(min_ms, |old| old.min(min_ms)));
                 }
                 6 => {
                     if let Some(ref ino) = scope_watch {
                         ino.drain();
                     }
-                    do_tick = true;
+                    event_min_ms = Some(event_min_ms.map_or(1_000, |old| old.min(1_000)));
                 }
                 _ => {}
             }
             let _ = ev.events;
+        }
+        if timer_tick || urgent_tick {
+            do_tick = true;
+            pending_event_min_ms = None;
+            pending_mem_full_trigger = false;
+        } else {
+            if let Some(min_ms) = event_min_ms {
+                pending_event_min_ms =
+                    Some(pending_event_min_ms.map_or(min_ms, |old| old.min(min_ms)));
+                pending_mem_full_trigger |= mem_full_trigger;
+            }
+            if let Some(min_ms) = pending_event_min_ms {
+                if now_monotonic_ms().saturating_sub(last_tick_ms) >= min_ms {
+                    do_tick = true;
+                    mem_full_trigger = pending_mem_full_trigger;
+                    pending_event_min_ms = None;
+                    pending_mem_full_trigger = false;
+                }
+            }
         }
         if do_tick {
             let tick_now = now_monotonic_ms();
@@ -650,9 +703,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 &mut last_clean_ms,
                 &mut state_seq,
                 &mut last_state_write_ms,
+                &mut last_incident_ms,
                 wake_jitter_ms,
                 false,
             );
+            last_tick_ms = now_monotonic_ms();
             let interval = policy.poll_interval_ms().max(50);
             if interval != cur_interval {
                 cur_interval = interval;
@@ -673,4 +728,23 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let _ = fs::remove_file(telemetry_state_path());
     sd_notify("STOPPING=1\n");
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incidents_are_rate_limited_except_mode_changes() {
+        assert!(!incident_due(false, 59_999, 0));
+        assert!(incident_due(false, 60_000, 0));
+        assert!(incident_due(true, 1, 0));
+    }
+
+    #[test]
+    fn io_psi_events_are_coalesced() {
+        assert_eq!(io_event_min_interval_ms(1_000), 2_000);
+        assert_eq!(io_event_min_interval_ms(15_000), 7_500);
+        assert_eq!(io_event_min_interval_ms(120_000), 10_000);
+    }
 }

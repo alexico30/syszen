@@ -670,14 +670,22 @@ impl StutterTracker {
                 post_stall_ms: post_med,
             });
         }
-        if pre_med >= floor_t && quality >= 0.40 {
+        // A rollback is decisive evidence even when the Diff-in-Diff quality
+        // estimate is noisy; otherwise harmful actions can repeat without
+        // ever reaching policy memory.
+        let outcome_quality = if rolled_back {
+            quality.max(0.65)
+        } else {
+            quality
+        };
+        if pre_med >= floor_t && (quality >= 0.40 || rolled_back) {
             self.last_outcome = Some(StutterOutcome {
                 app_key: v.app_key,
                 scope: v.scope,
                 cause: v.cause,
                 action: v.action,
                 reward_pct,
-                quality,
+                quality: outcome_quality,
                 rolled_back,
                 pre_stall_ms: pre_med,
                 post_stall_ms: post_med,
@@ -729,7 +737,7 @@ impl StutterTracker {
 
     pub fn record_rollback(&mut self, scope: &str, cause: &str, now_ms: u64) {
         self.cooldown_until_ms
-            .insert(scope.to_string(), now_ms.saturating_add(20_000));
+            .insert(scope.to_string(), now_ms.saturating_add(5 * 60 * 1_000));
         self.blacklist_until_ms
             .insert(cause.to_string(), now_ms.saturating_add(30 * 60 * 1_000));
     }

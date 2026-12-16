@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   linux:
-    if: github.ref != 'refs/heads/windows'
+    if: github.ref != 'refs/heads/windows' && github.base_ref != 'windows'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
           cargo build --release --locked
 
   windows:
-    if: github.ref == 'refs/heads/windows'
+    if: github.ref == 'refs/heads/windows' || github.base_ref == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

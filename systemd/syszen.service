@@ -15,6 +15,24 @@ TimeoutStopSec=10s
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=syszen
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=-/tmp -%h/.cache -%h/.config -%h/.local/share/Trash -%h/.local/state/syszen -%h/.var/app -%t /sys/fs/cgroup
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+UMask=0077
 
 [Install]
 WantedBy=graphical-session.target
