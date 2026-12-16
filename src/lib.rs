@@ -12,4 +12,5 @@ pub mod render;
 pub mod state;
 pub mod stutter;
 pub mod sys;
+pub mod telemetry;
 pub mod webui;

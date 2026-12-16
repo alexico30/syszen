@@ -11,7 +11,7 @@ endif
 BIN_SYSZEN = target/release/syszen
 BIN_HELPER = target/release/syszen-helper
 
-.PHONY: all build test check install install-user install-system uninstall uninstall-user uninstall-system clean
+.PHONY: all build test check install install-user install-applet install-system uninstall uninstall-user uninstall-applet uninstall-system clean
 
 all: build
 
@@ -32,6 +32,14 @@ install-user: build
 	install -Dm644 systemd/syszen.service $(HOME)/.config/systemd/user/syszen.service
 	-systemctl --user daemon-reload
 	@echo "Installed user daemon. Enable with: systemctl --user enable --now syszen.service"
+
+install-applet:
+	install -Dm644 packaging/cinnamon/syszen@local/metadata.json $(HOME)/.local/share/cinnamon/applets/syszen@local/metadata.json
+	install -Dm644 packaging/cinnamon/syszen@local/applet.js $(HOME)/.local/share/cinnamon/applets/syszen@local/applet.js
+	@echo "Installed Cinnamon applet -> System Settings -> Applets -> syszen Live Telemetry"
+
+uninstall-applet:
+	rm -rf $(HOME)/.local/share/cinnamon/applets/syszen@local
 
 install-system:
 	@test -x "$(BIN_SYSZEN)" && test -x "$(BIN_HELPER)" || (echo "Run 'make build' as user first" && exit 1)

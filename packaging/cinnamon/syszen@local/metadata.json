@@ -1,0 +1,6 @@
+{
+  "uuid": "syszen@local",
+  "name": "syszen Live Telemetry",
+  "description": "Displays syszen mode (Desktop/Gaming/Build), Stutter DNA peak, and Responsiveness Risk from runtime telemetry.",
+  "max-instances": 1
+}

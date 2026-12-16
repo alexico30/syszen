@@ -15,7 +15,7 @@ use crate::sys::{
     now_monotonic_ns, poll_stdin_key, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
     set_timerslack_ns, use_color, RawTermGuard,
 };
-use crate::webui::{export_cockpit_html, serve_cockpit, stutter_state_path};
+use crate::webui::{export_cockpit_html, serve_cockpit, stutter_state_path, telemetry_state_path};
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -185,6 +185,22 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
             s.helper.watermark_scale_factor,
             s.helper.dma_latency_us,
             if s.helper.pp_profile.is_empty() { "-" } else { &s.helper.pp_profile },
+        );
+        let pstore = ProfileStore::load_default();
+        let (p_cells, p_sup, p_trust) = pstore.policy_stats(crate::sys::now_unix_secs());
+        let tel_raw = fs::read_to_string(telemetry_state_path()).unwrap_or_default();
+        let risk = find_u64(&tel_raw, "risk").unwrap_or(0);
+        let dom_sig = find_str(&tel_raw, "dominant").unwrap_or_else(|| "clean".into());
+        let fsrc = find_str(&tel_raw, "frame_source").unwrap_or_else(|| "unavailable".into());
+        let fps = find_f64(&tel_raw, "fps_avg").unwrap_or(0.0);
+        let fps1 = find_f64(&tel_raw, "fps_1pct_low").unwrap_or(0.0);
+        let frame_txt = if fsrc == "mangohud" {
+            format!("mangohud avg={fps:.0}fps 1%low={fps1:.0}fps")
+        } else {
+            "unavailable (MangoHud log inactive)".to_string()
+        };
+        println!(
+            "Telemetry: risk={risk}/100 ({dom_sig}) | FrameTime: {frame_txt} | PolicyMemory: {p_cells} cells ({p_trust} trusted, {p_sup} suppressed)"
         );
         if let Some(ref la) = s.last_action {
             println!(
@@ -913,6 +929,33 @@ pub fn cmd_history(json: bool) -> i32 {
 }
 
 pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
+    if target == Some("policy") || target.is_some_and(|t| t.starts_with("policy:")) {
+        let filter = target.and_then(|t| t.strip_prefix("policy:")).unwrap_or("");
+        let now_u = crate::sys::now_unix_secs();
+        let store = ProfileStore::load_default();
+        if json {
+            println!("{}", store.policy_json(now_u));
+            return 0;
+        }
+        let style = render::UiStyle::detect();
+        let cells = store.policy_cells_for(filter);
+        let mut lines = Vec::new();
+        if cells.is_empty() {
+            lines.push("No causal policy outcomes learned yet (triggers after closed-loop verify).".to_string());
+        } else {
+            for (app, c) in cells.iter().take(12) {
+                lines.push(format!(
+                    "{:<16} {:<20} {:<16} mean={:+5.1}% [LCB {:+.1}..{:+.1}] p={:.0}% W={:.1} lvl={} [{}]",
+                    app, c.cause, c.action, c.mean_reward, c.lcb(), c.ucb(),
+                    c.p_success() * 100.0, c.weight, c.escalation_level, c.state_label(now_u)
+                ));
+            }
+        }
+        for row in render::panel("Learned Causal Policy Memory", &lines, style.width.clamp(84, 118), style.color, style.unicode) {
+            println!("{row}");
+        }
+        return 0;
+    }
     if target == Some("live") {
         return match fs::read_to_string(stutter_state_path()) {
             Ok(raw) => render::print_live_stutter_explain(&raw, json),
