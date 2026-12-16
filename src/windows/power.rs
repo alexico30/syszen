@@ -87,10 +87,10 @@ impl ProcessTweaks {
             return Err(last_os_error());
         };
         let key = (pid, creation_100ns);
-        if !self.saved_priorities.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.saved_priorities.entry(key) {
             let cur = unsafe { GetPriorityClass(handle.as_raw()) };
             if cur != 0 {
-                self.saved_priorities.insert(key, cur);
+                e.insert(cur);
             }
         }
         if unsafe { SetPriorityClass(handle.as_raw(), priority_class) } == 0 {
@@ -141,10 +141,10 @@ impl ProcessTweaks {
         let Some(handle) = OwnedHandle::from_raw(raw) else {
             return Err(last_os_error());
         };
-        if unsafe { EmptyWorkingSet(handle.as_raw()) } == 0 {
-            if unsafe { SetProcessWorkingSetSizeEx(handle.as_raw(), -1, -1, 0) } == 0 {
-                return Err(last_os_error());
-            }
+        if unsafe { EmptyWorkingSet(handle.as_raw()) } == 0
+            && unsafe { SetProcessWorkingSetSizeEx(handle.as_raw(), -1, -1, 0) } == 0
+        {
+            return Err(last_os_error());
         }
         Ok(())
     }

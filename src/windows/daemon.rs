@@ -264,13 +264,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 let cooled_down = trim_cooldown
                     .get(&key)
                     .is_none_or(|&t| now_ms.saturating_sub(t) >= 60_000);
-                if idle_ms >= 60_000 && cooled_down {
-                    if ProcessTweaks::trim_working_set(p.pid).is_ok() {
-                        trim_cooldown.insert(key, now_ms);
-                        let trimmed = p.working_set_kb.saturating_mul(1024) / 4;
-                        cold_bytes_total = cold_bytes_total.saturating_add(trimmed);
-                        trimmed_events.push_back((now_ms, trimmed));
-                    }
+                if idle_ms >= 60_000
+                    && cooled_down
+                    && ProcessTweaks::trim_working_set(p.pid).is_ok()
+                {
+                    trim_cooldown.insert(key, now_ms);
+                    let trimmed = p.working_set_kb.saturating_mul(1024) / 4;
+                    cold_bytes_total = cold_bytes_total.saturating_add(trimmed);
+                    trimmed_events.push_back((now_ms, trimmed));
                 }
             }
         }
@@ -297,21 +298,23 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let cold_5m: u64 = trimmed_events.iter().map(|(_, b)| *b).sum();
 
         seq = seq.saturating_add(1);
-        let mut snap = StateSnapshot::default();
-        snap.seq = seq;
-        snap.pid = self_pid as i32;
-        snap.ts_mono_ms = now_ms;
-        snap.ts_wall_s = now_unix_secs();
-        snap.mode = if gaming_mode { "gaming" } else { "desktop" }.to_string();
-        snap.mode_since_mono_ms = mode_since_ms;
-        snap.tick_ms = if gaming_mode || avail_mb < eff.low_mem_cold_mb {
-            cfg.active_poll_ms
-        } else {
-            cfg.idle_poll_ms
+        let mut snap = StateSnapshot {
+            seq,
+            pid: self_pid as i32,
+            ts_mono_ms: now_ms,
+            ts_wall_s: now_unix_secs(),
+            mode: if gaming_mode { "gaming" } else { "desktop" }.to_string(),
+            mode_since_mono_ms: mode_since_ms,
+            tick_ms: if gaming_mode || avail_mb < eff.low_mem_cold_mb {
+                cfg.active_poll_ms
+            } else {
+                cfg.idle_poll_ms
+            },
+            mem_total_kb: m.mem.total_phys_bytes / 1024,
+            mem_available_kb: m.mem.avail_phys_bytes / 1024,
+            learned_profiles: profiles.len(),
+            ..StateSnapshot::default()
         };
-        snap.mem_total_kb = m.mem.total_phys_bytes / 1024;
-        snap.mem_available_kb = m.mem.avail_phys_bytes / 1024;
-        snap.learned_profiles = profiles.len();
         snap.advised.cold_bytes_total = cold_bytes_total;
         snap.advised.cold_bytes_5m = cold_5m;
         snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_guard.is_some());
