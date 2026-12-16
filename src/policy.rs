@@ -13,8 +13,8 @@ use crate::state::{
     StateSnapshot, ThermalSnapshot, ZramSnapshot,
 };
 use crate::stutter::{
-    read_target_schedstat_ns, read_vmstat_stutter_raw, StutterActionKind, StutterIncident,
-    StutterSample, StutterShares, StutterTracker, CAUSES,
+    read_target_schedstat_ns, StutterActionKind, StutterIncident, StutterSample, StutterShares,
+    StutterTracker, CAUSES,
 };
 use crate::sys::{
     current_pid, current_uid, disk_free_bytes, fadvise_willneed_path, ioprio_set_tid,
@@ -361,8 +361,13 @@ impl PolicyEngine {
         } else {
             (0, 0)
         };
-        let (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty) =
-            read_vmstat_stutter_raw();
+        let (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty) = (
+            metrics.vmstat.allocstall,
+            metrics.vmstat.pgsteal_direct,
+            metrics.vmstat.pgscan_direct,
+            metrics.vmstat.nr_writeback,
+            metrics.vmstat.nr_dirty,
+        );
         let gpu = metrics
             .gpus
             .iter()

@@ -608,15 +608,16 @@ impl ProfileStore {
     }
 
     pub fn policy_json(&self, now_unix: u64) -> String {
+        use std::fmt::Write;
         let (total, sup, tr) = self.policy_stats(now_unix);
-        let mut out = format!(r#"{{"cells":{total},"suppressed":{sup},"trusted":{tr},"items":["#);
-        let mut first = true;
-        for (app, cell) in self.policy_cells_for("") {
-            if !first {
+        let mut out = String::with_capacity(64 + total * 160);
+        let _ = write!(out, r#"{{"cells":{total},"suppressed":{sup},"trusted":{tr},"items":["#);
+        for (i, (app, cell)) in self.policy_cells_for("").into_iter().enumerate() {
+            if i > 0 {
                 out.push(',');
             }
-            first = false;
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 r#"{{"app":"{}","cause":"{}","action":"{}","weight":{:.2},"mean":{:.1},"shrunk":{:.1},"lcb":{:.1},"ucb":{:.1},"p_ok":{:.2},"level":{},"state":"{}","failures":{}}}"#,
                 app,
                 cell.cause,
@@ -630,7 +631,7 @@ impl ProfileStore {
                 cell.escalation_level,
                 cell.state_label(now_unix),
                 cell.decisive_failures
-            ));
+            );
         }
         out.push_str("]}");
         out

@@ -1,5 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PsiStats {
@@ -37,6 +39,9 @@ pub struct VmStat {
     pub workingset_refault_file: u64,
     pub pgscan_direct: u64,
     pub pgsteal_direct: u64,
+    pub allocstall: u64,
+    pub nr_writeback: u64,
+    pub nr_dirty: u64,
     pub oom_kill: u64,
 }
 
@@ -237,9 +242,16 @@ fn find_hwmon_dir(dev_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn collect_meminfo() -> MemInfo {
+fn read_str_into<'a>(path: impl AsRef<Path>, buf: &'a mut String) -> Option<&'a str> {
+    buf.clear();
+    let mut f = File::open(path).ok()?;
+    f.read_to_string(buf).ok()?;
+    Some(buf.as_str())
+}
+
+fn collect_meminfo(scratch: &mut String) -> MemInfo {
     let mut m = MemInfo::default();
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else { return m; };
+    let Some(text) = read_str_into("/proc/meminfo", scratch) else { return m; };
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let Some(k) = it.next() else { continue; };
@@ -262,9 +274,9 @@ fn collect_meminfo() -> MemInfo {
     m
 }
 
-fn collect_vmstat() -> VmStat {
+fn collect_vmstat(scratch: &mut String) -> VmStat {
     let mut v = VmStat::default();
-    let Ok(text) = fs::read_to_string("/proc/vmstat") else { return v; };
+    let Some(text) = read_str_into("/proc/vmstat", scratch) else { return v; };
     for line in text.lines() {
         let Some((k, val_s)) = line.split_once(' ') else { continue; };
         let Ok(val) = val_s.trim().parse::<u64>() else { continue; };
@@ -274,64 +286,58 @@ fn collect_vmstat() -> VmStat {
             "pswpout" => v.pswpout = val,
             "workingset_refault_anon" => v.workingset_refault_anon = val,
             "workingset_refault_file" => v.workingset_refault_file = val,
-            "pgscan_direct" => v.pgscan_direct = val,
-            "pgsteal_direct" => v.pgsteal_direct = val,
             "oom_kill" => v.oom_kill = val,
+            "nr_writeback" => v.nr_writeback = val,
+            "nr_dirty" => v.nr_dirty = val,
+            _ if k.starts_with("allocstall") => v.allocstall = v.allocstall.saturating_add(val),
+            _ if k.starts_with("pgsteal_direct") => v.pgsteal_direct = v.pgsteal_direct.saturating_add(val),
+            _ if k.starts_with("pgscan_direct") => v.pgscan_direct = v.pgscan_direct.saturating_add(val),
             _ => {}
         }
     }
     v
 }
 
-fn collect_zram() -> ZramInfo {
+fn collect_zram(scratch: &mut String) -> ZramInfo {
     let mut z = ZramInfo::default();
     let base = Path::new("/sys/block/zram0");
     if !base.exists() {
         return z;
     }
     z.present = true;
-    if let Some(mm) = read_trim(base.join("mm_stat")) {
-        let nums: Vec<u64> = mm.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        if nums.len() >= 3 {
-            z.orig_data_size = nums[0];
-            z.compr_data_size = nums[1];
-            z.mem_used_total = nums[2];
+    if let Some(mm) = read_str_into(base.join("mm_stat"), scratch) {
+        let mut it = mm.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
+        if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
+            z.orig_data_size = a;
+            z.compr_data_size = b;
+            z.mem_used_total = c;
         }
-        if nums.len() >= 5 {
-            z.mem_used_max = nums[4];
-        }
-        if nums.len() >= 6 {
-            z.same_pages = nums[5];
-        }
-        if nums.len() >= 7 {
-            z.pages_compacted = nums[6];
-        }
-        if nums.len() >= 8 {
-            z.huge_pages = nums[7];
-        }
-        if nums.len() >= 9 {
-            z.huge_pages_since = nums[8];
+        let _d = it.next();
+        if let Some(v) = it.next() { z.mem_used_max = v; }
+        if let Some(v) = it.next() { z.same_pages = v; }
+        if let Some(v) = it.next() { z.pages_compacted = v; }
+        if let Some(v) = it.next() { z.huge_pages = v; }
+        if let Some(v) = it.next() { z.huge_pages_since = v; }
+    }
+    if let Some(io_s) = read_str_into(base.join("io_stat"), scratch) {
+        let mut it = io_s.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
+        if let (Some(a), Some(b)) = (it.next(), it.next()) {
+            z.failed_reads = a;
+            z.failed_writes = b;
         }
     }
-    if let Some(io_s) = read_trim(base.join("io_stat")) {
-        let nums: Vec<u64> = io_s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        if nums.len() >= 2 {
-            z.failed_reads = nums[0];
-            z.failed_writes = nums[1];
-        }
+    if let Some(alg) = read_str_into(base.join("comp_algorithm"), scratch) {
+        z.comp_algorithm = parse_bracketed(alg);
     }
-    if let Some(alg) = read_trim(base.join("comp_algorithm")) {
-        z.comp_algorithm = parse_bracketed(&alg);
-    }
-    if let Some(ralg) = read_trim(base.join("recomp_algorithm")) {
-        z.recomp_algorithm = parse_bracketed(&ralg);
+    if let Some(ralg) = read_str_into(base.join("recomp_algorithm"), scratch) {
+        z.recomp_algorithm = parse_bracketed(ralg);
     }
     z
 }
 
-fn collect_swaps() -> Vec<SwapTier> {
+fn collect_swaps(scratch: &mut String) -> Vec<SwapTier> {
     let mut out = Vec::new();
-    let Ok(text) = fs::read_to_string("/proc/swaps") else { return out; };
+    let Some(text) = read_str_into("/proc/swaps", scratch) else { return out; };
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 5 {
@@ -350,71 +356,116 @@ fn collect_swaps() -> Vec<SwapTier> {
     out
 }
 
+fn cached_cpu_model() -> &'static str {
+    static MODEL: OnceLock<String> = OnceLock::new();
+    MODEL.get_or_init(|| {
+        if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+            for line in cpuinfo.lines() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, v)) = rest.split_once(':') {
+                        return v.trim().to_string();
+                    }
+                }
+            }
+        }
+        String::new()
+    })
+}
+
+fn cached_cpu_temp_path() -> Option<&'static PathBuf> {
+    static SENSOR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SENSOR
+        .get_or_init(|| {
+            const SENSOR_PRIORITY: [&str; 5] = [
+                "k10temp",
+                "zenpower",
+                "coretemp",
+                "cpu_thermal",
+                "acpitz",
+            ];
+            let mut best: Option<(usize, PathBuf)> = None;
+            let rd = fs::read_dir("/sys/class/hwmon").ok()?;
+            for entry in rd.flatten() {
+                let Some(name) = read_trim(entry.path().join("name")) else {
+                    continue;
+                };
+                let Some(rank) = SENSOR_PRIORITY.iter().position(|&s| s == name) else {
+                    continue;
+                };
+                if let Some(input) = (1..=4)
+                    .map(|idx| entry.path().join(format!("temp{idx}_input")))
+                    .find(|p| p.exists())
+                {
+                    if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                        best = Some((rank, input));
+                    }
+                }
+            }
+            best.map(|(_, p)| p)
+        })
+        .as_ref()
+}
+
 fn collect_cpu_info() -> (String, Option<f64>) {
-    let mut model = String::new();
-    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
-        for line in cpuinfo.lines() {
-            if let Some(rest) = line.strip_prefix("model name") {
-                if let Some((_, v)) = rest.split_once(':') {
-                    model = v.trim().to_string();
-                    break;
-                }
-            }
-        }
-    }
-    const SENSOR_PRIORITY: [&str; 5] = [
-        "k10temp",
-        "zenpower",
-        "coretemp",
-        "cpu_thermal",
-        "acpitz",
-    ];
-    let mut best: Option<(usize, f64)> = None;
-    if let Ok(rd) = fs::read_dir("/sys/class/hwmon") {
-        for entry in rd.flatten() {
-            let Some(name) = read_trim(entry.path().join("name")) else {
+    let model = cached_cpu_model().to_string();
+    let temp = cached_cpu_temp_path()
+        .and_then(read_u64)
+        .map(|mc| mc as f64 / 1000.0);
+    (model, temp)
+}
+
+struct CachedGpu {
+    card: String,
+    model: String,
+    dev_dir: PathBuf,
+    hwmon_dir: Option<PathBuf>,
+    vram_total_b: u64,
+}
+
+fn cached_gpus() -> &'static [CachedGpu] {
+    static GPUS: OnceLock<Vec<CachedGpu>> = OnceLock::new();
+    GPUS.get_or_init(|| {
+        let mut out = Vec::new();
+        for idx in 0..8u32 {
+            let card = format!("card{idx}");
+            let dev_dir = PathBuf::from(format!("/sys/class/drm/{card}/device"));
+            if !dev_dir.exists() {
                 continue;
-            };
-            let Some(rank) = SENSOR_PRIORITY.iter().position(|&s| s == name) else {
-                continue;
-            };
-            let temp = (1..=4)
-                .find_map(|idx| read_u64(entry.path().join(format!("temp{idx}_input"))))
-                .map(|mc| mc as f64 / 1000.0);
-            if let Some(t) = temp {
-                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
-                    best = Some((rank, t));
-                }
             }
+            let vendor = read_u64(dev_dir.join("vendor")).unwrap_or(0);
+            let device = read_u64(dev_dir.join("device")).unwrap_or(0);
+            let hwmon_dir = find_hwmon_dir(&dev_dir);
+            let vram_total_b = read_u64(dev_dir.join("mem_info_vram_total")).unwrap_or(0);
+            out.push(CachedGpu {
+                card,
+                model: format!("{vendor:04x}:{device:04x}"),
+                dev_dir,
+                hwmon_dir,
+                vram_total_b,
+            });
         }
-    }
-    (model, best.map(|(_, t)| t))
+        out
+    })
 }
 
 fn collect_gpus() -> Vec<GpuInfo> {
-    let mut out = Vec::new();
-    for idx in 0..8u32 {
-        let card = format!("card{idx}");
-        let dev = PathBuf::from(format!("/sys/class/drm/{card}/device"));
-        if !dev.exists() {
-            continue;
-        }
-        let vendor = read_u64(dev.join("vendor")).unwrap_or(0);
-        let device = read_u64(dev.join("device")).unwrap_or(0);
+    let mut out = Vec::with_capacity(2);
+    for meta in cached_gpus() {
+        let dev = &meta.dev_dir;
         let mut g = GpuInfo {
-            card,
-            model: format!("{vendor:04x}:{device:04x}"),
+            card: meta.card.clone(),
+            model: meta.model.clone(),
             gpu_busy_pct: read_u64(dev.join("gpu_busy_percent")).map(|v| v as i32).unwrap_or(-1),
             sclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_sclk")),
             mclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_mclk")),
             vram_used_b: read_u64(dev.join("mem_info_vram_used")).unwrap_or(0),
-            vram_total_b: read_u64(dev.join("mem_info_vram_total")).unwrap_or(0),
+            vram_total_b: meta.vram_total_b,
             gtt_used_b: read_u64(dev.join("mem_info_gtt_used")).unwrap_or(0),
             dpm_level: read_trim(dev.join("power_dpm_force_performance_level")).unwrap_or_default(),
             power_profile: parse_active_power_profile(&dev.join("pp_power_profile_mode")),
             ..GpuInfo::default()
         };
-        if let Some(hwmon) = find_hwmon_dir(&dev) {
+        if let Some(ref hwmon) = meta.hwmon_dir {
             g.temp_edge_c = read_u64(hwmon.join("temp1_input")).unwrap_or(0) as f64 / 1000.0;
             g.temp_junc_c = read_u64(hwmon.join("temp2_input")).unwrap_or(0) as f64 / 1000.0;
             g.fan_rpm = read_u64(hwmon.join("fan1_input")).unwrap_or(0) as u32;
@@ -426,38 +477,74 @@ fn collect_gpus() -> Vec<GpuInfo> {
     out
 }
 
-fn collect_nvmes() -> Vec<NvmeInfo> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/block") else { return out; };
-    let diskstats = fs::read_to_string("/proc/diskstats").unwrap_or_default();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("nvme") {
-            continue;
+struct CachedNvme {
+    name: String,
+    base: PathBuf,
+    model: String,
+    temp_path: Option<PathBuf>,
+}
+
+fn cached_nvmes() -> &'static [CachedNvme] {
+    static NVMES: OnceLock<Vec<CachedNvme>> = OnceLock::new();
+    NVMES.get_or_init(|| {
+        let mut out = Vec::new();
+        let Ok(rd) = fs::read_dir("/sys/block") else { return out; };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("nvme") {
+                continue;
+            }
+            let base = entry.path();
+            let model = read_trim(base.join("device/model")).unwrap_or_default();
+            let temp_path = find_hwmon_dir(&base.join("device")).map(|hw| hw.join("temp1_input"));
+            out.push(CachedNvme { name, base, model, temp_path });
         }
-        let base = entry.path();
-        let model = read_trim(base.join("device/model")).unwrap_or_default();
-        let scheduler = read_trim(base.join("queue/scheduler"))
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    })
+}
+
+fn collect_nvmes(scratch: &mut String) -> Vec<NvmeInfo> {
+    let devs = cached_nvmes();
+    if devs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(devs.len());
+    let diskstats = read_str_into("/proc/diskstats", scratch).unwrap_or("");
+    for meta in devs {
+        let scheduler = read_trim(meta.base.join("queue/scheduler"))
             .map(|s| parse_bracketed(&s))
             .unwrap_or_default();
-        let temp_c = find_hwmon_dir(&base.join("device"))
-            .and_then(|hw| read_u64(hw.join("temp1_input")))
+        let temp_c = meta
+            .temp_path
+            .as_ref()
+            .and_then(read_u64)
             .map(|mc| mc as f64 / 1000.0);
         let mut read_bytes = 0;
         let mut write_bytes = 0;
         let mut io_ticks_ms = 0;
         for line in diskstats.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 13 && cols[2] == name {
-                read_bytes = cols[5].parse::<u64>().unwrap_or(0) * 512;
-                write_bytes = cols[9].parse::<u64>().unwrap_or(0) * 512;
-                io_ticks_ms = cols[12].parse::<u64>().unwrap_or(0);
+            let mut cols = line.split_ascii_whitespace();
+            let _maj = cols.next();
+            let _min = cols.next();
+            if cols.next() == Some(meta.name.as_str()) {
+                // diskstats cols after name: [3]=rd_ios, [4]=rd_merges, [5]=rd_sectors ... [9]=wr_sectors ... [12]=io_ticks
+                let _c3 = cols.next();
+                let _c4 = cols.next();
+                read_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
+                let _c6 = cols.next();
+                let _c7 = cols.next();
+                let _c8 = cols.next();
+                write_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
+                let _c10 = cols.next();
+                let _c11 = cols.next();
+                io_ticks_ms = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 break;
             }
         }
         out.push(NvmeInfo {
-            name,
-            model,
+            name: meta.name.clone(),
+            model: meta.model.clone(),
             scheduler,
             io_ticks_ms,
             read_bytes,
@@ -465,12 +552,25 @@ fn collect_nvmes() -> Vec<NvmeInfo> {
             temp_c,
         });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
+fn cached_c3_latency_path() -> Option<&'static PathBuf> {
+    static C3: OnceLock<Option<PathBuf>> = OnceLock::new();
+    C3.get_or_init(|| {
+        for st in 0..8 {
+            let p = PathBuf::from(format!("/sys/devices/system/cpu/cpu0/cpuidle/state{st}"));
+            if read_trim(p.join("name")).as_deref() == Some("C3") {
+                return Some(p.join("latency"));
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
 fn collect_sched() -> SchedInfo {
-    let mut s = SchedInfo {
+    SchedInfo {
         sched_ext_state: read_trim("/sys/kernel/sched_ext/state").unwrap_or_else(|| "unavailable".into()),
         sched_ext_ops: read_trim("/sys/kernel/sched_ext/root/ops").unwrap_or_default(),
         cpufreq_driver: read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver").unwrap_or_default(),
@@ -482,16 +582,8 @@ fn collect_sched() -> SchedInfo {
             .map(|t| parse_bracketed(&t))
             .unwrap_or_default(),
         watermark_scale_factor: read_u64("/proc/sys/vm/watermark_scale_factor"),
-        c3_latency_us: None,
-    };
-    for st in 0..8 {
-        let p = format!("/sys/devices/system/cpu/cpu0/cpuidle/state{st}");
-        if read_trim(format!("{p}/name")).as_deref() == Some("C3") {
-            s.c3_latency_us = read_u64(format!("{p}/latency"));
-            break;
-        }
+        c3_latency_us: cached_c3_latency_path().and_then(read_u64),
     }
-    s
 }
 
 fn collect_power_supply() -> PowerSupplyInfo {
@@ -527,28 +619,29 @@ fn collect_power_supply() -> PowerSupplyInfo {
 }
 
 pub fn collect_metrics() -> SystemMetrics {
+    let mut scratch = String::with_capacity(4096);
     let (cpu_model, k10temp_c) = collect_cpu_info();
     SystemMetrics {
         cpu_model,
         k10temp_c,
-        psi_cpu: fs::read_to_string("/proc/pressure/cpu")
-            .map(|s| parse_psi_str(&s))
+        psi_cpu: read_str_into("/proc/pressure/cpu", &mut scratch)
+            .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_mem: fs::read_to_string("/proc/pressure/memory")
-            .map(|s| parse_psi_str(&s))
+        psi_mem: read_str_into("/proc/pressure/memory", &mut scratch)
+            .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_io: fs::read_to_string("/proc/pressure/io")
-            .map(|s| parse_psi_str(&s))
+        psi_io: read_str_into("/proc/pressure/io", &mut scratch)
+            .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_irq: fs::read_to_string("/proc/pressure/irq")
-            .map(|s| parse_psi_str(&s))
+        psi_irq: read_str_into("/proc/pressure/irq", &mut scratch)
+            .map(parse_psi_str)
             .unwrap_or_default(),
-        mem: collect_meminfo(),
-        vmstat: collect_vmstat(),
-        zram: collect_zram(),
-        swaps: collect_swaps(),
+        mem: collect_meminfo(&mut scratch),
+        vmstat: collect_vmstat(&mut scratch),
+        zram: collect_zram(&mut scratch),
+        swaps: collect_swaps(&mut scratch),
         gpus: collect_gpus(),
-        nvmes: collect_nvmes(),
+        nvmes: collect_nvmes(&mut scratch),
         sched: collect_sched(),
         power: collect_power_supply(),
     }

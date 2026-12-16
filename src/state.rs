@@ -245,8 +245,10 @@ impl StateSnapshot {
     }
 
     pub fn to_json(&self) -> String {
+        use std::fmt::Write;
         let mut out = String::with_capacity(2048);
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             concat!(
                 "{{\"v\":{},\"seq\":{},\"pid\":{},\"ts_mono_ms\":{},\"ts_wall_s\":{},",
                 "\"mode\":\"{}\",\"mode_since_mono_ms\":{},\"tick_ms\":{},",
@@ -310,16 +312,17 @@ impl StateSnapshot {
             self.thermal.gpu_junc_c_x10,
             self.thermal.cpu_temp_c_x10,
             self.thermal.throttled,
-        ));
+        );
         if let Some(ref la) = self.last_action {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "\"last_action\":{{\"ts_mono_ms\":{},\"kind\":\"{}\",\"target\":\"{}\",\"bytes\":{},\"result\":\"{}\"}},",
                 la.ts_mono_ms,
                 json_esc(&la.kind),
                 json_esc(&la.target),
                 la.bytes,
                 json_esc(&la.result),
-            ));
+            );
         } else {
             out.push_str("\"last_action\":null,");
         }
@@ -328,7 +331,8 @@ impl StateSnapshot {
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{{\"unit\":\"{}\",\"kind\":\"{}\",\"memory_current_kb\":{},\"memory_low_kb\":{},\"memory_high_kb\":{},\"cpu_weight\":{},\"uclamp_min_x1000\":{},\"io_weight\":{},\"boosted\":{},\"clamped\":{}}}",
                 json_esc(&sc.unit),
                 json_esc(&sc.kind),
@@ -340,7 +344,7 @@ impl StateSnapshot {
                 sc.io_weight,
                 sc.boosted,
                 sc.clamped,
-            ));
+            );
         }
         out.push_str("]}\n");
         out
