@@ -1,4 +1,4 @@
-use crate::cgroup::{CgroupManager, ClampSource, ScopeCounters, ScopeRole};
+use crate::cgroup::{CgroupManager, ClampSource, IoLimits, ScopeCounters, ScopeRole};
 use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem};
 use crate::config::Config;
 use crate::metrics::SystemMetrics;
@@ -38,6 +38,13 @@ const ROLE_APPLY_MS: u64 = 5_000;
 const SCOPE_COUNTER_REFRESH_MS: u64 = 10_000;
 const IOPRIO_REFRESH_MS: u64 = 60_000;
 const STUTTER_CLAMP_TTL_MS: u64 = 45_000;
+const IO_GOVERNOR_ESCALATE_MS: u64 = 2_000;
+const IO_GOVERNOR_DEESCALATE_MS: u64 = 10_000;
+const IO_GOVERNOR_RETRY_MS: u64 = 5_000;
+const IO_DEVICES_REFRESH_MS: u64 = 30_000;
+const IO_RESUME_STEP_MS: u64 = 2_000;
+const IO_FREEZE_MAX_MS: u64 = 30_000;
+const IO_THAW_MIN_MS: u64 = 5_000;
 const LEVEL1_MS: u64 = 60_000;
 const LEVEL2_MS: u64 = 30_000;
 const LEVEL3_MS: u64 = 45_000;
@@ -165,6 +172,19 @@ struct ScopeCounterState {
     last_delta_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IoGovernorApplied {
+    role: Role,
+    deferrable: bool,
+    tier: u8,
+    phase: WorkloadPhase,
+    phase_since_ms: u64,
+    devices_hash: u64,
+    frozen: bool,
+    ok: bool,
+    next_retry_ms: u64,
+}
+
 pub struct PolicyEngine {
     cfg: Config,
     mode: Mode,
@@ -209,6 +229,19 @@ pub struct PolicyEngine {
     telemetry_ring: VecDeque<(u64, u64, u64, u64, u64)>,
     last_action: Option<LastActionSnapshot>,
     active_roles: Vec<(String, Role)>,
+    deferrable_scopes: HashSet<String>,
+    io_shield_active: bool,
+    io_governor_tier: u8,
+    io_governor_hot_since_ms: Option<u64>,
+    io_governor_cool_since_ms: Option<u64>,
+    io_governor_last_change_ms: u64,
+    io_prev_psi: Option<(u64, u64, u64)>,
+    io_devices: Vec<String>,
+    io_devices_refreshed_ms: Option<u64>,
+    io_governor_applied: HashMap<String, IoGovernorApplied>,
+    io_frozen_scopes: HashSet<String>,
+    io_resume_queue: VecDeque<String>,
+    io_resume_next_ms: u64,
     scope_counters: HashMap<String, ScopeCounterState>,
     stutter_clamp_expiry: HashMap<String, (bool, u64)>,
     ioprio_applied_ms: HashMap<(i32, u64), u64>,
@@ -298,6 +331,19 @@ impl PolicyEngine {
             telemetry_ring: VecDeque::new(),
             last_action: None,
             active_roles: Vec::new(),
+            deferrable_scopes: HashSet::new(),
+            io_shield_active: false,
+            io_governor_tier: 0,
+            io_governor_hot_since_ms: None,
+            io_governor_cool_since_ms: None,
+            io_governor_last_change_ms: 0,
+            io_prev_psi: None,
+            io_devices: Vec::new(),
+            io_devices_refreshed_ms: None,
+            io_governor_applied: HashMap::new(),
+            io_frozen_scopes: HashSet::new(),
+            io_resume_queue: VecDeque::new(),
+            io_resume_next_ms: 0,
             scope_counters: HashMap::new(),
             stutter_clamp_expiry: HashMap::new(),
             ioprio_applied_ms: HashMap::new(),
@@ -365,16 +411,40 @@ impl PolicyEngine {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
         self.cfg = cfg;
+        // A reload may change whitelists or freeze policy: reclassify on
+        // the next tick instead of waiting out the role-apply throttle,
+        // and drop PSI anchors so a stale delta cannot escalate.
+        self.last_role_apply_ms = None;
+        self.io_prev_psi = None;
+        self.io_governor_hot_since_ms = None;
+        self.io_governor_cool_since_ms = None;
         if self.cfg.dry_run && !was_dry_run {
             self.stutter.bump_epoch();
             self.cgroup_mgr.restore_all();
             self.active_roles.clear();
+            self.deferrable_scopes.clear();
+            self.reset_io_governor();
             self.scope_counters.clear();
             self.stutter_clamp_expiry.clear();
-            self.last_role_apply_ms = None;
         } else if !freeze_enabled && !self.cfg.dry_run {
             self.cgroup_mgr.clear_source(ClampSource::Freeze);
+            self.io_frozen_scopes.clear();
+            self.io_governor_tier = self.io_governor_tier.min(2);
         }
+    }
+
+    fn reset_io_governor(&mut self) {
+        self.io_shield_active = false;
+        self.io_governor_tier = 0;
+        self.io_governor_hot_since_ms = None;
+        self.io_governor_cool_since_ms = None;
+        self.io_prev_psi = None;
+        self.io_devices.clear();
+        self.io_devices_refreshed_ms = None;
+        self.io_governor_applied.clear();
+        self.io_frozen_scopes.clear();
+        self.io_resume_queue.clear();
+        self.io_resume_next_ms = 0;
     }
 
     fn role_for(&self, proc_entry: &ProcEntry) -> Role {
@@ -386,6 +456,9 @@ impl PolicyEngine {
         if self.mode != Mode::Desktop
             || self.gaming_candidate_since.is_some()
             || self.gaming_absent_since.is_some()
+            || self.io_governor_tier > 0
+            || !self.io_frozen_scopes.is_empty()
+            || !self.io_resume_queue.is_empty()
             || self.last_avail_mb < eff.low_mem_cold_mb
         {
             self.cfg.active_poll_ms.max(50)
@@ -446,6 +519,7 @@ impl PolicyEngine {
         }
 
         self.update_workload_phase(now_ms, metrics, &owned);
+        self.update_io_governor(now_ms, metrics);
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
         self.apply_oom_scores(now_ms, &owned);
 
@@ -1398,6 +1472,7 @@ impl PolicyEngine {
         force: bool,
     ) {
         if self.cfg.dry_run {
+            self.deferrable_scopes.clear();
             return;
         }
         if !force {
@@ -1410,17 +1485,24 @@ impl PolicyEngine {
         self.last_role_apply_ms = Some(now_ms);
         self.ioprio_applied_ms
             .retain(|_, applied_ms| now_ms.saturating_sub(*applied_ms) < 600_000);
-        let mut by_cgroup: HashMap<String, Role> = HashMap::new();
+        let mut by_cgroup: HashMap<String, (Role, bool)> = HashMap::new();
         for proc_entry in procs {
             if proc_entry.cgroup.is_empty() {
                 continue;
             }
             let role = self.role_for(proc_entry);
-            let replace = by_cgroup
-                .get(&proc_entry.cgroup)
-                .is_none_or(|old| role.priority() > old.priority());
-            if replace {
-                by_cgroup.insert(proc_entry.cgroup.clone(), role);
+            let deferrable = matches!(role, Role::Background | Role::Indexer)
+                && is_deferrable_process(proc_entry, &self.cfg);
+            match by_cgroup.get_mut(&proc_entry.cgroup) {
+                Some((old_role, all_deferrable)) => {
+                    if role.priority() > old_role.priority() {
+                        *old_role = role;
+                    }
+                    *all_deferrable &= deferrable;
+                }
+                None => {
+                    by_cgroup.insert(proc_entry.cgroup.clone(), (role, deferrable));
+                }
             }
             if role == Role::Indexer {
                 let key = (proc_entry.pid, proc_entry.starttime);
@@ -1439,24 +1521,28 @@ impl PolicyEngine {
             match by_cgroup.get(&cgroup) {
                 None => {
                     let _ = self.cgroup_mgr.restore_dir(&cgroup);
+                    self.deferrable_scopes.remove(&cgroup);
                     self.scope_counters.remove(&cgroup);
                     self.stutter_clamp_expiry.remove(&cgroup);
                 }
-                Some(role) if *role != old_role => {
+                Some((role, _)) if *role != old_role => {
                     let _ = self.cgroup_mgr.clear_overlays(&cgroup);
+                    self.deferrable_scopes.remove(&cgroup);
                     self.scope_counters.remove(&cgroup);
                     self.stutter_clamp_expiry.remove(&cgroup);
                 }
                 _ => {}
             }
         }
-        self.scope_counters
-            .retain(|cgroup, _| by_cgroup.get(cgroup) == Some(&Role::Background));
+        self.scope_counters.retain(|cgroup, _| {
+            by_cgroup.get(cgroup).map(|(role, _)| role) == Some(&Role::Background)
+        });
         let total_ram_bytes = metrics.mem.total_kb.saturating_mul(1024);
         let gaming_active = self.mode == Mode::Gaming;
         let allow_freeze = self.cfg.enable_cgroup_freeze && gaming_active;
         let mut active: Vec<(String, Role)> = Vec::with_capacity(by_cgroup.len());
-        for (cgroup, role) in by_cgroup {
+        let mut deferrable_scopes = HashSet::new();
+        for (cgroup, (role, all_deferrable)) in by_cgroup {
             let game_low = if role == Role::Game {
                 let key = normalize_app_key(&cgroup);
                 self.profiles
@@ -1468,12 +1554,17 @@ impl PolicyEngine {
                 &cgroup,
                 role.scope(),
                 gaming_active,
-                allow_freeze,
+                // Deferrable indexers are frozen by the governor's duty
+                // cycle instead of the role base, so thaw windows exist.
+                allow_freeze && !(role == Role::Indexer && all_deferrable),
                 total_ram_bytes,
                 game_low,
                 self.thermal_throttled,
             );
             if applied.is_ok() {
+                if all_deferrable && matches!(role, Role::Background | Role::Indexer) {
+                    deferrable_scopes.insert(cgroup.clone());
+                }
                 if role == Role::Background {
                     let due = self.scope_counters.get(&cgroup).is_none_or(|state| {
                         now_ms.saturating_sub(state.prev_ms) >= SCOPE_COUNTER_REFRESH_MS
@@ -1495,6 +1586,272 @@ impl PolicyEngine {
             }
         }
         self.active_roles = active;
+        // Losing deferrable unanimity at the same role must release the
+        // governor's clamps immediately; other overlay owners stay.
+        let lost: Vec<String> = self
+            .deferrable_scopes
+            .difference(&deferrable_scopes)
+            .cloned()
+            .collect();
+        self.deferrable_scopes = deferrable_scopes;
+        for cgroup in lost {
+            let _ = self
+                .cgroup_mgr
+                .clear_source_scope(&cgroup, ClampSource::Deferrable);
+            let _ = self
+                .cgroup_mgr
+                .clear_source_scope(&cgroup, ClampSource::Freeze);
+            self.io_frozen_scopes.remove(&cgroup);
+            self.io_governor_applied.remove(&cgroup);
+            self.io_resume_queue.retain(|queued| queued != &cgroup);
+        }
+    }
+
+    /// Foreground I/O Latency Shield + Deferrable Work Governor +
+    /// Graduated Freeze/Thaw. One contour: global IO PSI delta decides
+    /// the tier, per-scope overlays apply it, hysteresis de-escalates,
+    /// and leaving the shield thaws at once but resumes deferrable
+    /// scopes one at a time against a thundering herd.
+    fn update_io_governor(&mut self, now_ms: u64, metrics: &SystemMetrics) {
+        if self.cfg.dry_run {
+            self.reset_io_governor();
+            return;
+        }
+        let shield = self.mode == Mode::Gaming
+            && matches!(
+                self.workload_phase,
+                WorkloadPhase::Gameplay | WorkloadPhase::Loading
+            );
+        if !shield {
+            if self.io_shield_active {
+                self.cgroup_mgr.clear_io_latency_source(ClampSource::Phase);
+                self.cgroup_mgr.clear_source(ClampSource::Freeze);
+                self.io_frozen_scopes.clear();
+                let mut queue: Vec<String> = self.deferrable_scopes.iter().cloned().collect();
+                queue.sort();
+                self.io_resume_queue = queue.into();
+                self.io_resume_next_ms = now_ms;
+                self.io_shield_active = false;
+                self.io_governor_tier = 0;
+                self.io_governor_hot_since_ms = None;
+                self.io_governor_cool_since_ms = None;
+                self.io_prev_psi = None;
+                self.io_governor_applied.clear();
+            }
+            self.io_resume_queue
+                .retain(|cgroup| self.deferrable_scopes.contains(cgroup));
+            if now_ms >= self.io_resume_next_ms {
+                if let Some(cgroup) = self.io_resume_queue.pop_front() {
+                    let _ = self
+                        .cgroup_mgr
+                        .clear_source_scope(&cgroup, ClampSource::Deferrable);
+                    self.io_resume_next_ms = now_ms.saturating_add(IO_RESUME_STEP_MS);
+                }
+            }
+            return;
+        }
+        if !self.io_shield_active {
+            self.io_shield_active = true;
+            self.io_resume_queue.clear();
+            self.io_governor_tier = 0;
+            self.io_governor_hot_since_ms = None;
+            self.io_governor_cool_since_ms = None;
+            self.io_prev_psi = None;
+            self.io_governor_applied.clear();
+            self.io_devices_refreshed_ms = None;
+        }
+        let max_tier = if self.cfg.enable_cgroup_freeze { 3 } else { 2 };
+        if self.deferrable_scopes.is_empty() {
+            self.io_governor_tier = 0;
+            self.io_governor_hot_since_ms = None;
+            self.io_governor_cool_since_ms = None;
+        } else if let Some((prev_some, prev_full, prev_ms)) = self.io_prev_psi {
+            let dt_ms = now_ms.saturating_sub(prev_ms);
+            if (200..=15_000).contains(&dt_ms)
+                && metrics.psi_io.some_total_us >= prev_some
+                && metrics.psi_io.full_total_us >= prev_full
+            {
+                // Stall microseconds per elapsed millisecond is ms/s.
+                let some_ms_s = (metrics.psi_io.some_total_us - prev_some) / dt_ms;
+                let full_ms_s = (metrics.psi_io.full_total_us - prev_full) / dt_ms;
+                let signal = if full_ms_s >= 10 || (full_ms_s >= 5 && some_ms_s >= 100) {
+                    1
+                } else if full_ms_s < 1 && some_ms_s < 25 {
+                    -1
+                } else {
+                    0
+                };
+                self.io_governor_tier = io_governor_tier_step(
+                    self.io_governor_tier,
+                    signal,
+                    now_ms,
+                    &mut self.io_governor_hot_since_ms,
+                    &mut self.io_governor_cool_since_ms,
+                    &mut self.io_governor_last_change_ms,
+                    max_tier,
+                );
+            } else {
+                self.io_governor_hot_since_ms = None;
+                self.io_governor_cool_since_ms = None;
+            }
+        }
+        self.io_governor_tier = self.io_governor_tier.min(max_tier);
+        self.io_prev_psi = Some((
+            metrics.psi_io.some_total_us,
+            metrics.psi_io.full_total_us,
+            now_ms,
+        ));
+
+        let scope_set_changed = self
+            .active_roles
+            .iter()
+            .any(|(cgroup, _)| !self.io_governor_applied.contains_key(cgroup));
+        if scope_set_changed
+            || self.io_devices_refreshed_ms.is_none_or(|refreshed_ms| {
+                now_ms.saturating_sub(refreshed_ms) >= IO_DEVICES_REFRESH_MS
+            })
+        {
+            let mut devices = Vec::new();
+            for (cgroup, _) in &self.active_roles {
+                devices.extend(self.cgroup_mgr.io_devices(cgroup));
+            }
+            devices.sort();
+            devices.dedup();
+            self.io_devices = devices;
+            self.io_devices_refreshed_ms = Some(now_ms);
+        }
+        self.io_governor_applied
+            .retain(|cgroup, _| self.active_roles.iter().any(|(active, _)| active == cgroup));
+        self.io_frozen_scopes
+            .retain(|cgroup| self.active_roles.iter().any(|(active, _)| active == cgroup));
+        let devices_hash = io_devices_hash(&self.io_devices);
+
+        let mut changed: Vec<(String, Role, bool, u8, bool, IoGovernorApplied)> = Vec::new();
+        for (cgroup, role) in &self.active_roles {
+            let deferrable = self.deferrable_scopes.contains(cgroup);
+            let tier = if deferrable { self.io_governor_tier } else { 0 };
+            let frozen = deferrable
+                && tier >= 3
+                && self.cfg.enable_cgroup_freeze
+                && deferrable_freeze_due(cgroup, now_ms);
+            let desired = IoGovernorApplied {
+                role: *role,
+                deferrable,
+                tier,
+                phase: self.workload_phase,
+                phase_since_ms: self.phase_since_ms,
+                devices_hash,
+                frozen,
+                ok: true,
+                next_retry_ms: 0,
+            };
+            let already = self.io_governor_applied.get(cgroup).is_some_and(|applied| {
+                applied.role == desired.role
+                    && applied.deferrable == desired.deferrable
+                    && applied.tier == desired.tier
+                    && applied.phase == desired.phase
+                    && applied.phase_since_ms == desired.phase_since_ms
+                    && applied.devices_hash == desired.devices_hash
+                    && applied.frozen == desired.frozen
+                    && (applied.ok || now_ms < applied.next_retry_ms)
+            });
+            if !already {
+                changed.push((cgroup.clone(), *role, deferrable, tier, frozen, desired));
+            }
+        }
+        // Background peers get their high latency target before the
+        // foreground gets its low one, so arbitration never has a
+        // window where only the game is constrained.
+        changed.sort_by(|a, b| {
+            a.1.priority()
+                .cmp(&b.1.priority())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (cgroup, role, deferrable, tier, frozen, desired) in changed {
+            let target_us = match role {
+                Role::Game => 5_000,
+                Role::Protected => 10_000,
+                Role::Background | Role::Indexer if deferrable => 75_000,
+                Role::Background | Role::Indexer => 50_000,
+            };
+            let mut result: std::io::Result<()> = self
+                .cgroup_mgr
+                .set_io_latency(
+                    &cgroup,
+                    ClampSource::Phase,
+                    Some(target_us),
+                    &self.io_devices,
+                )
+                .map(|_| ());
+            if result.is_ok() && role == Role::Game {
+                let weight = if self.workload_phase == WorkloadPhase::Loading {
+                    800
+                } else {
+                    500
+                };
+                result = self
+                    .cgroup_mgr
+                    .set_io_weight(&cgroup, ClampSource::Phase, Some(weight));
+            }
+            if result.is_ok() && deferrable {
+                result = self
+                    .cgroup_mgr
+                    .set_io_weight(&cgroup, ClampSource::Deferrable, Some(5));
+                if result.is_ok() {
+                    let caps = match tier {
+                        0 => None,
+                        1 => Some(IoLimits {
+                            rbps: Some(16 * MIB),
+                            wbps: Some(8 * MIB),
+                            riops: Some(2_000),
+                            wiops: Some(1_000),
+                        }),
+                        _ => Some(IoLimits {
+                            rbps: Some(4 * MIB),
+                            wbps: Some(2 * MIB),
+                            riops: Some(500),
+                            wiops: Some(250),
+                        }),
+                    };
+                    result = self
+                        .cgroup_mgr
+                        .set_io_max(&cgroup, ClampSource::Deferrable, caps, &self.io_devices)
+                        .map(|_| ());
+                }
+                if result.is_ok() {
+                    result = self.cgroup_mgr.set_cpu_idle(
+                        &cgroup,
+                        ClampSource::Deferrable,
+                        (tier >= 2).then_some(true),
+                    );
+                }
+                if result.is_ok() {
+                    result = self
+                        .cgroup_mgr
+                        .set_freeze(&cgroup, ClampSource::Freeze, Some(frozen));
+                }
+            }
+            match result {
+                Ok(()) => {
+                    if frozen {
+                        self.io_frozen_scopes.insert(cgroup.clone());
+                    } else {
+                        self.io_frozen_scopes.remove(&cgroup);
+                    }
+                    self.io_governor_applied.insert(cgroup, desired);
+                }
+                Err(_) => {
+                    self.io_governor_applied.insert(
+                        cgroup,
+                        IoGovernorApplied {
+                            ok: false,
+                            next_retry_ms: now_ms.saturating_add(IO_GOVERNOR_RETRY_MS),
+                            ..desired
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn update_scope_counter(
@@ -2777,6 +3134,50 @@ fn is_indexer_process(proc_entry: &ProcEntry) -> bool {
         || eq_ascii(comm, "gvfsd")
 }
 
+fn is_deferrable_process(proc_entry: &ProcEntry, cfg: &Config) -> bool {
+    if whitelist_matches(proc_entry, &cfg.protect_whitelist)
+        || whitelist_matches(proc_entry, &cfg.game_whitelist)
+        || is_protected_process(proc_entry)
+        || is_game_process(proc_entry)
+    {
+        return false;
+    }
+    // Process identity only: a cgroup-name match would make every
+    // process in a mixed scope look deferrable and break unanimity.
+    if whitelist_matches_process(proc_entry, &cfg.deferrable_whitelist) {
+        return true;
+    }
+    let comm = &proc_entry.comm;
+    starts_ascii(comm, "tracker-miner")
+        || starts_ascii(comm, "tracker-extract")
+        || starts_ascii(comm, "localsearch")
+        || eq_any_ascii(
+            comm,
+            &[
+                "aria2c",
+                "baloo_file",
+                "borg",
+                "borgmatic",
+                "duplicacy",
+                "duplicati",
+                "insync",
+                "kopia",
+                "megasync",
+                "nextcloud",
+                "owncloud",
+                "qbittorrent",
+                "rclone",
+                "restic",
+                "rsync",
+                "seafile-daemon",
+                "syncthing",
+                "transmission-daemon",
+            ],
+        )
+        || starts_ascii(comm, "dropbox")
+        || starts_ascii(comm, "pcloud")
+}
+
 #[cfg(test)]
 fn classify_role(proc_entry: &ProcEntry) -> Role {
     if is_protected_process(proc_entry) {
@@ -2791,6 +3192,14 @@ fn classify_role(proc_entry: &ProcEntry) -> Role {
 }
 
 fn whitelist_matches(proc_entry: &ProcEntry, list: &[String]) -> bool {
+    whitelist_matches_inner(proc_entry, list, true)
+}
+
+fn whitelist_matches_process(proc_entry: &ProcEntry, list: &[String]) -> bool {
+    whitelist_matches_inner(proc_entry, list, false)
+}
+
+fn whitelist_matches_inner(proc_entry: &ProcEntry, list: &[String], include_cgroup: bool) -> bool {
     if list.is_empty() {
         return false;
     }
@@ -2798,7 +3207,11 @@ fn whitelist_matches(proc_entry: &ProcEntry, list: &[String]) -> bool {
         proc_entry.comm.as_str(),
         proc_entry.exe.as_str(),
         proc_entry.cmdline.as_str(),
-        proc_entry.cgroup.as_str(),
+        if include_cgroup {
+            proc_entry.cgroup.as_str()
+        } else {
+            ""
+        },
     ];
     list.iter().any(|entry| {
         let needle = entry.trim();
@@ -2807,6 +3220,76 @@ fn whitelist_matches(proc_entry: &ProcEntry, list: &[String]) -> bool {
                 .iter()
                 .any(|haystack| contains_ascii(haystack, needle))
     })
+}
+
+/// One tier step per sustained signal. `signal` is 1 for hot IO PSI,
+/// -1 for clean, 0 for the hysteresis band between them.
+fn io_governor_tier_step(
+    tier: u8,
+    signal: i8,
+    now_ms: u64,
+    hot_since_ms: &mut Option<u64>,
+    cool_since_ms: &mut Option<u64>,
+    last_change_ms: &mut u64,
+    max_tier: u8,
+) -> u8 {
+    match signal {
+        1 => {
+            *cool_since_ms = None;
+            if tier < max_tier {
+                let since = *hot_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= IO_GOVERNOR_ESCALATE_MS
+                    && now_ms.saturating_sub(*last_change_ms) >= IO_GOVERNOR_ESCALATE_MS
+                {
+                    *hot_since_ms = None;
+                    *last_change_ms = now_ms;
+                    return tier + 1;
+                }
+            }
+        }
+        -1 => {
+            *hot_since_ms = None;
+            if tier > 0 {
+                let since = *cool_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= IO_GOVERNOR_DEESCALATE_MS {
+                    *cool_since_ms = None;
+                    *last_change_ms = now_ms;
+                    return tier - 1;
+                }
+            }
+        }
+        _ => {
+            *hot_since_ms = None;
+            *cool_since_ms = None;
+        }
+    }
+    tier
+}
+
+/// Graduated freeze duty cycle: at most 30 s frozen, at least 5 s
+/// thawed, with a stable per-scope phase so scopes do not all thaw
+/// in the same tick.
+fn deferrable_freeze_due(cgroup: &str, now_ms: u64) -> bool {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in cgroup.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let offset = hash % IO_FREEZE_MAX_MS;
+    (now_ms.saturating_add(offset) % (IO_FREEZE_MAX_MS + IO_THAW_MIN_MS)) < IO_FREEZE_MAX_MS
+}
+
+fn io_devices_hash(devices: &[String]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for device in devices {
+        for byte in device.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn classify_role_cfg(proc_entry: &ProcEntry, cfg: &Config) -> Role {
@@ -3054,6 +3537,206 @@ mod tests {
             oom_score_adj: 0,
             enriched: true,
         }
+    }
+
+    #[test]
+    fn deferrable_classification_vetoes_and_process_only_whitelist() {
+        let cfg = test_cfg();
+        let rsync = proc_entry(201, "rsync", "app-rsync.scope", 100_000);
+        assert!(is_deferrable_process(&rsync, &cfg));
+        let gvfsd = proc_entry(202, "gvfsd", "app-gvfsd.scope", 100_000);
+        assert!(!is_deferrable_process(&gvfsd, &cfg));
+        // A cgroup-name whitelist hit must not make an unrelated process
+        // in the same scope deferrable.
+        let mut cfg = test_cfg();
+        cfg.deferrable_whitelist = vec!["rsync".to_string()];
+        let worker = proc_entry(203, "worker", "app-rsync.scope", 100_000);
+        assert!(!is_deferrable_process(&worker, &cfg));
+        cfg.deferrable_whitelist = vec!["worker".to_string()];
+        assert!(is_deferrable_process(&worker, &cfg));
+        cfg.protect_whitelist = vec!["worker".to_string()];
+        assert!(!is_deferrable_process(&worker, &cfg));
+    }
+
+    #[test]
+    fn io_governor_tier_hysteresis() {
+        let mut hot = None;
+        let mut cool = None;
+        let mut changed = 0;
+        // A single hot tick is a spike, not a tier.
+        assert_eq!(
+            io_governor_tier_step(0, 1, 10_000, &mut hot, &mut cool, &mut changed, 3),
+            0
+        );
+        assert_eq!(
+            io_governor_tier_step(0, 1, 12_000, &mut hot, &mut cool, &mut changed, 3),
+            1
+        );
+        // Hysteresis band holds the tier and resets both anchors.
+        assert_eq!(
+            io_governor_tier_step(1, 0, 13_000, &mut hot, &mut cool, &mut changed, 3),
+            1
+        );
+        assert_eq!(
+            io_governor_tier_step(1, -1, 14_000, &mut hot, &mut cool, &mut changed, 3),
+            1
+        );
+        assert_eq!(
+            io_governor_tier_step(1, -1, 23_999, &mut hot, &mut cool, &mut changed, 3),
+            1
+        );
+        assert_eq!(
+            io_governor_tier_step(1, -1, 24_000, &mut hot, &mut cool, &mut changed, 3),
+            0
+        );
+    }
+
+    #[test]
+    fn deferrable_freeze_duty_cycle_bounds() {
+        let scope = "app.slice/app-rsync.scope";
+        let mut frozen_seconds = 0;
+        let mut longest_run = 0;
+        let mut run = 0;
+        for second in 0..70 {
+            if deferrable_freeze_due(scope, second * 1_000) {
+                frozen_seconds += 1;
+                run += 1;
+                longest_run = longest_run.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!((55..=62).contains(&frozen_seconds));
+        assert!(longest_run <= 30);
+    }
+
+    fn write_io_scope(root: &Path, rel: &str) {
+        let scope = root.join(rel);
+        fs::create_dir_all(&scope).unwrap();
+        for (name, value) in [
+            ("cpu.uclamp.min", "0.00"),
+            ("cpu.uclamp.max", "max"),
+            ("cpu.weight", "100"),
+            ("io.weight", "default 100"),
+            ("cpu.idle", "0"),
+            ("memory.low", "0"),
+            ("memory.high", "max"),
+            ("cgroup.freeze", "0"),
+        ] {
+            fs::write(scope.join(name), value).unwrap();
+        }
+        fs::write(
+            scope.join("io.stat"),
+            "259:0 rbytes=100 wbytes=200 rios=3 wios=4\n",
+        )
+        .unwrap();
+        fs::write(scope.join("io.latency"), "").unwrap();
+        fs::write(scope.join("io.max"), "").unwrap();
+    }
+
+    #[test]
+    fn io_governor_shield_escalation_and_staggered_resume() {
+        let root = std::env::temp_dir().join(format!("syszen-policy-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in [
+            "app.slice/game.scope",
+            "app.slice/protected.scope",
+            "app.slice/bg1.scope",
+            "app.slice/bg2.scope",
+        ] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.enable_cgroup_freeze = true;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        engine.phase_since_ms = 9_000;
+        engine.active_roles = vec![
+            ("app.slice/game.scope".to_string(), Role::Game),
+            ("app.slice/protected.scope".to_string(), Role::Protected),
+            ("app.slice/bg1.scope".to_string(), Role::Background),
+            ("app.slice/bg2.scope".to_string(), Role::Background),
+        ];
+        engine.deferrable_scopes = ["app.slice/bg1.scope", "app.slice/bg2.scope"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut metrics = metrics(16_384);
+        metrics.psi_io.present = true;
+        engine.update_io_governor(10_000, &metrics);
+        let read = |rel: &str, name: &str| fs::read_to_string(root.join(rel).join(name)).unwrap();
+        assert_eq!(
+            read("app.slice/game.scope", "io.latency"),
+            "259:0 target=5000\n"
+        );
+        assert_eq!(
+            read("app.slice/protected.scope", "io.latency"),
+            "259:0 target=10000\n"
+        );
+        assert_eq!(
+            read("app.slice/bg1.scope", "io.latency"),
+            "259:0 target=75000\n"
+        );
+        assert_eq!(read("app.slice/bg1.scope", "io.weight"), "5");
+        // Sustained IO-full PSI: one tier per 2 s of hot signal.
+        for (now_ms, full_us) in [
+            (11_000, 20_000),
+            (13_000, 60_000),
+            (14_000, 80_000),
+            (16_000, 120_000),
+            (17_000, 140_000),
+            (19_000, 180_000),
+        ] {
+            metrics.psi_io.full_total_us = full_us;
+            metrics.psi_io.some_total_us = full_us * 3;
+            engine.update_io_governor(now_ms, &metrics);
+        }
+        assert_eq!(engine.io_governor_tier, 3);
+        assert_eq!(
+            read("app.slice/bg1.scope", "io.max"),
+            "259:0 rbps=4194304 wbps=2097152 riops=500 wiops=250\n"
+        );
+        assert_eq!(read("app.slice/bg1.scope", "cpu.idle"), "1");
+        // Within one thaw window at least one deferrable scope freezes.
+        let mut froze = false;
+        for step in 0..6 {
+            let now_ms = 20_000 + step * 1_000;
+            metrics.psi_io.full_total_us = 200_000 + step * 20_000;
+            metrics.psi_io.some_total_us = metrics.psi_io.full_total_us * 3;
+            engine.update_io_governor(now_ms, &metrics);
+            froze |= read("app.slice/bg1.scope", "cgroup.freeze") == "1"
+                || read("app.slice/bg2.scope", "cgroup.freeze") == "1";
+        }
+        assert!(froze);
+        // Leaving the shield thaws and unshields at once, but deferrable
+        // caps resume one scope per step.
+        engine.workload_phase = WorkloadPhase::MenuIdle;
+        engine.update_io_governor(30_000, &metrics);
+        assert_eq!(
+            read("app.slice/game.scope", "io.latency"),
+            "259:0 target=0\n"
+        );
+        assert_eq!(read("app.slice/bg1.scope", "cgroup.freeze"), "0");
+        assert_eq!(read("app.slice/bg2.scope", "cgroup.freeze"), "0");
+        assert_eq!(engine.io_resume_queue.len(), 1);
+        assert_eq!(
+            read("app.slice/bg1.scope", "io.max"),
+            "259:0 rbps=max wbps=max riops=max wiops=max\n"
+        );
+        assert_ne!(
+            read("app.slice/bg2.scope", "io.max"),
+            "259:0 rbps=max wbps=max riops=max wiops=max\n"
+        );
+        engine.update_io_governor(32_000, &metrics);
+        assert!(engine.io_resume_queue.is_empty());
+        assert_eq!(
+            read("app.slice/bg2.scope", "io.max"),
+            "259:0 rbps=max wbps=max riops=max wiops=max\n"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

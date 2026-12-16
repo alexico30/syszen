@@ -35,6 +35,7 @@ pub struct Config {
     pub doctor_require: Vec<String>,
     pub game_whitelist: Vec<String>,
     pub protect_whitelist: Vec<String>,
+    pub deferrable_whitelist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,7 @@ impl Default for Config {
             doctor_require: Vec::new(),
             game_whitelist: Vec::new(),
             protect_whitelist: Vec::new(),
+            deferrable_whitelist: Vec::new(),
         }
     }
 }
@@ -278,6 +280,13 @@ impl Config {
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
+                "deferrable_whitelist" => {
+                    self.deferrable_whitelist = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
                 _ => warnings.push(format!("{source}:{line_no}: unknown key '{key}'")),
             }
             if bad {
@@ -403,6 +412,7 @@ impl Config {
                 "doctor_require = {}\n",
                 "game_whitelist = {}\n",
                 "protect_whitelist = {}\n",
+                "deferrable_whitelist = {}\n",
             ),
             self.active_poll_ms,
             self.idle_poll_ms,
@@ -436,6 +446,7 @@ impl Config {
             self.doctor_require.join(", "),
             self.game_whitelist.join(", "),
             self.protect_whitelist.join(", "),
+            self.deferrable_whitelist.join(", "),
         )
     }
 
