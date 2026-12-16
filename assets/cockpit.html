@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>syszen — Telemetry & Stutter DNA Cockpit</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(15, 23, 42, 0.88);
+    --border: rgba(56, 189, 248, 0.16);
+    --border-bright: rgba(56, 189, 248, 0.42);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --blue: #60a5fa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at 18% 0%, rgba(56, 189, 248, 0.10), transparent 45%),
+                radial-gradient(circle at 85% 10%, rgba(52, 211, 153, 0.08), transparent 40%),
+                var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.45;
+    min-height: 100vh;
+    padding: 18px 22px 32px;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    margin-bottom: 16px;
+    backdrop-filter: blur(10px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 12px var(--green);
+  }
+  .brand h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.4px; }
+  .brand h1 span { color: var(--cyan); }
+  .sub { font-size: 12px; color: var(--muted); }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: rgba(30, 41, 59, 0.7);
+  }
+  .pill.gaming { border-color: rgba(167, 139, 250, 0.5); color: var(--violet); }
+  .pill.desktop { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+  .pill.warn { border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 520px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .card-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 1.1px;
+    color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between;
+  }
+  .kpi { font-size: 24px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 4px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+  canvas.chart { width: 100%; height: 128px; display: block; margin-top: 8px; }
+  .dna-bar {
+    height: 18px; width: 100%; border-radius: 9px; overflow: hidden;
+    display: flex; background: rgba(30, 41, 59, 0.85); border: 1px solid var(--border);
+    margin: 10px 0;
+  }
+  .dna-seg { height: 100%; transition: width 0.25s ease; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
+  .legend-item { display: flex; align-items: center; gap: 5px; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid rgba(148, 163, 184, 0.12); }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  tr.inc-row { cursor: pointer; }
+  tr.inc-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .chip {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
+    display: inline-block;
+  }
+  .chip.boost { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+  .chip.clamp { background: rgba(251, 191, 36, 0.16); color: var(--amber); }
+  .chip.game { background: rgba(167, 139, 250, 0.18); color: var(--violet); }
+  .chip.bg { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+  .detail-box {
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: rgba(7, 11, 20, 0.65); border: 1px solid var(--border);
+    font-size: 12px; color: var(--text); white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo-dot" id="beacon"></div>
+      <div>
+        <h1>sys<span>zen</span> Cockpit</h1>
+        <div class="sub mono" id="source-line">Connecting to telemetry...</div>
+      </div>
+    </div>
+    <div class="pills mono">
+      <span class="pill desktop" id="pill-mode">mode: --</span>
+      <span class="pill" id="pill-hw">hw_boost: --</span>
+      <span class="pill" id="pill-refault">refault: --</span>
+      <span class="pill" id="pill-thermal">temp: --</span>
+    </div>
+  </header>
+
+  <section class="grid-4">
+    <div class="card">
+      <div class="card-title"><span>Memory Headroom</span><span class="mono" id="mem-pct">--%</span></div>
+      <div class="kpi mono" id="mem-kpi">-- / -- GiB</div>
+      <div class="kpi-sub mono" id="mem-sub">advised 5m: --</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>ZRAM Efficiency</span><span class="mono" id="zram-alg">--</span></div>
+      <div class="kpi mono" id="zram-kpi">--x</div>
+      <div class="kpi-sub mono" id="zram-sub">disk swap: -- MiB</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Stutter DNA Peak</span><span class="mono" id="dna-conf">conf --</span></div>
+      <div class="kpi mono" id="dna-kpi">-- ms</div>
+      <div class="kpi-sub mono" id="dna-sub">cause: unattributed</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Helper &amp; Profiles</span><span class="mono" id="helper-calls">0 ok</span></div>
+      <div class="kpi mono" id="profiles-kpi">-- apps</div>
+      <div class="kpi-sub mono" id="helper-sub">watermark: -- | dma: --us</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title"><span>Stutter DNA — Live Causal Breakdown</span><span class="mono" id="dna-stall-lbl">0.0 ms/win</span></div>
+      <div class="dna-bar" id="dna-bar"></div>
+      <div class="legend mono" id="dna-legend"></div>
+      <canvas class="chart" id="chart-stalls"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Memory / PSI Pressure Timeline (60s)</span><span class="mono" id="psi-lbl">mem some10: --</span></div>
+      <canvas class="chart" id="chart-mem"></canvas>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title"><span>Active Cgroup / Process Isolation</span><span class="mono" id="scope-count">0 tracked</span></div>
+      <table>
+        <thead><tr><th>Scope / Process</th><th>Role</th><th>Current</th><th>Protect / Cap</th><th>State</th></tr></thead>
+        <tbody class="mono" id="scope-rows"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Flight Recorder — Recent Incidents</span><span class="mono" id="inc-count">0 entries</span></div>
+      <table>
+        <thead><tr><th>Timestamp</th><th>Mode / Trigger</th><th>Avail RAM</th><th>GPU / IO</th></tr></thead>
+        <tbody class="mono" id="inc-rows"></tbody>
+      </table>
+      <div class="detail-box mono" id="inc-detail">Click any incident row to inspect its causal snapshot.</div>
+    </div>
+  </section>
+
+<script>
+window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
+(() => {
+  const CAUSES = [
+    { key: "cpu_runq", name: "CPU Runqueue", color: "#38bdf8" },
+    { key: "reclaim",  name: "Direct Reclaim", color: "#fbbf24" },
+    { key: "thrash",   name: "Swap Thrash", color: "#c084fc" },
+    { key: "vram_gtt", name: "VRAM -> GTT", color: "#60a5fa" },
+    { key: "io_wait",  name: "IO Wait", color: "#fb7185" },
+    { key: "irq_dpc",  name: "IRQ / DPC", color: "#f97316" },
+    { key: "thermal",  name: "Thermal Limit", color: "#ef4444" },
+    { key: "unknown",  name: "Unknown", color: "#475569" }
+  ];
+
+  const histMem = [];
+  const histPsi = [];
+  const histStall = [];
+
+  // Token handling for live localhost server mode
+  let token = sessionStorage.getItem("syszen_token") || "";
+  if (location.hash && location.hash.startsWith("#token=")) {
+    token = location.hash.slice(7);
+    sessionStorage.setItem("syszen_token", token);
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+  }
+
+  function el(id) { return document.getElementById(id); }
+  function setText(id, txt) { const n = el(id); if (n) n.textContent = txt; }
+
+  function renderDna(shares, conf, stallMs) {
+    const bar = el("dna-bar");
+    const leg = el("dna-legend");
+    while (bar.firstChild) bar.removeChild(bar.firstChild);
+    while (leg.firstChild) leg.removeChild(leg.firstChild);
+    const vals = shares || [0,0,0,0,0,0,0,1];
+    CAUSES.forEach((c, i) => {
+      const pct = Math.max(0, Math.min(100, (vals[i] || 0) * 100));
+      if (pct > 0.5) {
+        const seg = document.createElement("div");
+        seg.className = "dna-seg";
+        seg.style.width = pct.toFixed(1) + "%";
+        seg.style.background = c.color;
+        bar.appendChild(seg);
+      }
+      if (pct >= 2 || i === 7) {
+        const item = document.createElement("span");
+        item.className = "legend-item";
+        const sw = document.createElement("span");
+        sw.className = "sw";
+        sw.style.background = c.color;
+        item.appendChild(sw);
+        item.appendChild(document.createTextNode(c.name + " " + pct.toFixed(0) + "%"));
+        leg.appendChild(item);
+      }
+    });
+    setText("dna-conf", "conf " + (conf || 0).toFixed(2));
+    setText("dna-stall-lbl", (stallMs || 0).toFixed(1) + " ms/win");
+  }
+
+  function drawChart(canvasId, seriesList, yMaxFixed) {
+    const cv = el(canvasId);
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = cv.getBoundingClientRect();
+    const w = Math.max(200, Math.floor(rect.width * dpr));
+    const h = Math.max(80, Math.floor(rect.height * dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle grid
+    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    ctx.lineWidth = 1 * dpr;
+    for (let g = 1; g < 4; g++) {
+      const y = (h * g) / 4;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+
+    const maxVal = yMaxFixed > 0 ? yMaxFixed : Math.max(1, ...seriesList.flatMap(s => s.data));
+    seriesList.forEach(s => {
+      if (!s.data.length) return;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2 * dpr;
+      ctx.beginPath();
+      const n = Math.max(1, s.data.length - 1);
+      s.data.forEach((v, idx) => {
+        const x = (idx / n) * (w - 8 * dpr) + 4 * dpr;
+        const y = h - 6 * dpr - (Math.min(maxVal, Math.max(0, v)) / maxVal) * (h - 14 * dpr);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    });
+  }
+
+  function applyState(state, stutter, incidents) {
+    const s = state || {};
+    const mode = s.mode || "desktop";
+    const pillMode = el("pill-mode");
+    pillMode.textContent = "mode: " + mode;
+    pillMode.className = "pill " + (mode.includes("gaming") ? "gaming" : "desktop");
+
+    const h = s.helper || {};
+    setText("pill-hw", "hw_boost: " + (h.hw_boost ? "ON" : "off") + (h.pp_profile ? " (" + h.pp_profile + ")" : ""));
+    const rf = s.refault || {};
+    setText("pill-refault", "refault: " + (rf.health || "good") + " (" + ((rf.calibrated_factor_x1000 || 1000)/1000).toFixed(2) + "x)");
+    const th = s.thermal || {};
+    setText("pill-thermal", "GPU " + ((th.gpu_edge_c_x10 || 0)/10).toFixed(0) + "C | CPU " + ((th.cpu_temp_c_x10 || 0)/10).toFixed(0) + "C");
+
+    const totalG = (s.mem_total_kb || 0) / 1048576;
+    const availG = (s.mem_available_kb || 0) / 1048576;
+    const usedPct = totalG > 0 ? Math.max(0, (1 - availG / totalG) * 100) : 0;
+    setText("mem-pct", usedPct.toFixed(0) + "% used");
+    setText("mem-kpi", availG.toFixed(1) + " / " + totalG.toFixed(1) + " GiB");
+    const adv = s.advised || {};
+    setText("mem-sub", "5m cold/out: " + ((adv.cold_bytes_5m||0)/1048576).toFixed(0) + " / " + ((adv.pageout_bytes_5m||0)/1048576).toFixed(0) + " MiB");
+
+    const z = s.zram || {};
+    setText("zram-alg", (z.comp_alg || "-") + (z.recomp_alg ? " -> " + z.recomp_alg : ""));
+    setText("zram-kpi", z.present ? ((z.ratio_x1000 || 1000)/1000).toFixed(2) + "x" : "off");
+    setText("zram-sub", "orig " + ((z.orig_kb||0)/1024).toFixed(0) + "M | disk swap " + ((s.swap_disk_used_kb||0)/1024).toFixed(0) + " MiB");
+
+    setText("helper-calls", (h.calls_ok || 0) + " ok / " + (h.calls_err || 0) + " err");
+    setText("profiles-kpi", (s.learned_profiles || 0) + " apps");
+    setText("helper-sub", "watermark: " + (h.watermark_scale_factor||0) + " | dma: " + (h.dma_latency_us >= 0 ? h.dma_latency_us + "us" : "off"));
+    setText("psi-lbl", "mem some10: " + ((s.psi_mem_some_avg10_x1000||0)/1000).toFixed(2) + "%");
+
+    histMem.push(usedPct); if (histMem.length > 60) histMem.shift();
+    histPsi.push((s.psi_mem_some_avg10_x1000 || 0) / 1000); if (histPsi.length > 60) histPsi.shift();
+
+    if (stutter && Array.isArray(stutter.shares)) {
+      setText("dna-kpi", (stutter.stall_ms || 0).toFixed(1) + " ms");
+      setText("dna-sub", "cause: " + (stutter.dominant || "unattributed"));
+      renderDna([...stutter.shares, stutter.unknown ?? 1], stutter.confidence || 0, stutter.stall_ms || 0);
+      if (Array.isArray(stutter.series) && stutter.series.length) {
+        drawChart("chart-stalls", [
+          { color: "#fb7185", data: stutter.series.map(p => p.stall_ms || 0) },
+          { color: "#38bdf8", data: stutter.series.map(p => p.runq_ms || 0) },
+          { color: "#fbbf24", data: stutter.series.map(p => p.mem_full_ms || 0) }
+        ], 0);
+      }
+    } else {
+      histStall.push(s.psi_mem_full_stall_ms_s || 0); if (histStall.length > 60) histStall.shift();
+      renderDna(null, 0, 0);
+      drawChart("chart-stalls", [{ color: "#38bdf8", data: histStall }], 0);
+    }
+
+    drawChart("chart-mem", [
+      { color: "#34d399", data: histMem },
+      { color: "#fbbf24", data: histPsi.map(v => Math.min(100, v * 4)) }
+    ], 100);
+
+    // Scopes table
+    const tbody = el("scope-rows");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    const scopes = Array.isArray(s.scopes) ? s.scopes : [];
+    setText("scope-count", scopes.length + " tracked");
+    scopes.slice(0, 10).forEach(sc => {
+      const tr = document.createElement("tr");
+      const tdU = document.createElement("td"); tdU.textContent = (sc.unit || "").slice(0, 32);
+      const tdK = document.createElement("td"); tdK.textContent = sc.kind || "bg";
+      const tdM = document.createElement("td"); tdM.textContent = ((sc.memory_current_kb || 0)/1024).toFixed(0) + "M";
+      const tdL = document.createElement("td");
+      const hi = sc.memory_high_kb > 1e14 ? "max" : ((sc.memory_high_kb||0)/1024).toFixed(0) + "M";
+      tdL.textContent = ((sc.memory_low_kb||0)/1024).toFixed(0) + "M / " + hi;
+      const tdS = document.createElement("td");
+      const chip = document.createElement("span");
+      chip.className = "chip " + (sc.clamped ? "clamp" : sc.kind === "game" ? "game" : sc.boosted ? "boost" : "bg");
+      chip.textContent = sc.clamped ? "CLAMP" : sc.kind === "game" ? "GAME" : sc.boosted ? "BOOST" : "NORMAL";
+      tdS.appendChild(chip);
+      tr.append(tdU, tdK, tdM, tdL, tdS);
+      tbody.appendChild(tr);
+    });
+
+    // Incidents table
+    const itbody = el("inc-rows");
+    while (itbody.firstChild) itbody.removeChild(itbody.firstChild);
+    const incs = Array.isArray(incidents) ? incidents.slice(-12).reverse() : [];
+    setText("inc-count", incs.length + " recent");
+    incs.forEach(inc => {
+      const tr = document.createElement("tr");
+      tr.className = "inc-row";
+      const td1 = document.createElement("td"); td1.textContent = String(inc.ts || "-");
+      const td2 = document.createElement("td"); td2.textContent = (inc.mode || "?") + " / " + (inc.reason || "event");
+      const td3 = document.createElement("td"); td3.textContent = ((inc.mem_avail_kb || 0)/1024).toFixed(0) + "M";
+      const td4 = document.createElement("td"); td4.textContent = "gpu " + (inc.gpu_busy ?? -1) + "% | vram " + (inc.gpu_vram_mb || 0) + "M";
+      tr.addEventListener("click", () => {
+        setText("inc-detail", JSON.stringify(inc, null, 2));
+      });
+      tr.append(td1, td2, td3, td4);
+      itbody.appendChild(tr);
+    });
+  }
+
+  if (window.__SYSZEN_EXPORT__) {
+    const exp = window.__SYSZEN_EXPORT__;
+    setText("source-line", "Offline Flight Recorder Export (v" + (exp.version || "1.0.0") + ")");
+    applyState(exp.state, exp.stutter, exp.incidents);
+    return;
+  }
+
+  let delay = 500;
+  async function poll() {
+    try {
+      const headers = token ? { "X-Syszen-Token": token } : {};
+      const [rState, rStutter] = await Promise.all([
+        fetch("/api/state", { headers }),
+        fetch("/api/stutter", { headers })
+      ]);
+      if (rState.status === 403) {
+        setText("source-line", "403 Forbidden: open URL with #token=... printed by `syszen ui`");
+        el("beacon").style.background = "#fb7185";
+        return;
+      }
+      if (!rState.ok) throw new Error("HTTP " + rState.status);
+      const state = await rState.json();
+      const stutter = rStutter.ok ? await rStutter.json() : null;
+      setText("source-line", "Live 127.0.0.1 Telemetry | seq " + (state.seq || 0));
+      applyState(state, stutter && stutter.live, stutter && stutter.incidents);
+      delay = 500;
+    } catch (e) {
+      setText("source-line", "Reconnecting (" + String(e) + ")...");
+      delay = Math.min(4000, delay * 2);
+    }
+    setTimeout(poll, delay);
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

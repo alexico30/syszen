@@ -8,5 +8,8 @@ pub mod policy;
 pub mod procfs;
 pub mod profile;
 pub mod proto;
+pub mod render;
 pub mod state;
+pub mod stutter;
 pub mod sys;
+pub mod webui;
