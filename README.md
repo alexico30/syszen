@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-34d399?style=flat-square"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.0.1" src="https://img.shields.io/badge/release-v1.0.1-34d399?style=flat-square"></a>
   <img alt="Language: Rust pure std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
   <img alt="Daemon RSS" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
@@ -62,7 +62,7 @@
 ## Пример вывода в терминале
 
 ```text
-◈ syszen 1.0.0 — pure-std causal governor
+◈ syszen 1.0.1 — pure-std causal governor
 Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
 Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
 Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT
@@ -78,8 +78,8 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 | Ветка | Назначение и целевая платформа |
 | --- | --- |
 | **`main`** | **Универсальный Linux (любой дистрибутив с `systemd` + cgroup v2).** Портативная сборка `x86_64`, авто-масштабирование порогов под любой объём ОЗУ (`0 = auto`), мульти-вендорные сенсоры CPU/GPU. |
-| **`my-pc`** | **Боевая конфигурация автора** под Ryzen 7 7800X3D (`-C target-cpu=znver4`), RX 6700 (`gpu_profile = 1`), CachyOS (`sched_ext`) и гибридный ZRAM. См. [README.my-pc.md](README.my-pc.md). |
-| **`windows`** | **Нативный порт под Windows 10/11** на чистом Rust + Win32 FFI (`EmptyWorkingSet`, `EcoQoS`, `SetPriorityClass`, `timeBeginPeriod` + High-Res Waitable Timer, Web Cockpit и Task Scheduler инсталлятор). См. [README.windows.md](README.windows.md). |
+| **`my-pc`** | **Боевая конфигурация автора** под Ryzen 7 7800X3D (`-C target-cpu=znver4`), RX 6700 (`gpu_profile = 1`), CachyOS (`sched_ext`) и гибридный ZRAM. См. [README.my-pc.md](https://github.com/alexico30/syszen/blob/my-pc/README.my-pc.md). |
+| **`windows`** | **Нативный порт под Windows 10/11** на чистом Rust + Win32 FFI (`EmptyWorkingSet`, `EcoQoS`, `SetPriorityClass`, `timeBeginPeriod` + High-Res Waitable Timer, Web Cockpit и Task Scheduler инсталлятор). См. [README.windows.md](https://github.com/alexico30/syszen/blob/windows/README.windows.md). |
 
 ---
 
