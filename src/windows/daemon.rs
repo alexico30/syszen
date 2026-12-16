@@ -185,6 +185,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             .any(|p| is_game_process_cfg(p, &cfg.game_whitelist));
         let battery_guard = cfg.enable_battery_guard && m.on_battery;
         if game_active != gaming_mode {
+            stutter.cancel_pending_verify();
             gaming_mode = game_active;
             mode_since_ms = now_ms;
             if gaming_mode {
@@ -365,12 +366,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let _shares = stutter.observe(sample, now_ms);
         if let Some(rb) = stutter.take_rollback() {
             if !cfg.dry_run {
-                if let Ok(pid) = rb.scope.parse::<u32>() {
-                    tweaks.restore_priority_for_pid(pid);
+                if let Some((pid_s, cr_s)) = rb.scope.split_once(':') {
+                    if let (Ok(pid), Ok(cr)) = (pid_s.parse::<u32>(), cr_s.parse::<u64>()) {
+                        tweaks.restore_priority_key(pid, cr);
+                    }
                 }
             }
             eprintln!(
-                "syszen stutter-verify: rolled back {} on pid={} ({} stall {:.1}ms -> {:.1}ms)",
+                "syszen stutter-verify: rolled back {} on {} ({} stall {:.1}ms -> {:.1}ms)",
                 rb.action.as_str(),
                 rb.scope,
                 rb.cause,
@@ -385,7 +388,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                         && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
                         && !is_game_process_cfg(p, &cfg.game_whitelist)
                 }) {
-                    let scope = bg.pid.to_string();
+                    let scope = format!("{}:{}", bg.pid, bg.creation_100ns);
                     if stutter.can_act(&scope, cause, now_ms) {
                         match cause_idx {
                             0 => {

@@ -150,20 +150,23 @@ impl ProcessTweaks {
         Ok(())
     }
 
-    pub fn restore_priority_for_pid(&mut self, pid: u32) {
-        let matches: Vec<(u32, u64)> = self
-            .saved_priorities
-            .keys()
-            .filter(|&&(p, _)| p == pid)
-            .copied()
-            .collect();
-        for key in matches {
-            if let Some(orig) = self.saved_priorities.remove(&key) {
-                if let Some(h) =
-                    OwnedHandle::from_raw(unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) })
-                {
-                    unsafe { SetPriorityClass(h.as_raw(), orig) };
-                }
+    pub fn restore_priority_key(&mut self, pid: u32, creation_100ns: u64) {
+        let Some(orig) = self.saved_priorities.remove(&(pid, creation_100ns)) else {
+            return;
+        };
+        if let Some(h) = OwnedHandle::from_raw(unsafe {
+            OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, 0, pid)
+        }) {
+            let (mut cr, mut ex, mut kn, mut us) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            if unsafe { GetProcessTimes(h.as_raw(), &mut cr, &mut ex, &mut kn, &mut us) } != 0
+                && cr.as_u64() == creation_100ns
+            {
+                unsafe { SetPriorityClass(h.as_raw(), orig) };
             }
         }
     }
