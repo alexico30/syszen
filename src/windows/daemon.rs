@@ -486,7 +486,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         for inc in stutter.drain_closed_incidents() {
             write_stutter_incident(mode_str, &inc);
         }
-        let mut write_rt = |p: PathBuf, body: &str| {
+        let write_rt = |p: PathBuf, body: &str| {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }

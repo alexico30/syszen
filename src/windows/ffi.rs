@@ -224,7 +224,7 @@ pub struct PROCESS_POWER_THROTTLING_STATE {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GUID {
     pub Data1: u32,
     pub Data2: u16,
