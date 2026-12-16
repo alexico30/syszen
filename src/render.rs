@@ -1,4 +1,4 @@
-use crate::state::{find_f64, find_i64, find_str, find_u64, parse_shares_7};
+use crate::state::{find_f64, find_i64, find_object, find_str, find_u64, parse_shares_7};
 use crate::stutter::StutterShares;
 
 #[derive(Debug, Clone, Copy)]
@@ -302,6 +302,51 @@ pub fn print_live_stutter_explain(raw: &str, json: bool) -> i32 {
         paint(style.color, "1", &dom),
         stall
     )];
+    if let Some(bb) = find_object(raw, "blackbox") {
+        let target = find_str(bb, "target").unwrap_or_default();
+        lines.push(format!(
+            "Black box: {} (pid={}) peak={:.2} ms, {:.1}s ago",
+            if target.is_empty() { "-" } else { &target },
+            find_i64(bb, "target_pid").unwrap_or(0),
+            find_f64(bb, "peak_stall_ms").unwrap_or(0.0),
+            find_u64(bb, "peak_age_ms").unwrap_or(0) as f64 / 1000.0
+        ));
+        lines.push(format!(
+            "Window   : {:.1}s, {} points, peak cause={}, conf={:.0}%",
+            find_u64(bb, "window_ms").unwrap_or(0) as f64 / 1000.0,
+            find_u64(bb, "points").unwrap_or(0),
+            find_str(bb, "peak_cause").unwrap_or_else(|| "unattributed".to_string()),
+            find_f64(bb, "peak_confidence").unwrap_or(0.0) * 100.0
+        ));
+    }
+    if let Some(exp) = find_object(raw, "experiment") {
+        let status = find_str(exp, "status").unwrap_or_else(|| "unknown".to_string());
+        let verdict = match status.as_str() {
+            "verifying" => "checking now",
+            "rolled_back" => "rolled back",
+            "completed" => "completed",
+            other => other,
+        };
+        lines.push(format!(
+            "Experiment: {} for {} [{}]",
+            find_str(exp, "action").unwrap_or_else(|| "unknown".to_string()),
+            find_str(exp, "app").unwrap_or_else(|| "-".to_string()),
+            verdict
+        ));
+        lines.push(format!(
+            "Result   : cause={}, stall {:.2} -> {} ms, reward {}, quality {:.0}%, {:.1}s ago",
+            find_str(exp, "cause").unwrap_or_else(|| "unattributed".to_string()),
+            find_f64(exp, "pre_stall_ms").unwrap_or(0.0),
+            find_f64(exp, "post_stall_ms")
+                .map(|value| format!("{value:.2}"))
+                .unwrap_or_else(|| "?".to_string()),
+            find_f64(exp, "reward_pct")
+                .map(|value| format!("{value:+.1}%"))
+                .unwrap_or_else(|| "pending".to_string()),
+            find_f64(exp, "quality").unwrap_or(0.0) * 100.0,
+            find_u64(exp, "age_ms").unwrap_or(0) as f64 / 1000.0
+        ));
+    }
     lines.extend(stutter_breakdown_lines(
         &shares,
         unknown,
@@ -311,7 +356,7 @@ pub fn print_live_stutter_explain(raw: &str, json: bool) -> i32 {
         style.unicode,
     ));
     for row in panel(
-        "syszen explain [live]",
+        "syszen why [black box]",
         &lines,
         style.width.clamp(68, 96),
         style.color,
