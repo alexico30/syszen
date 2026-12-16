@@ -14,6 +14,14 @@ make deploy-my-pc
 
 Команда прогонит тесты, соберёт релиз под `znver4`, установит бинарники и systemd-юниты, обновит `/etc/syszen.conf`, перезапустит оба сервиса и сразу запустит `syszen doctor`.
 
+## Диагностика, Stutter DNA и Web Cockpit
+
+- **`syszen watch`** — live TUI-монитор со sparkline-графиками PSI/Stutter, полосой **Stutter DNA** и топ-процессами.
+- **`syszen explain [live|last|query]`** — каузальный разбор статтеров по 7 осям (`cpu_runqueue_contention`, `direct_reclaim_stall`, `swap_thrash_refault`, `vram_gtt_spill`, `io_wait_contention`, `irq_dpc_latency`, `thermal_limit`) с проверкой результата (`improved` / автоматический откат) и сводкой за сессию.
+- **`syszen ui --port=17878`** — защищённый локальный Web Cockpit (`127.0.0.1` + `#token=` из OS CSPRNG + строгий CSP) с 4 графиками в реальном времени.
+- **`syszen export-html report.html`** — автономный offline Flight Recorder HTML без внешних зависимостей.
+- **`syszen bench`** — A/B/B/A бенчмарк задержек wakeup под фоновой нагрузкой.
+
 ## Автодополнение команд (по желанию)
 
 ```bash
