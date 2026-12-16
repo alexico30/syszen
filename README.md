@@ -11,7 +11,8 @@
 </p>
 
 <p align="center">
-  <img alt="Version: v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-34d399?style=flat-square">
+  <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Version: v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-34d399?style=flat-square"></a>
   <img alt="Language: Rust pure std" src="https://img.shields.io/badge/Rust-pure%20std%20(0%20crates)-0284c7?style=flat-square">
   <img alt="Daemon RSS" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
