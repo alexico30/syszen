@@ -5,12 +5,14 @@ use crate::metrics::{collect_metrics, has_mount_opt, read_cpu_totals, PsiStats, 
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
+use crate::render;
 use crate::state::{find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot};
 use crate::sys::{
     clock_nanosleep_abstime, current_uid, disk_free_bytes, is_flock_held, now_monotonic_ms,
     now_monotonic_ns, poll_stdin_key, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
     set_timerslack_ns, use_color, RawTermGuard,
 };
+use crate::webui::{export_cockpit_html, serve_cockpit, stutter_state_path};
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -300,6 +302,9 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
     let mut sort = SortMode::Rss;
     let mut prev: PrevMap = HashMap::new();
     let mut prev_ms = now_monotonic_ms();
+    let mut psi_hist: Vec<f64> = Vec::with_capacity(32);
+    let mut stall_hist: Vec<f64> = Vec::with_capacity(32);
+    let style = render::UiStyle::detect();
     loop {
         let m = collect_metrics();
         let mut procs = collect_procs_light(Some(uid));
@@ -316,29 +321,58 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
             SortMode::Wake => rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(Ordering::Equal)),
         }
         let sort_name = match sort { SortMode::Rss => "pss/rss", SortMode::Write => "write", SortMode::Wake => "wakeups" };
-        let snap_line = match StateSnapshot::read_from(&state_path()) {
-            Some(s) if !s.is_stale(now_ms) => format!(
-                "mode={} hw_boost={} refault={}({:.2}x) advised={:.0}M",
-                s.mode,
-                s.helper.hw_boost,
-                s.refault.health,
-                s.refault.calibrated_factor_x1000 as f64 / 1000.0,
+        let snap = StateSnapshot::read_from(&state_path());
+        let (mode_str, hw_str, factor_str, advised_mb) = match snap {
+            Some(ref s) if !s.is_stale(now_ms) => (
+                s.mode.clone(),
+                if s.helper.hw_boost { "BOOST" } else { "idle" }.to_string(),
+                format!("{:.2}x", s.refault.calibrated_factor_x1000 as f64 / 1000.0),
                 (s.advised.cold_bytes_total + s.advised.pageout_bytes_total) as f64 / 1_048_576.0,
             ),
-            _ => "mode=fallback(daemon_offline)".to_string(),
+            _ => ("offline".to_string(), "-".to_string(), "1.00x".to_string(), 0.0),
         };
+        let stutter_json = fs::read_to_string(stutter_state_path()).unwrap_or_default();
+        let cur_stall = find_u64(&stutter_json, "stall_ms").unwrap_or(0) as f64;
+        let cur_cause = find_str(&stutter_json, "dominant").unwrap_or_else(|| "clean".into());
+        psi_hist.push(m.psi_mem.some10);
+        if psi_hist.len() > 24 { psi_hist.remove(0); }
+        stall_hist.push(cur_stall);
+        if stall_hist.len() > 24 { stall_hist.remove(0); }
+
+        let used_ratio = if m.mem.total_kb > 0 {
+            1.0 - (m.mem.avail_kb as f64 / m.mem.total_kb as f64)
+        } else {
+            0.0
+        };
+        let zram_mb = m.zram.compr_data_size as f64 / 1_048_576.0;
+        let zram_orig_mb = m.zram.orig_data_size as f64 / 1_048_576.0;
+        let gpu_line = m.gpus.iter().max_by_key(|g| g.vram_total_b).map_or_else(
+            || "none".to_string(),
+            |g| format!("{}% VRAM {:.1}/{:.1}G {:.0}C", g.gpu_busy_pct, g.vram_used_b as f64 / 1_073_741_824.0, g.vram_total_b as f64 / 1_073_741_824.0, g.temp_edge_c),
+        );
+        let box_w = style.width.clamp(72, 104);
+        let hdr_lines = vec![
+            format!("Mode: {:<12} HW: {:<6} Factor: {:<6} Advised: {:>5.0}M  Sort: {}",
+                mode_str, hw_str, factor_str, advised_mb, sort_name),
+            format!("RAM : {} ({:.1}/{:.1}G avail)  ZRAM: {:.0}/{:.0}M {}",
+                render::bar(used_ratio, 14, style.color, style.unicode),
+                gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb),
+                zram_mb, zram_orig_mb, m.zram.comp_algorithm),
+            format!("PSI : {} mem={:.2}%  GPU: {}",
+                render::sparkline(&psi_hist, 15.0, 16, style.unicode),
+                m.psi_mem.some10, gpu_line),
+            format!("DNA : {} stall={:.0}ms cause={} thr={:.2}",
+                render::sparkline(&stall_hist, 25.0, 16, style.unicode),
+                cur_stall, cur_cause, cfg.psi_memory_some10_threshold),
+        ];
         let mut frame = String::new();
-        frame.push_str(&format!("syszen watch  {snap_line}  sort={sort_name}  mem {:.1}/{:.1}G\x1b[K\n",
-            gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb)));
-        frame.push_str(&format!("PSI mem some10={:.2} io={:.2} irq={:.2}  zram={:.0}/{:.0}M ({})  threshold={:.2}\x1b[K\n",
-            m.psi_mem.some10, m.psi_io.some10, m.psi_irq.some10,
-            m.zram.compr_data_size as f64 / 1_048_576.0,
-            m.zram.orig_data_size as f64 / 1_048_576.0,
-            m.zram.comp_algorithm,
-            cfg.psi_memory_some10_threshold));
+        for row in render::panel("syszen watch", &hdr_lines, box_w, style.color, style.unicode) {
+            frame.push_str(&row);
+            frame.push_str("\x1b[K\n");
+        }
         frame.push_str(&format!("{:>7} {:<18} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}\x1b[K\n",
             "PID", "COMM", "RSS MiB", "PSS MiB", "SWAP MiB", "RD MB/s", "WR MB/s", "WAKE/s"));
-        for row in rows.iter().take(20) {
+        for row in rows.iter().take(16) {
             let p = &procs[row.0];
             frame.push_str(&format!("{:>7} {:<18.18} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>9.2} {:>9.0}\x1b[K\n",
                 p.pid, p.comm, p.rss_kb as f64 / 1024.0, p.pss_kb as f64 / 1024.0,
@@ -1193,4 +1227,137 @@ pub fn cmd_report(cfg: &Config) -> i32 {
     println!("- **Daemon running:** `{daemon_running}`");
     println!("- **Config invariants:** `{}`", if cfg.validate().is_empty() { "OK" } else { "INVALID" });
     0
+}
+
+fn measure_sleep_5ms(iters: usize) -> Vec<u64> {
+    let _ = set_timerslack_ns(1);
+    let mut out = Vec::with_capacity(iters);
+    let mut target = now_monotonic_ns() + 5_000_000;
+    for i in 0..(iters + 20) {
+        let _ = clock_nanosleep_abstime(target);
+        let wake = now_monotonic_ns();
+        if i >= 20 {
+            out.push(wake.saturating_sub(target) / 1000);
+        }
+        target = wake + 5_000_000;
+    }
+    out.sort_unstable();
+    out
+}
+
+fn mad(sorted: &[u64], median: u64) -> f64 {
+    if sorted.is_empty() {
+        return 1.0;
+    }
+    let mut devs: Vec<u64> = sorted.iter().map(|&v| v.abs_diff(median)).collect();
+    devs.sort_unstable();
+    (devs[devs.len() / 2] as f64).max(1.0)
+}
+
+pub fn cmd_bench(json: bool) -> i32 {
+    use std::sync::atomic::{AtomicBool, Ordering as AtoOrd};
+    use std::sync::Arc;
+
+    let m = collect_metrics();
+    let base = measure_sleep_5ms(200);
+    let base_p50 = percentile(&base, 50.0);
+    let base_p99 = percentile(&base, 99.0);
+
+    // Spawn 4 synthetic background CPU hogs and measure ABBA contention: normal priority vs SCHED_IDLE/nice=19
+    let stop = Arc::new(AtomicBool::new(false));
+    let low_prio = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for tid_idx in 0..4u64 {
+        let s = Arc::clone(&stop);
+        let lp = Arc::clone(&low_prio);
+        handles.push(std::thread::spawn(move || {
+            extern "C" {
+                fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            }
+            let mut acc = 0x535a_424eu64 ^ tid_idx;
+            let mut last_low = false;
+            while !s.load(AtoOrd::Relaxed) {
+                let want_low = lp.load(AtoOrd::Relaxed);
+                if want_low != last_low {
+                    // PRIO_PROCESS = 0, who = 0 (current thread TID on Linux)
+                    unsafe { setpriority(0, 0, if want_low { 19 } else { 0 }) };
+                    last_low = want_low;
+                }
+                for _ in 0..50_000 {
+                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(acc);
+                }
+                if want_low {
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+
+    // ABBA protocol: A (unclamped), B (deprioritized), B, A
+    let mut unclamped = Vec::new();
+    let mut clamped = Vec::new();
+    for phase in [false, true, true, false] {
+        low_prio.store(phase, AtoOrd::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        let mut s = measure_sleep_5ms(120);
+        if phase {
+            clamped.append(&mut s);
+        } else {
+            unclamped.append(&mut s);
+        }
+    }
+    stop.store(true, AtoOrd::SeqCst);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    unclamped.sort_unstable();
+    clamped.sort_unstable();
+    let unc_p50 = percentile(&unclamped, 50.0);
+    let unc_p99 = percentile(&unclamped, 99.0);
+    let clm_p50 = percentile(&clamped, 50.0);
+    let clm_p99 = percentile(&clamped, 99.0);
+    let pooled_mad = ((mad(&unclamped, unc_p50) + mad(&clamped, clm_p50)) / 2.0).max(1.0);
+    let effect_size = (unc_p50 as f64 - clm_p50 as f64) / pooled_mad;
+
+    if json {
+        println!(
+            r#"{{"schema_version":1,"cpu":"{}","sched_ext":"{}","base_p50_us":{},"base_p99_us":{},"unclamped_p50_us":{},"unclamped_p99_us":{},"clamped_p50_us":{},"clamped_p99_us":{},"effect_size_mad":{:.3}}}"#,
+            esc(&m.cpu_model), esc(&m.sched.sched_ext_ops),
+            base_p50, base_p99, unc_p50, unc_p99, clm_p50, clm_p99, effect_size
+        );
+    } else {
+        let style = render::UiStyle::detect();
+        let lines = vec![
+            format!("CPU: {}", m.cpu_model),
+            format!("Scheduler: {} (seed=0x535a424e)", m.sched.sched_ext_ops),
+            format!("Baseline (idle, 5ms)     : p50={}us   p99={}us", base_p50, base_p99),
+            format!("Unclamped 4x CPU hogs    : p50={}us   p99={}us", unc_p50, unc_p99),
+            format!("Isolated (nice=19/yield) : p50={}us   p99={}us", clm_p50, clm_p99),
+            format!("Contention reduction     : p50 {:+}us | effect size {:.2} MAD", clm_p50 as i64 - unc_p50 as i64, effect_size),
+        ];
+        for row in render::panel("syszen bench (ABBA)", &lines, style.width.clamp(76, 92), style.color, style.unicode) {
+            println!("{row}");
+        }
+    }
+    0
+}
+
+pub fn cmd_ui(port: u16) -> i32 {
+    serve_cockpit(port)
+}
+
+pub fn cmd_export_html(path: &str) -> i32 {
+    let p = std::path::Path::new(path);
+    match export_cockpit_html(p) {
+        Ok(()) => {
+            println!("exported Flight Recorder HTML to {}", p.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("syszen export-html: {e}");
+            1
+        }
+    }
 }

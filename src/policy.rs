@@ -12,6 +12,10 @@ use crate::state::{
     AdvisedSnapshot, HelperSnapshot, LastActionSnapshot, RefaultSnapshot, ScopeSnapshot,
     StateSnapshot, ThermalSnapshot, ZramSnapshot,
 };
+use crate::stutter::{
+    read_target_schedstat_ns, read_vmstat_stutter_raw, StutterSample, StutterShares,
+    StutterTracker,
+};
 use crate::sys::{
     current_pid, current_uid, disk_free_bytes, fadvise_willneed_path, ioprio_set_tid,
     notify_desktop, now_monotonic_ms, now_unix_secs, pidfd_open, seqpacket_connect,
@@ -150,6 +154,7 @@ pub struct PolicyEngine {
     thermal_throttled: bool,
     on_battery: bool,
     oomd_avoid_applied: HashSet<String>,
+    stutter: StutterTracker,
     shutdown_done: bool,
 }
 
@@ -205,6 +210,7 @@ impl PolicyEngine {
             thermal_throttled: false,
             on_battery: false,
             oomd_avoid_applied: HashSet::new(),
+            stutter: StutterTracker::default(),
             shutdown_done: false,
         }
     }
@@ -303,9 +309,118 @@ impl PolicyEngine {
 
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
+        self.observe_stutter_sample(now_ms, metrics, &owned);
         self.prune_states(now_ms);
         self.self_flush_profiles(now_ms);
         self.mode
+    }
+
+    pub fn last_stutter(&self) -> &StutterShares {
+        &self.stutter.last_shares
+    }
+
+    pub fn stutter_live_json(&self) -> String {
+        let sh = &self.stutter.last_shares;
+        let shares_arr = format!(
+            "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
+            sh.shares[0], sh.shares[1], sh.shares[2], sh.shares[3],
+            sh.shares[4], sh.shares[5], sh.shares[6]
+        );
+        let mut series = String::from("[");
+        for (i, pt) in self.stutter.ring.iter().enumerate() {
+            if i > 0 {
+                series.push(',');
+            }
+            series.push_str(&format!(
+                r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
+                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
+            ));
+        }
+        series.push(']');
+        format!(
+            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":{shares_arr},"unknown":{:.4},"series":{series}}}"#,
+            sh.stall_ms,
+            sh.dominant_label(),
+            sh.confidence,
+            sh.unknown
+        )
+    }
+
+    fn observe_stutter_sample(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+        let target = procs
+            .iter()
+            .filter(|p| is_game_process(p))
+            .max_by_key(|p| p.rss_kb)
+            .or_else(|| procs.iter().filter(|p| classify_role(p) != Role::Protected).max_by_key(|p| p.utime_ticks + p.stime_ticks));
+        let (target_pid, target_name, fg_majflt) = match target {
+            Some(p) => (p.pid, p.comm.clone(), p.majflt),
+            None => (0, String::new(), 0),
+        };
+        let (fg_run_delay_ns, fg_run_delay_sum_ns) = if target_pid > 0 {
+            read_target_schedstat_ns(target_pid)
+        } else {
+            (0, 0)
+        };
+        let (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty) =
+            read_vmstat_stutter_raw();
+        let gpu = metrics
+            .gpus
+            .iter()
+            .max_by_key(|g| g.vram_total_b);
+        let (vram_used, vram_total, gtt_used, gpu_busy, edge_c) = gpu.map_or((0, 0, 0, 0.0, 0.0), |g| {
+            (g.vram_used_b, g.vram_total_b, g.gtt_used_b, g.gpu_busy_pct as f64, g.temp_edge_c)
+        });
+        let temp_c = metrics.k10temp_c.unwrap_or(0.0).max(edge_c);
+        let sample = StutterSample {
+            t_mono_ns: now_ms.saturating_mul(1_000_000),
+            target_pid,
+            target_name,
+            fg_run_delay_ns,
+            fg_run_delay_sum_ns,
+            psi_cpu_some_us: metrics.psi_cpu.some_total_us,
+            psi_mem_some_us: metrics.psi_mem.some_total_us,
+            psi_mem_full_us: metrics.psi_mem.full_total_us,
+            psi_io_some_us: metrics.psi_io.some_total_us,
+            psi_io_full_us: metrics.psi_io.full_total_us,
+            psi_irq_us: metrics.psi_irq.some_total_us,
+            pgsteal_direct,
+            pgscan_direct,
+            allocstall,
+            refault_anon: metrics.vmstat.workingset_refault_anon,
+            fg_pgmajfault: fg_majflt,
+            writeback_bytes: nr_writeback.saturating_mul(4096),
+            file_dirty_bytes: nr_dirty.saturating_mul(4096),
+            vram_used,
+            vram_total,
+            gtt_used,
+            gpu_busy_pct: gpu_busy,
+            mem_busy_pct: 0.0,
+            temp_c,
+            temp_crit_c: 95.0,
+            freq_ratio: 1.0,
+            thermal_throttle_events: u64::from(self.thermal_throttled),
+            irq_rate_zscore: 0.0,
+            psi_irq_supported: metrics.psi_irq.present,
+            quality: if metrics.psi_mem.present && metrics.psi_cpu.present { 0.95 } else { 0.6 },
+        };
+        let _shares = self.stutter.observe(sample, now_ms);
+        if let Some(cause_idx) = self.stutter.triggered_cause() {
+            let cause = crate::stutter::CAUSES[cause_idx];
+            if cause_idx == 1 && !self.cfg.dry_run {
+                // Direct reclaim stall confirmed over 3 EWMA windows: accelerate level2 trim on top background scope
+                if let Some((cg, _)) = self
+                    .active_roles
+                    .iter()
+                    .find(|(_, r)| *r == Role::Background)
+                    .cloned()
+                {
+                    if self.stutter.can_act(&cg, cause, now_ms) {
+                        self.stutter.record_action(&cg, now_ms);
+                        self.try_reclaim(&cg, 64 * MIB);
+                    }
+                }
+            }
+        }
     }
 
     pub fn shutdown(&mut self) {

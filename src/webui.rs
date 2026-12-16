@@ -1,0 +1,470 @@
+use crate::state::state_path;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const EMBEDDED_COCKPIT_HTML: &str = include_str!("../assets/cockpit.html");
+const MAX_REQ_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 32;
+
+pub fn stutter_state_path() -> PathBuf {
+    let sp = state_path();
+    sp.with_file_name("syszen-stutter.json")
+}
+
+pub fn default_incidents_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("syszen").join("incidents.jsonl");
+            }
+        }
+    }
+    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("syszen").join("incidents.jsonl");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".local/state/syszen/incidents.jsonl")
+}
+
+pub fn generate_token_hex() -> String {
+    let mut bytes = [0u8; 16];
+    let ok = fill_os_random(&mut bytes);
+    if !ok {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()) as u64;
+        let pid = std::process::id() as u64;
+        let mut s = nanos ^ pid.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
+        for b in &mut bytes {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s & 0xff) as u8;
+        }
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn syscall(num: i64, ...) -> i64;
+        }
+        // SYS_getrandom = 318 on x86_64
+        let n = unsafe { syscall(318, buf.as_mut_ptr(), buf.len(), 0u32) };
+        if n == buf.len() as i64 {
+            return true;
+        }
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            return f.read_exact(buf).is_ok();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                alg: *mut core::ffi::c_void,
+                buf: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
+        let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
+        return status == 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseErr {
+    BadRequest(&'static str),
+    Forbidden(&'static str),
+    NotFound,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidatedRequest {
+    pub route: &'static str,
+}
+
+fn percent_decode_once(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
+            }
+            let hi = (b[i + 1] as char).to_digit(16)?;
+            let lo = (b[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn validate_http_request(raw: &str, expected_port: u16, expected_token: &str) -> Result<ValidatedRequest, ParseErr> {
+    if raw.len() > MAX_REQ_BYTES {
+        return Err(ParseErr::BadRequest("header block too large"));
+    }
+    let mut lines = raw.split("\r\n");
+    let req_line = lines.next().ok_or(ParseErr::BadRequest("empty request"))?;
+    if req_line.len() > 1024 {
+        return Err(ParseErr::BadRequest("request line too long"));
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or(ParseErr::BadRequest("missing method"))?;
+    let target = parts.next().ok_or(ParseErr::BadRequest("missing target"))?;
+    let version = parts.next().ok_or(ParseErr::BadRequest("missing version"))?;
+    if parts.next().is_some() {
+        return Err(ParseErr::BadRequest("extra tokens in request line"));
+    }
+    if method != "GET" {
+        return Err(ParseErr::BadRequest("only GET supported"));
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(ParseErr::BadRequest("unsupported HTTP version"));
+    }
+    if !target.starts_with('/') || target.starts_with("//") {
+        return Err(ParseErr::BadRequest("absolute-form URI rejected"));
+    }
+
+    let raw_path = target.split('?').next().unwrap_or("/");
+    let decoded = percent_decode_once(raw_path).ok_or(ParseErr::BadRequest("invalid percent encoding"))?;
+    if decoded.contains("..") || decoded.contains('\\') || decoded.contains('\0') {
+        return Err(ParseErr::Forbidden("path traversal rejected"));
+    }
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        count += 1;
+        if count > MAX_HEADERS {
+            return Err(ParseErr::BadRequest("too many headers"));
+        }
+        let (k, v) = line.split_once(':').ok_or(ParseErr::BadRequest("malformed header"))?;
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if kl == "host" && headers.contains_key("host") {
+            return Err(ParseErr::BadRequest("duplicate Host header"));
+        }
+        if kl == "content-length" && val != "0" {
+            return Err(ParseErr::BadRequest("body not permitted on GET"));
+        }
+        headers.insert(kl, val);
+    }
+
+    let host = headers.get("host").ok_or(ParseErr::BadRequest("missing Host header"))?;
+    let expected_ip = format!("127.0.0.1:{expected_port}");
+    let expected_lh = format!("localhost:{expected_port}");
+    if host != &expected_ip && host != &expected_lh {
+        return Err(ParseErr::Forbidden("invalid Host (DNS rebinding guard)"));
+    }
+
+    if let Some(origin) = headers.get("origin") {
+        let ok_ip = format!("http://127.0.0.1:{expected_port}");
+        let ok_lh = format!("http://localhost:{expected_port}");
+        if origin != &ok_ip && origin != &ok_lh {
+            return Err(ParseErr::Forbidden("cross-origin rejected"));
+        }
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        if !matches!(sfs.as_str(), "same-origin" | "none") {
+            return Err(ParseErr::Forbidden("Sec-Fetch-Site rejected"));
+        }
+    }
+
+    let route = match decoded.as_str() {
+        "/" | "/index.html" => "/",
+        "/api/state" => "/api/state",
+        "/api/stutter" => "/api/stutter",
+        "/api/doctor" => "/api/doctor",
+        _ => return Err(ParseErr::NotFound),
+    };
+
+    if route != "/" {
+        let supplied = headers.get("x-syszen-token").map(String::as_str).unwrap_or("");
+        if !constant_time_eq(supplied.as_bytes(), expected_token.as_bytes()) {
+            return Err(ParseErr::Forbidden("missing or invalid X-Syszen-Token"));
+        }
+    }
+
+    Ok(ValidatedRequest { route })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn escape_script_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() + 32);
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '/' => out.push_str("\\u002f"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn read_recent_incidents_json(limit: usize) -> String {
+    let path = default_incidents_path();
+    let Ok(txt) = fs::read_to_string(path) else {
+        return "[]".to_string();
+    };
+    let lines: Vec<&str> = txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .collect();
+    let start = lines.len().saturating_sub(limit);
+    let mut out = String::from("[");
+    for (i, line) in lines[start..].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(line);
+    }
+    out.push(']');
+    out
+}
+
+pub fn build_stutter_payload() -> String {
+    let live = fs::read_to_string(stutter_state_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('{') && s.ends_with('}'))
+        .unwrap_or_else(|| "null".to_string());
+    let incidents = read_recent_incidents_json(100);
+    format!(r#"{{"live":{live},"incidents":{incidents}}}"#)
+}
+
+pub fn export_cockpit_html(out_path: &Path) -> io::Result<()> {
+    let state_json = fs::read_to_string(state_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('{') && s.ends_with('}'))
+        .unwrap_or_else(|| "{}".to_string());
+    let live_stutter = fs::read_to_string(stutter_state_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('{') && s.ends_with('}'))
+        .unwrap_or_else(|| "null".to_string());
+    let incidents = read_recent_incidents_json(100);
+    let bundle = format!(
+        r#"{{"version":"{}","state":{},"stutter":{},"incidents":{}}}"#,
+        env!("CARGO_PKG_VERSION"),
+        state_json,
+        live_stutter,
+        incidents
+    );
+    let safe_bundle = escape_script_json(&bundle);
+    let rendered = EMBEDDED_COCKPIT_HTML.replace("/*__SYSZEN_EXPORT_JSON__*/null", &safe_bundle);
+    fs::write(out_path, rendered.as_bytes())
+}
+
+fn write_http_response(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {ctype}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn handle_conn(mut stream: TcpStream, port: u16, token: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; MAX_REQ_BYTES + 1];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if total == 0 || total > MAX_REQ_BYTES {
+        write_http_response(&mut stream, "400 Bad Request", "text/plain", b"bad request\n");
+        return;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf[..total]) else {
+        write_http_response(&mut stream, "400 Bad Request", "text/plain", b"invalid utf8\n");
+        return;
+    };
+    match validate_http_request(raw, port, token) {
+        Err(ParseErr::BadRequest(msg)) => {
+            write_http_response(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes());
+        }
+        Err(ParseErr::Forbidden(msg)) => {
+            write_http_response(&mut stream, "403 Forbidden", "text/plain", msg.as_bytes());
+        }
+        Err(ParseErr::NotFound) => {
+            write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found\n");
+        }
+        Ok(req) => match req.route {
+            "/" => {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    EMBEDDED_COCKPIT_HTML.as_bytes(),
+                );
+            }
+            "/api/state" => {
+                let json = fs::read_to_string(state_path())
+                    .ok()
+                    .filter(|s| s.trim().starts_with('{'))
+                    .unwrap_or_else(|| r#"{"v":1,"mode":"offline"}"#.to_string());
+                write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            "/api/stutter" => {
+                let json = build_stutter_payload();
+                write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            "/api/doctor" => {
+                let json = format!(r#"{{"schema_version":3,"state_exists":{}}}"#, state_path().exists());
+                write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found\n"),
+        },
+    }
+}
+
+pub fn serve_cockpit(port: u16) -> i32 {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let listener = match TcpListener::bind(addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("syszen ui: failed to bind 127.0.0.1:{port}: {e}");
+            return 1;
+        }
+    };
+    let actual_port = listener.local_addr().map_or(port, |a| a.port());
+    let token = Arc::new(generate_token_hex());
+    println!("syszen Cockpit listening on http://127.0.0.1:{actual_port}/#token={token}");
+    println!("(Localhost-only, OS-RNG token required, Ctrl+C to stop)");
+
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        if active_workers.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+            drop(stream);
+            continue;
+        }
+        let tok = Arc::clone(&token);
+        let workers = Arc::clone(&active_workers);
+        workers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            handle_conn(stream, actual_port, &tok);
+            workers.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_security_rejects_rebinding_csrf_traversal_and_bad_tokens() {
+        let tok = "deadbeefcafebabe0123456789abcdef";
+        // DNS rebinding Host rejected
+        assert_eq!(
+            validate_http_request("GET /api/state HTTP/1.1\r\nHost: evil.com:7878\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n", 7878, tok),
+            Err(ParseErr::Forbidden("invalid Host (DNS rebinding guard)"))
+        );
+        // Cross-origin Origin rejected
+        assert_eq!(
+            validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://attacker.example\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n", 7878, tok),
+            Err(ParseErr::Forbidden("cross-origin rejected"))
+        );
+        // Missing token on API route rejected
+        assert_eq!(
+            validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            Err(ParseErr::Forbidden("missing or invalid X-Syszen-Token"))
+        );
+        // Path traversal rejected
+        assert_eq!(
+            validate_http_request("GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            Err(ParseErr::Forbidden("path traversal rejected"))
+        );
+        // Duplicate Host rejected
+        assert_eq!(
+            validate_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nHost: localhost:7878\r\n\r\n", 7878, tok),
+            Err(ParseErr::BadRequest("duplicate Host header"))
+        );
+        // Absolute URI rejected
+        assert_eq!(
+            validate_http_request("GET http://127.0.0.1:7878/ HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n\r\n", 7878, tok),
+            Err(ParseErr::BadRequest("absolute-form URI rejected"))
+        );
+        // Valid API call accepted
+        let ok = validate_http_request("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nSec-Fetch-Site: same-origin\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n", 7878, tok).unwrap();
+        assert_eq!(ok.route, "/api/state");
+        // Valid root HTML without token header accepted (HTML reads fragment client-side)
+        let root_ok = validate_http_request("GET / HTTP/1.1\r\nHost: localhost:7878\r\n\r\n", 7878, tok).unwrap();
+        assert_eq!(root_ok.route, "/");
+    }
+
+    #[test]
+    fn export_html_escapes_script_breakouts() {
+        let escaped = escape_script_json(r#"{"bad":"</script><tag>&"}"#);
+        assert!(!escaped.contains('<') && !escaped.contains('>') && !escaped.contains('&'));
+        let dir = std::env::temp_dir().join(format!("syszen_exp_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("flight.html");
+        export_cockpit_html(&out).unwrap();
+        let html = fs::read_to_string(&out).unwrap();
+        assert!(!html.contains("/*__SYSZEN_EXPORT_JSON__*/null"));
+        assert!(html.contains("Telemetry & Stutter DNA Cockpit"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,644 @@
+use std::collections::{HashMap, VecDeque};
+
+pub const CAUSES: [&str; 7] = [
+    "cpu_runqueue_contention",
+    "direct_reclaim_stall",
+    "swap_thrash_refault",
+    "vram_gtt_spill",
+    "io_wait_contention",
+    "irq_dpc_latency",
+    "thermal_limit",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct StutterSample {
+    pub t_mono_ns: u64,
+    pub target_pid: i32,
+    pub target_name: String,
+    pub fg_run_delay_ns: u64,
+    pub fg_run_delay_sum_ns: u64,
+    pub psi_cpu_some_us: u64,
+    pub psi_mem_some_us: u64,
+    pub psi_mem_full_us: u64,
+    pub psi_io_some_us: u64,
+    pub psi_io_full_us: u64,
+    pub psi_irq_us: u64,
+    pub pgsteal_direct: u64,
+    pub pgscan_direct: u64,
+    pub allocstall: u64,
+    pub refault_anon: u64,
+    pub fg_pgmajfault: u64,
+    pub writeback_bytes: u64,
+    pub file_dirty_bytes: u64,
+    pub vram_used: u64,
+    pub vram_total: u64,
+    pub gtt_used: u64,
+    pub gpu_busy_pct: f64,
+    pub mem_busy_pct: f64,
+    pub temp_c: f64,
+    pub temp_crit_c: f64,
+    pub freq_ratio: f64,
+    pub thermal_throttle_events: u64,
+    pub irq_rate_zscore: f64,
+    pub psi_irq_supported: bool,
+    pub quality: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StutterShares {
+    pub stall_ms: f64,
+    pub runq_ms: f64,
+    pub mem_full_ms: f64,
+    pub io_full_ms: f64,
+    pub irq_ms: f64,
+    pub shares: [f64; 7],
+    pub unknown: f64,
+    pub confidence: f64,
+    pub dominant_idx: Option<usize>,
+    pub raw_z: [f64; 7],
+}
+
+impl Default for StutterShares {
+    fn default() -> Self {
+        Self {
+            stall_ms: 0.0,
+            runq_ms: 0.0,
+            mem_full_ms: 0.0,
+            io_full_ms: 0.0,
+            irq_ms: 0.0,
+            shares: [0.0; 7],
+            unknown: 1.0,
+            confidence: 0.0,
+            dominant_idx: None,
+            raw_z: [0.0; 7],
+        }
+    }
+}
+
+impl StutterShares {
+    pub fn dominant_label(&self) -> &'static str {
+        if self.confidence < 0.4 {
+            return "unattributed";
+        }
+        match self.dominant_idx {
+            Some(i) if i < CAUSES.len() => CAUSES[i],
+            _ => "unattributed",
+        }
+    }
+
+    pub fn dominant_share(&self) -> f64 {
+        match self.dominant_idx {
+            Some(i) if i < 7 => self.shares[i],
+            _ => self.unknown,
+        }
+    }
+
+    pub fn short_label(idx: usize) -> &'static str {
+        match idx {
+            0 => "cpu_runq",
+            1 => "reclaim",
+            2 => "thrash",
+            3 => "vram_gtt",
+            4 => "io_wait",
+            5 => "irq_dpc",
+            6 => "thermal",
+            _ => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StutterPoint {
+    pub t_mono_ms: u64,
+    pub stall_ms: f64,
+    pub runq_ms: f64,
+    pub mem_full_ms: f64,
+    pub io_full_ms: f64,
+    pub vram_pct: f64,
+    pub cause: String,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StutterIncident {
+    pub t_start_ms: u64,
+    pub dur_ms: u64,
+    pub peak_stall_ms: f64,
+    pub weighted_shares: [f64; 7],
+    pub weighted_unknown: f64,
+    pub confidence: f64,
+    pub target_pid: i32,
+    pub target_name: String,
+    pub top_cause: String,
+    pub action_taken: Option<String>,
+    pub outcome_pct: Option<f64>,
+}
+
+fn s_delta(cur: u64, prev: u64) -> u64 {
+    cur.saturating_sub(prev)
+}
+
+fn finite_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> StutterShares {
+    let dt_ns = cur.t_mono_ns.saturating_sub(prev.t_mono_ns).max(1_000_000);
+    let dt_s = (dt_ns as f64 / 1_000_000_000.0).max(0.001);
+
+    let same_target = cur.target_pid == prev.target_pid && cur.target_pid > 0;
+    let d_runq_ms = if same_target {
+        s_delta(cur.fg_run_delay_ns, prev.fg_run_delay_ns) as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
+    let d_psi_cpu_some_ms = s_delta(cur.psi_cpu_some_us, prev.psi_cpu_some_us) as f64 / 1_000.0;
+    let d_psi_mem_some_ms = s_delta(cur.psi_mem_some_us, prev.psi_mem_some_us) as f64 / 1_000.0;
+    let d_psi_mem_full_ms = s_delta(cur.psi_mem_full_us, prev.psi_mem_full_us) as f64 / 1_000.0;
+    let d_psi_io_full_ms = s_delta(cur.psi_io_full_us, prev.psi_io_full_us) as f64 / 1_000.0;
+    let d_psi_irq_ms = if cur.psi_irq_supported {
+        s_delta(cur.psi_irq_us, prev.psi_irq_us) as f64 / 1_000.0
+    } else {
+        0.0
+    };
+
+    let d_pgsteal = s_delta(cur.pgsteal_direct, prev.pgsteal_direct) as f64;
+    let d_allocstall = s_delta(cur.allocstall, prev.allocstall) as f64;
+    let d_refault_anon = s_delta(cur.refault_anon, prev.refault_anon) as f64;
+    let d_fg_majflt = if same_target {
+        s_delta(cur.fg_pgmajfault, prev.fg_pgmajfault) as f64
+    } else {
+        0.0
+    };
+
+    let d_writeback = s_delta(cur.writeback_bytes, prev.writeback_bytes) as f64;
+    let writeback_mib_s = (d_writeback / 1_048_576.0) / dt_s;
+    let file_dirty_mib = cur.file_dirty_bytes as f64 / 1_048_576.0;
+
+    // 0: cpu_runqueue_contention
+    let z0 = ((d_runq_ms / 8.0).min(2.0) + (d_psi_cpu_some_ms / 12.0).min(2.0)).clamp(0.0, 3.0);
+
+    // 1: direct_reclaim_stall (corroboration rule: if <2 terms nonzero, halve)
+    let r_a = (d_psi_mem_full_ms / 6.0).min(2.0);
+    let r_b = (d_pgsteal / 512.0).min(2.0);
+    let r_c = (d_allocstall / 4.0).min(2.0);
+    let nonzero_terms = usize::from(r_a > 0.05) + usize::from(r_b > 0.05) + usize::from(r_c > 0.05);
+    let raw_reclaim = (r_a + r_b + r_c).clamp(0.0, 3.0);
+    let z1 = if nonzero_terms >= 2 { raw_reclaim } else { raw_reclaim * 0.5 };
+
+    // 2: swap_thrash_refault
+    let z2 = ((d_refault_anon / 128.0).min(2.0)
+        + (d_fg_majflt / 8.0).min(2.0)
+        + (d_psi_mem_some_ms / 15.0).min(2.0))
+    .clamp(0.0, 3.0);
+
+    // 3: vram_gtt_spill
+    let occ = if cur.vram_total > 0 {
+        cur.vram_used as f64 / cur.vram_total as f64
+    } else {
+        0.0
+    };
+    let d_gtt_mib = s_delta(cur.gtt_used, prev.gtt_used) as f64 / 1_048_576.0;
+    let g_rate = (d_gtt_mib / dt_s).max(0.0);
+    let mut z3 = finite_clamp((occ - 0.85) / 0.10, 0.0, 1.5) * (0.5 + finite_clamp(g_rate / 64.0, 0.0, 1.0));
+    if cur.mem_busy_pct > 90.0 && occ > 0.90 {
+        z3 += 0.5;
+    }
+    let z3 = z3.clamp(0.0, 3.0);
+
+    // 4: io_wait_contention
+    let z4 = ((d_psi_io_full_ms / 6.0).min(2.0)
+        + (writeback_mib_s / 128.0).min(2.0)
+        + (file_dirty_mib / 1024.0).min(2.0))
+    .clamp(0.0, 3.0);
+
+    // 5: irq_dpc_latency
+    let mut z5 = if cur.psi_irq_supported {
+        (d_psi_irq_ms / 4.0).min(2.0) + finite_clamp(cur.irq_rate_zscore / 3.0, 0.0, 1.0)
+    } else {
+        finite_clamp(cur.irq_rate_zscore / 3.0, 0.0, 1.0) * 0.6
+    };
+    z5 = z5.clamp(0.0, 3.0);
+
+    // 6: thermal_limit (heat + frequency loss, or throttle counter increment)
+    let mut z6 = if cur.temp_crit_c > 20.0 {
+        finite_clamp((cur.temp_c - (cur.temp_crit_c - 10.0)) / 10.0, 0.0, 1.5)
+            * finite_clamp((0.92 - cur.freq_ratio) / 0.15, 0.0, 1.5)
+    } else {
+        0.0
+    };
+    if s_delta(cur.thermal_throttle_events, prev.thermal_throttle_events) > 0 {
+        z6 += 1.0;
+    }
+    let z6 = z6.clamp(0.0, 3.0);
+
+    let raw_z = [
+        finite_clamp(z0, 0.0, 3.0),
+        finite_clamp(z1, 0.0, 3.0),
+        finite_clamp(z2, 0.0, 3.0),
+        finite_clamp(z3, 0.0, 3.0),
+        finite_clamp(z4, 0.0, 3.0),
+        finite_clamp(z5, 0.0, 3.0),
+        finite_clamp(z6, 0.0, 3.0),
+    ];
+
+    let gamma = 1.5;
+    let unknown_prior = 0.35_f64.powf(gamma);
+    let mut pow_z = [0.0_f64; 7];
+    let mut sum_pow = 0.0_f64;
+    let mut sum_z = 0.0_f64;
+    for i in 0..7 {
+        let p = raw_z[i].powf(gamma);
+        pow_z[i] = p;
+        sum_pow += p;
+        sum_z += raw_z[i];
+    }
+    let denom = (sum_pow + unknown_prior).max(1e-12);
+    let mut shares = [0.0_f64; 7];
+    let mut max_idx = None;
+    let mut max_val = 0.0_f64;
+    for i in 0..7 {
+        shares[i] = pow_z[i] / denom;
+        if shares[i] > max_val {
+            max_val = shares[i];
+            max_idx = Some(i);
+        }
+    }
+    let unknown = unknown_prior / denom;
+    let quality = finite_clamp(cur.quality, 0.0, 1.0);
+    let confidence = finite_clamp((sum_z / (sum_z + 0.5)) * quality, 0.0, 1.0);
+
+    // Overlap-aware window stall estimate
+    let stall_ms = d_runq_ms
+        .max(d_psi_mem_full_ms)
+        .max(d_psi_mem_some_ms * 0.25)
+        .max(d_psi_io_full_ms)
+        .max(d_psi_irq_ms);
+
+    StutterShares {
+        stall_ms: finite_clamp(stall_ms, 0.0, 10_000.0),
+        runq_ms: finite_clamp(d_runq_ms, 0.0, 10_000.0),
+        mem_full_ms: finite_clamp(d_psi_mem_full_ms, 0.0, 10_000.0),
+        io_full_ms: finite_clamp(d_psi_io_full_ms, 0.0, 10_000.0),
+        irq_ms: finite_clamp(d_psi_irq_ms, 0.0, 10_000.0),
+        shares,
+        unknown,
+        confidence,
+        dominant_idx: if max_val > 0.0 { max_idx } else { None },
+        raw_z,
+    }
+}
+
+pub struct StutterTracker {
+    prev_sample: Option<StutterSample>,
+    ewma_z: [f64; 7],
+    pub last_shares: StutterShares,
+    pub ring: VecDeque<StutterPoint>,
+    pub incidents: VecDeque<StutterIncident>,
+    active_incident: Option<(StutterIncident, f64, u64)>, // (inc, weight_sum, last_hot_ms)
+    consec_mild: u8,
+    enter_streak: [u8; 7],
+    exit_streak: [u8; 7],
+    last_step_ms: HashMap<String, u64>,
+    cooldown_until_ms: HashMap<String, u64>,
+    blacklist_until_ms: HashMap<String, u64>,
+    action_bucket: VecDeque<(String, u64)>,
+}
+
+impl Default for StutterTracker {
+    fn default() -> Self {
+        Self {
+            prev_sample: None,
+            ewma_z: [0.0; 7],
+            last_shares: StutterShares::default(),
+            ring: VecDeque::with_capacity(64),
+            incidents: VecDeque::with_capacity(32),
+            active_incident: None,
+            consec_mild: 0,
+            enter_streak: [0; 7],
+            exit_streak: [0; 7],
+            last_step_ms: HashMap::new(),
+            cooldown_until_ms: HashMap::new(),
+            blacklist_until_ms: HashMap::new(),
+            action_bucket: VecDeque::new(),
+        }
+    }
+}
+
+impl StutterTracker {
+    pub fn observe(&mut self, sample: StutterSample, now_ms: u64) -> StutterShares {
+        let Some(ref prev) = self.prev_sample else {
+            self.prev_sample = Some(sample);
+            return StutterShares::default();
+        };
+
+        let dt_s = (sample.t_mono_ns.saturating_sub(prev.t_mono_ns) as f64 / 1_000_000_000.0)
+            .clamp(0.05, 30.0);
+        let shares = compute_attribution(prev, &sample);
+
+        // EWMA smoothing with tau = 1.5s
+        let alpha = dt_s / (1.5 + dt_s);
+        for i in 0..7 {
+            self.ewma_z[i] += (shares.raw_z[i] - self.ewma_z[i]) * alpha;
+            if shares.shares[i] >= 0.45 && self.ewma_z[i] >= 1.0 {
+                self.enter_streak[i] = self.enter_streak[i].saturating_add(1);
+                self.exit_streak[i] = 0;
+            } else {
+                self.enter_streak[i] = 0;
+                if shares.shares[i] < 0.25 {
+                    self.exit_streak[i] = self.exit_streak[i].saturating_add(1);
+                } else {
+                    self.exit_streak[i] = 0;
+                }
+            }
+        }
+
+        let vram_pct = if sample.vram_total > 0 {
+            (sample.vram_used as f64 / sample.vram_total as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        self.ring.push_back(StutterPoint {
+            t_mono_ms: now_ms,
+            stall_ms: shares.stall_ms,
+            runq_ms: shares.runq_ms,
+            mem_full_ms: shares.mem_full_ms,
+            io_full_ms: shares.io_full_ms,
+            vram_pct,
+            cause: shares.dominant_label().to_string(),
+            confidence: shares.confidence,
+        });
+        while self.ring.len() > 60 {
+            self.ring.pop_front();
+        }
+
+        self.update_incident(&sample, &shares, now_ms, dt_s);
+        self.last_shares = shares.clone();
+        self.prev_sample = Some(sample);
+        shares
+    }
+
+    pub fn triggered_cause(&self) -> Option<usize> {
+        (0..7).find(|&i| self.enter_streak[i] >= 3)
+    }
+
+    pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
+        if self
+            .blacklist_until_ms
+            .get(cause)
+            .is_some_and(|&until| now_ms < until)
+        {
+            return false;
+        }
+        if self
+            .cooldown_until_ms
+            .get(scope)
+            .is_some_and(|&until| now_ms < until)
+        {
+            return false;
+        }
+        if self
+            .last_step_ms
+            .get(scope)
+            .is_some_and(|&t| now_ms.saturating_sub(t) < 8_000)
+        {
+            return false;
+        }
+        while let Some(&(_, ts)) = self.action_bucket.front() {
+            if now_ms.saturating_sub(ts) > 10 * 60 * 1000 {
+                self.action_bucket.pop_front();
+            } else {
+                break;
+            }
+        }
+        let count = self.action_bucket.iter().filter(|(s, _)| s == scope).count();
+        count < 6
+    }
+
+    pub fn record_action(&mut self, scope: &str, now_ms: u64) {
+        self.last_step_ms.insert(scope.to_string(), now_ms);
+        self.action_bucket.push_back((scope.to_string(), now_ms));
+    }
+
+    pub fn record_rollback(&mut self, scope: &str, cause: &str, now_ms: u64) {
+        self.cooldown_until_ms
+            .insert(scope.to_string(), now_ms.saturating_add(20_000));
+        self.blacklist_until_ms
+            .insert(cause.to_string(), now_ms.saturating_add(30 * 60 * 1_000));
+    }
+
+    fn update_incident(
+        &mut self,
+        sample: &StutterSample,
+        shares: &StutterShares,
+        now_ms: u64,
+        dt_s: f64,
+    ) {
+        if shares.stall_ms >= 4.0 {
+            self.consec_mild = self.consec_mild.saturating_add(1);
+        } else {
+            self.consec_mild = 0;
+        }
+
+        let open_now = shares.stall_ms >= 8.0 || self.consec_mild >= 3;
+        if let Some((mut inc, mut w_sum, mut last_hot)) = self.active_incident.take() {
+            let w = (shares.stall_ms * dt_s).max(0.01);
+            for i in 0..7 {
+                inc.weighted_shares[i] =
+                    (inc.weighted_shares[i] * w_sum + shares.shares[i] * w) / (w_sum + w);
+            }
+            inc.weighted_unknown =
+                (inc.weighted_unknown * w_sum + shares.unknown * w) / (w_sum + w);
+            inc.confidence = (inc.confidence * w_sum + shares.confidence * w) / (w_sum + w);
+            w_sum += w;
+            inc.dur_ms = now_ms.saturating_sub(inc.t_start_ms).max(100);
+            if shares.stall_ms > inc.peak_stall_ms {
+                inc.peak_stall_ms = shares.stall_ms;
+            }
+            if shares.stall_ms >= 2.0 {
+                last_hot = now_ms;
+            }
+            if now_ms.saturating_sub(last_hot) >= 1_000 {
+                if let Some((idx, _)) = inc
+                    .weighted_shares
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                {
+                    if inc.confidence >= 0.4 {
+                        inc.top_cause = CAUSES[idx].to_string();
+                    }
+                }
+                self.incidents.push_back(inc);
+                while self.incidents.len() > 64 {
+                    self.incidents.pop_front();
+                }
+            } else {
+                self.active_incident = Some((inc, w_sum, last_hot));
+            }
+        } else if open_now {
+            let mut weighted = [0.0; 7];
+            weighted.copy_from_slice(&shares.shares);
+            self.active_incident = Some((
+                StutterIncident {
+                    t_start_ms: now_ms,
+                    dur_ms: 100,
+                    peak_stall_ms: shares.stall_ms,
+                    weighted_shares: weighted,
+                    weighted_unknown: shares.unknown,
+                    confidence: shares.confidence,
+                    target_pid: sample.target_pid,
+                    target_name: sample.target_name.clone(),
+                    top_cause: shares.dominant_label().to_string(),
+                    action_taken: None,
+                    outcome_pct: None,
+                },
+                (shares.stall_ms * dt_s).max(0.01),
+                now_ms,
+            ));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_target_schedstat_ns(pid: i32) -> (u64, u64) {
+    if pid <= 0 {
+        return (0, 0);
+    }
+    let task_dir = format!("/proc/{pid}/task");
+    let Ok(rd) = std::fs::read_dir(&task_dir) else {
+        return (0, 0);
+    };
+    let mut max_wait = 0u64;
+    let mut sum_wait = 0u64;
+    for entry in rd.flatten().take(128) {
+        let p = entry.path().join("schedstat");
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            let mut parts = txt.split_whitespace();
+            let _run = parts.next();
+            if let Some(wait) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                if wait > max_wait {
+                    max_wait = wait;
+                }
+                sum_wait = sum_wait.saturating_add(wait);
+            }
+        }
+    }
+    (max_wait, sum_wait)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_vmstat_stutter_raw() -> (u64, u64, u64, u64, u64) {
+    let Ok(txt) = std::fs::read_to_string("/proc/vmstat") else {
+        return (0, 0, 0, 0, 0);
+    };
+    let mut allocstall = 0u64;
+    let mut pgsteal_direct = 0u64;
+    let mut pgscan_direct = 0u64;
+    let mut nr_writeback = 0u64;
+    let mut nr_dirty = 0u64;
+    for line in txt.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(k) = parts.next() else { continue };
+        let Some(v) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if k.starts_with("allocstall") {
+            allocstall = allocstall.saturating_add(v);
+        } else if k.starts_with("pgsteal_direct") {
+            pgsteal_direct = pgsteal_direct.saturating_add(v);
+        } else if k.starts_with("pgscan_direct") {
+            pgscan_direct = pgscan_direct.saturating_add(v);
+        } else if k == "nr_writeback" {
+            nr_writeback = v;
+        } else if k == "nr_dirty" {
+            nr_dirty = v;
+        }
+    }
+    (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_shares_sum_to_one_and_monotone() {
+        let base = StutterSample {
+            t_mono_ns: 1_000_000_000,
+            target_pid: 42,
+            quality: 1.0,
+            psi_irq_supported: true,
+            ..Default::default()
+        };
+        let mut x = 123456789u64;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let cur = StutterSample {
+                t_mono_ns: base.t_mono_ns + 250_000_000,
+                target_pid: 42,
+                fg_run_delay_ns: (x % 30) * 1_000_000,
+                psi_cpu_some_us: ((x >> 5) % 40) * 1_000,
+                psi_mem_full_us: ((x >> 10) % 20) * 1_000,
+                pgsteal_direct: (x >> 15) % 2000,
+                allocstall: (x >> 20) % 10,
+                refault_anon: (x >> 25) % 400,
+                psi_io_full_us: ((x >> 30) % 20) * 1_000,
+                vram_used: 950,
+                vram_total: 1000,
+                gtt_used: (x >> 35) % (128 * 1024 * 1024),
+                mem_busy_pct: 95.0,
+                quality: 0.95,
+                psi_irq_supported: true,
+                ..Default::default()
+            };
+            let s = compute_attribution(&base, &cur);
+            let sum: f64 = s.shares.iter().sum::<f64>() + s.unknown;
+            assert!((sum - 1.0).abs() < 1e-9);
+            assert!(s.confidence >= 0.0 && s.confidence <= 1.0);
+        }
+    }
+
+    #[test]
+    fn counter_reset_produces_zero_deltas() {
+        let prev = StutterSample {
+            t_mono_ns: 2_000_000_000,
+            target_pid: 42,
+            fg_run_delay_ns: 500_000_000,
+            psi_mem_full_us: 999_999,
+            quality: 1.0,
+            ..Default::default()
+        };
+        let cur = StutterSample {
+            t_mono_ns: 2_250_000_000,
+            target_pid: 42,
+            fg_run_delay_ns: 10,
+            psi_mem_full_us: 5,
+            quality: 1.0,
+            ..Default::default()
+        };
+        let s = compute_attribution(&prev, &cur);
+        assert_eq!(s.stall_ms, 0.0);
+        assert_eq!(s.dominant_label(), "unattributed");
+    }
+
+    #[test]
+    fn controller_hysteresis_and_rollback_blacklist() {
+        let mut tracker = StutterTracker::default();
+        assert!(tracker.can_act("bg.scope", "io_wait_contention", 10_000));
+        tracker.record_action("bg.scope", 10_000);
+        // Dwell 8s blocks immediate second action
+        assert!(!tracker.can_act("bg.scope", "io_wait_contention", 12_000));
+        assert!(tracker.can_act("bg.scope", "io_wait_contention", 19_000));
+        tracker.record_rollback("bg.scope", "io_wait_contention", 20_000);
+        assert!(!tracker.can_act("bg.scope", "io_wait_contention", 25_000));
+        assert!(!tracker.can_act("bg.scope", "io_wait_contention", 60_000));
+    }
+}

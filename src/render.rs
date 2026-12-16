@@ -1,0 +1,267 @@
+use crate::stutter::StutterShares;
+
+#[derive(Debug, Clone, Copy)]
+pub struct UiStyle {
+    pub color: bool,
+    pub unicode: bool,
+    pub width: usize,
+}
+
+impl UiStyle {
+    pub fn detect() -> Self {
+        let color = is_stdout_tty()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("CLICOLOR").as_deref() != Ok("0");
+        let dumb = std::env::var("TERM").as_deref() == Ok("dumb");
+        Self {
+            color,
+            unicode: !dumb,
+            width: terminal_width(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_stdout_tty() -> bool {
+    crate::sys::stdout_is_tty()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_stdout_tty() -> bool {
+    std::env::var_os("WT_SESSION").is_some() || std::env::var_os("TERM").is_some()
+}
+
+pub fn terminal_width() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Winsize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+        extern "C" {
+            fn ioctl(fd: i32, req: u64, ...) -> i32;
+        }
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        if unsafe { ioctl(1, 0x5413, &mut ws) } == 0 && ws.ws_col >= 40 {
+            return usize::from(ws.ws_col);
+        }
+    }
+    if let Ok(cols) = std::env::var("COLUMNS") {
+        if let Ok(w) = cols.trim().parse::<usize>() {
+            if w >= 40 {
+                return w;
+            }
+        }
+    }
+    80
+}
+
+pub fn paint(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Counts visible column width ignoring ANSI SGR escape sequences.
+pub fn visible_width(s: &str) -> usize {
+    let mut w = 0usize;
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ch == 'm' {
+                in_esc = false;
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            in_esc = true;
+            continue;
+        }
+        w += 1;
+    }
+    w
+}
+
+pub fn sparkline(values: &[f64], max_scale: f64, width: usize, unicode: bool) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    const ASCII: [char; 8] = ['.', ':', '-', '=', '+', '*', '#', '%'];
+    let glyphs = if unicode { &BLOCKS } else { &ASCII };
+    if width == 0 {
+        return String::new();
+    }
+    let scale = max_scale.max(1e-6);
+    let mut out = String::with_capacity(width);
+    let pad = width.saturating_sub(values.len());
+    for _ in 0..pad {
+        out.push(glyphs[0]);
+    }
+    let slice = if values.len() > width {
+        &values[values.len() - width..]
+    } else {
+        values
+    };
+    for &v in slice {
+        let ratio = if v.is_finite() {
+            (v / scale).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idx = ((ratio * 7.0).round() as usize).min(7);
+        out.push(glyphs[idx]);
+    }
+    out
+}
+
+pub fn bar(ratio: f64, width: usize, color: bool, unicode: bool) -> String {
+    let r = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill = (r * width as f64).round() as usize;
+    let empty = width.saturating_sub(fill);
+    let (f_ch, e_ch) = if unicode { ("█", "░") } else { ("#", "-") };
+    let filled = f_ch.repeat(fill);
+    let unfilled = e_ch.repeat(empty);
+    let colored_fill = if !color {
+        filled
+    } else if r >= 0.85 {
+        paint(true, "31", &filled)
+    } else if r >= 0.65 {
+        paint(true, "33", &filled)
+    } else {
+        paint(true, "36", &filled)
+    };
+    format!("{colored_fill}{unfilled} {:>3.0}%", r * 100.0)
+}
+
+pub fn dna_bar(shares: &StutterShares, width: usize, color: bool, unicode: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let codes = ["36", "33", "35", "34", "31", "93", "91"];
+    let glyph = if unicode { "█" } else { "#" };
+    let unk_glyph = if unicode { "░" } else { "." };
+
+    let mut counts = [0usize; 7];
+    let mut used = 0usize;
+    for i in 0..7 {
+        let c = (shares.shares[i] * width as f64).round() as usize;
+        let clamped = c.min(width.saturating_sub(used));
+        counts[i] = clamped;
+        used += clamped;
+    }
+    let unk = width.saturating_sub(used);
+
+    let mut out = String::new();
+    for (i, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let seg = glyph.repeat(c);
+            out.push_str(&paint(color, codes[i], &seg));
+        }
+    }
+    if unk > 0 {
+        let seg = unk_glyph.repeat(unk);
+        out.push_str(&paint(color, "90", &seg));
+    }
+    out
+}
+
+pub fn panel(title: &str, lines: &[String], width: usize, color: bool, unicode: bool) -> Vec<String> {
+    let w = width.max(24);
+    let inner = w.saturating_sub(4);
+    let (tl, tr, bl, br, hz, vt) = if unicode {
+        ("╭", "╮", "╰", "╯", "─", "│")
+    } else {
+        ("+", "+", "+", "+", "-", "|")
+    };
+    let clean_title = format!(" {title} ");
+    let title_vis = visible_width(&clean_title).min(inner);
+    let right_dash = w.saturating_sub(3 + title_vis);
+    let top_title = if color {
+        paint(true, "1;36", &clean_title)
+    } else {
+        clean_title
+    };
+    let mut out = Vec::with_capacity(lines.len() + 2);
+    out.push(format!("{tl}{hz}{top_title}{}{tr}", hz.repeat(right_dash)));
+    for line in lines {
+        let vis = visible_width(line);
+        if vis <= inner {
+            let pad = " ".repeat(inner - vis);
+            out.push(format!("{vt} {line}{pad} {vt}"));
+        } else {
+            let truncated: String = strip_ansi_truncate(line, inner);
+            let pad = " ".repeat(inner.saturating_sub(visible_width(&truncated)));
+            out.push(format!("{vt} {truncated}{pad} {vt}"));
+        }
+    }
+    out.push(format!("{bl}{}{br}", hz.repeat(w.saturating_sub(2))));
+    out
+}
+
+fn strip_ansi_truncate(s: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut vis = 0usize;
+    let mut in_esc = false;
+    let mut saw_ansi = false;
+    for ch in s.chars() {
+        if in_esc {
+            out.push(ch);
+            if ch == 'm' {
+                in_esc = false;
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            in_esc = true;
+            saw_ansi = true;
+            out.push(ch);
+            continue;
+        }
+        if vis >= max_cols {
+            break;
+        }
+        out.push(ch);
+        vis += 1;
+    }
+    if saw_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_panel_alignment_widths_60_80_100() {
+        for width in [60usize, 80, 100] {
+            let lines = vec![
+                format!("RAM  {}  {}", bar(0.61, 10, true, true), sparkline(&[1.0, 4.0, 8.0, 2.0], 10.0, 8, true)),
+                format!("DNA  {}", dna_bar(&StutterShares::default(), 20, true, true)),
+            ];
+            let rendered = panel("syszen", &lines, width, true, true);
+            for row in rendered {
+                assert_eq!(visible_width(&row), width, "row width mismatch for {width}: {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparkline_fixed_scale_bounded() {
+        let sp = sparkline(&[0.0, 5.0, 10.0, 50.0, f64::NAN], 10.0, 5, true);
+        assert_eq!(sp, "▁▅██▁");
+    }
+}

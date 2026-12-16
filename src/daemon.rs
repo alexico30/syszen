@@ -4,6 +4,7 @@ use crate::metrics::{collect_metrics, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::state::state_path;
+use crate::webui::stutter_state_path;
 use crate::sys::{
     acquire_flock, current_uid, disk_free_bytes, now_monotonic_ms, now_unix_secs, open_psi_trigger,
     sd_notify, Epoll, EpollEvent, Inotify, SignalFd, TimerFd, EPOLLERR, EPOLLHUP, EPOLLIN,
@@ -240,6 +241,11 @@ fn tick_once(
         *last_state_write_ms = now_ms;
         let snap = policy.snapshot(&m, now_ms, *state_seq);
         let _ = snap.write_atomic(&state_path());
+        let st_path = stutter_state_path();
+        let st_tmp = st_path.with_file_name(format!("syszen-stutter.tmp.{}", std::process::id()));
+        if fs::write(&st_tmp, policy.stutter_live_json()).is_ok() {
+            let _ = fs::rename(&st_tmp, &st_path);
+        }
     }
 
     if force_doctor || now_ms.saturating_sub(*last_doctor_ms) >= 30 * 60 * 1000 {
@@ -427,6 +433,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     }
     policy.shutdown();
     let _ = fs::remove_file(state_path());
+    let _ = fs::remove_file(stutter_state_path());
     let _ = sd_notify("STOPPING=1\n");
     exit_code
 }
