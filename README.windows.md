@@ -1,26 +1,67 @@
 # syszen — `windows` branch (Windows 10/11 Port)
 
-Нативный порт **syszen** под **Windows 10 / 11 (`x86_64`)** на чистом Rust (`std` + прямой Win32 FFI в `kernel32`, `psapi`, `powrprof`, `winmm`, `user32`, `advapi32`) без сторонних крейтов.
+## Требования (Prerequisites)
 
-## Сборка на Windows
+Перед запуском любых команд ниже нужно:
 
-Требуется только стандартный Rust (`x86_64-pc-windows-msvc` или `gnu`):
+- Windows 10/11 `x86_64`, PowerShell и доступ в интернет.
+- Для установки одной командой — `winget` (Microsoft App Installer; обычно уже есть в Windows 10/11). Bootstrap сам скачает недостающие Git, Rust через `rustup` и Visual Studio 2022 Build Tools с C++ workload; установщики Git/Build Tools могут попросить права администратора.
+- Для ручной сборки — заранее установленные Git, Rust через `rustup` (`stable-x86_64-pc-windows-msvc`) и Visual Studio 2022 Build Tools с workload **Desktop development with C++** / компонентом MSVC x64. Без Build Tools сборка падает на отсутствующем `linker.exe`.
+- Перейти в корневую директорию клонированного репозитория командой `cd` — туда, где лежат `Cargo.toml` и папка `packaging`. Например:
 
 ```powershell
+cd "$HOME\syszen"
+Test-Path .\Cargo.toml   # должно вернуть True
+```
+
+Если `Test-Path` вернул `False`, вы не в корне репозитория: команды вида `cargo build` и `.\packaging\windows\...` из другой папки закономерно дадут «не найдено».
+
+## Установка одной командой (рекомендуется)
+
+Откройте PowerShell и выполните одну команду — она скачает недостающие зависимости, клонирует ветку `windows` в `$HOME\syszen` (или аккуратно обновит чистый существующий checkout), создаст конфиг `%APPDATA%\syszen\config`, если его ещё нет, соберёт release, поставит задачу автозапуска и запустит daemon:
+
+```powershell
+irm https://raw.githubusercontent.com/alexico30/syszen/windows/packaging/windows/bootstrap.ps1 | iex
+```
+
+Если репозиторий уже клонирован, тот же bootstrap запускается из его корня:
+
+```powershell
+cd "$HOME\syszen"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\bootstrap.ps1
+```
+
+Полезные параметры локального запуска: `-InstallDir D:\Apps\syszen` (другая папка), `-SkipTask` (только скачать/собрать, без автозапуска), `-NoStart` (поставить задачу, но не запускать сейчас). Существующий конфиг и незакоммиченные изменения bootstrap не затирает: при грязном checkout он остановится и скажет, что делать.
+
+Нативный порт **syszen** под **Windows 10 / 11 (`x86_64`)** на чистом Rust (`std` + прямой Win32 FFI в `kernel32`, `psapi`, `powrprof`, `winmm`, `user32`, `advapi32`) без сторонних крейтов.
+
+## Ручная сборка на Windows
+
+Если зависимости из раздела «Требования» уже стоят, а репозиторий клонирован (если нет: `git clone --branch windows https://github.com/alexico30/syszen.git`, затем `cd syszen`):
+
+```powershell
+cd "$HOME\syszen"
+rustup toolchain install stable-x86_64-pc-windows-msvc --profile default
+rustup default stable-x86_64-pc-windows-msvc
 cargo test --all-targets --locked
 cargo build --release --locked
 # или сборка + упаковка релизного ZIP-архива в 1 команду:
-.\packaging\windows\build-release.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build-release.ps1
 ```
 
 Бинарник появится в `target\release\syszen.exe` (при использовании `build-release.ps1` готовый архив с SHA-256 появится в `dist\syszen-v1.0.0-windows-x86_64.zip`). Скрипт релиза сначала проверяет `cargo fmt`/`clippy`, очищает staging-папку в `dist` и кладёт в архив `syszen.conf.example`.
 
+Частые ошибки: `cargo` не найден — закройте и заново откройте PowerShell после установки Rust или выполните `$env:Path += ";$HOME\.cargo\bin"`; запуск `.ps1` запрещён политикой — используйте форму с `-ExecutionPolicy Bypass -File`, как выше; `linker.exe` не найден — не установлен C++ workload из Build Tools, проще всего прогнать bootstrap одной командой.
+
 ## Автозапуск в 1 команду (без прав администратора)
 
+Сначала соберите проект (bootstrap выше делает это сам), затем из корня репозитория:
+
 ```powershell
-.\packaging\windows\install-task.ps1
+cd "$HOME\syszen"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\install-task.ps1
 # удалить задачу автозапуска:
-.\packaging\windows\uninstall-task.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\uninstall-task.ps1
 ```
 
 Задача запускается для текущего пользователя с небольшой задержкой после входа (по умолчанию 15 с, меняется через `-DelaySeconds`), не плодит дубли (`MultipleInstances=IgnoreNew`) и перезапускается при сбое.

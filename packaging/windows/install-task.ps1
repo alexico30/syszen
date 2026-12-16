@@ -5,7 +5,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Resolved = (Resolve-Path $ExePath).Path
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+    throw "syszen.exe was not found at '$ExePath'. Build it first from the repository root (cargo build --release --locked) or run packaging/windows/bootstrap.ps1."
+}
+$Resolved = (Resolve-Path -LiteralPath $ExePath).Path
 $TaskName = "syszen-user-daemon"
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 

@@ -3,6 +3,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$CargoBin = Join-Path $HOME ".cargo/bin"
+if ((Test-Path $CargoBin) -and ($env:Path -notlike "*$CargoBin*")) {
+    $env:Path = "$CargoBin;$env:Path"
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "cargo was not found. Install Rust via rustup, reopen PowerShell, or run packaging/windows/bootstrap.ps1 from the repository root."
+}
 if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
     throw "Invalid version '$Version' (expected something like v1.0.0)"
 }

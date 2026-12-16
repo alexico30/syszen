@@ -8,6 +8,7 @@
 - Require an interactive-user UID for helper zram/gaming-hardware actions without letting zram maintenance claim hardware ownership.
 - Sandbox the user systemd service, make `make check` enforce formatting and clippy, and align CI/release handling for `main`, `my-pc`, and `windows` branches.
 - On Windows, honor whitelist classification in daemon snapshots, exclude the foreground app from stutter actions, throttle profile/runtime JSON writes, prune stale process tracking, and harden the release/autostart PowerShell scripts.
+- Add a Windows bootstrap installer and prerequisites-first README so Git, Rust/MSVC, the `windows` checkout, config, build, and logon task can be set up with one PowerShell command.
 
 ## v1.0.0 (2026-12-16)
 
