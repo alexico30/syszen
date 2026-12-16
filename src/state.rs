@@ -1,8 +1,30 @@
-use crate::sys::{current_pid, current_uid, now_monotonic_ms, now_unix_secs};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn os_pid() -> i32 {
+    std::process::id() as i32
+}
+
+fn os_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(target_os = "linux")]
+fn os_monotonic_ms() -> u64 {
+    crate::sys::now_monotonic_ms()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZramSnapshot {
@@ -111,9 +133,9 @@ impl Default for StateSnapshot {
         Self {
             v: 1,
             seq: 0,
-            pid: current_pid(),
-            ts_mono_ms: now_monotonic_ms(),
-            ts_wall_s: now_unix_secs(),
+            pid: os_pid(),
+            ts_mono_ms: os_monotonic_ms(),
+            ts_wall_s: os_unix_secs(),
             mode: "desktop".to_string(),
             mode_since_mono_ms: 0,
             tick_ms: 15_000,
@@ -179,12 +201,24 @@ pub fn state_path() -> PathBuf {
             return PathBuf::from(dir).join("syszen-state.json");
         }
     }
-    let uid = current_uid();
-    let run_dir = PathBuf::from(format!("/run/user/{uid}"));
-    if run_dir.is_dir() {
-        return run_dir.join("syszen-state.json");
+    #[cfg(target_os = "linux")]
+    {
+        let uid = crate::sys::current_uid();
+        let run_dir = PathBuf::from(format!("/run/user/{uid}"));
+        if run_dir.is_dir() {
+            return run_dir.join("syszen-state.json");
+        }
+        return std::env::temp_dir().join(format!("syszen-{uid}-state.json"));
     }
-    std::env::temp_dir().join(format!("syszen-{uid}-state.json"))
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("syszen").join("syszen-state.json");
+            }
+        }
+        std::env::temp_dir().join("syszen-state.json")
+    }
 }
 
 fn json_esc(s: &str) -> String {
@@ -319,16 +353,15 @@ impl StateSnapshot {
         let tmp = path.with_file_name(format!(
             "{}.tmp.{}",
             path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
-            current_pid()
+            os_pid()
         ));
         let payload = self.to_json();
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(&tmp)?;
             file.write_all(payload.as_bytes())?;
         }
         fs::rename(&tmp, path)

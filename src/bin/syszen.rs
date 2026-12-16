@@ -1,6 +1,9 @@
 use std::env;
 use syszen::config::Config;
+#[cfg(target_os = "linux")]
 use syszen::{cli, daemon};
+#[cfg(target_os = "windows")]
+use syszen::windows::{cli, daemon};
 
 fn print_help() {
     println!("syszen {} - system zen daemon and diagnostics", env!("CARGO_PKG_VERSION"));

@@ -1,12 +1,25 @@
-pub mod cgroup;
-pub mod clean;
-pub mod cli;
 pub mod config;
-pub mod daemon;
-pub mod metrics;
-pub mod policy;
-pub mod procfs;
 pub mod profile;
-pub mod proto;
 pub mod state;
+
+#[cfg(target_os = "linux")]
+pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod clean;
+#[cfg(target_os = "linux")]
+pub mod cli;
+#[cfg(target_os = "linux")]
+pub mod daemon;
+#[cfg(target_os = "linux")]
+pub mod metrics;
+#[cfg(target_os = "linux")]
+pub mod policy;
+#[cfg(target_os = "linux")]
+pub mod procfs;
+#[cfg(target_os = "linux")]
+pub mod proto;
+#[cfg(target_os = "linux")]
 pub mod sys;
+
+#[cfg(target_os = "windows")]
+pub mod windows;

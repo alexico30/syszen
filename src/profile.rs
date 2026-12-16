@@ -1,9 +1,20 @@
-use crate::sys::{current_pid, now_unix_secs};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn os_pid() -> u32 {
+    std::process::id()
+}
+
+fn os_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 const MAX_PROFILES: usize = 128;
 
@@ -24,6 +35,14 @@ pub struct ProfileStore {
 }
 
 pub fn profiles_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("syszen").join("profiles.tsv");
+            }
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.is_empty() {
             return PathBuf::from(xdg).join("syszen/profiles.tsv");
@@ -131,7 +150,7 @@ impl ProfileStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_file_name(format!("profiles.tsv.tmp.{}", current_pid()));
+        let tmp = path.with_file_name(format!("profiles.tsv.tmp.{}", os_pid()));
         let mut rows: Vec<&AppProfile> = self.profiles.values().collect();
         rows.sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
         let mut content = String::from("# key\tewma_pss_kb\tpeak_pss_kb\tsamples\trefault_hits\tlast_seen_unix\n");
@@ -142,12 +161,11 @@ impl ProfileStore {
             ));
         }
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts.open(&tmp)?;
             f.write_all(content.as_bytes())?;
         }
         fs::rename(&tmp, path)?;
@@ -177,7 +195,7 @@ impl ProfileStore {
             entry.peak_pss_kb = pss_kb;
         }
         entry.samples = entry.samples.saturating_add(1);
-        entry.last_seen_unix = now_unix.max(now_unix_secs());
+        entry.last_seen_unix = now_unix.max(os_unix_secs());
         self.dirty = true;
         if self.profiles.len() > MAX_PROFILES + 16 {
             self.prune_oldest();
@@ -277,7 +295,7 @@ mod tests {
             .unwrap();
         assert!(low >= 2 * 1024 * 1024 * 1024);
 
-        let dir = std::env::temp_dir().join(format!("syszen_prof_test_{}", current_pid()));
+        let dir = std::env::temp_dir().join(format!("syszen_prof_test_{}", os_pid()));
         let path = dir.join("profiles.tsv");
         store.save_atomic(&path).unwrap();
         let loaded = ProfileStore::load_from(&path);

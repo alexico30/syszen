@@ -1,6 +1,8 @@
 // Привилегированный helper syszen: process_madvise, zram и gaming HW boost.
 // Только std и syszen; все ошибки обрабатываются без паник.
 
+#[cfg(target_os = "linux")]
+mod linux_impl {
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -648,7 +650,7 @@ fn run() -> io::Result<()> {
     }
 }
 
-fn main() -> std::process::ExitCode {
+pub fn entry() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -707,4 +709,16 @@ mod tests {
         assert!(!has_active_recomp_algorithm("zstd lz4\n"));
         assert!(!has_active_recomp_algorithm("[]\n"));
     }
+}
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    linux_impl::entry()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("syszen-helper is only supported on Linux (on Windows use `syszen` directly)");
+    std::process::ExitCode::FAILURE
 }
