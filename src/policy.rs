@@ -1,0 +1,1774 @@
+use crate::cgroup::{CgroupManager, ScopeRole};
+use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem};
+use crate::config::Config;
+use crate::metrics::SystemMetrics;
+use crate::procfs::{enrich_proc, list_tids, ProcEntry};
+use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
+use crate::proto::{
+    HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE,
+    HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
+};
+use crate::state::{
+    AdvisedSnapshot, HelperSnapshot, LastActionSnapshot, RefaultSnapshot, ScopeSnapshot,
+    StateSnapshot, ThermalSnapshot, ZramSnapshot,
+};
+use crate::sys::{
+    current_pid, current_uid, disk_free_bytes, ioprio_set_tid, notify_desktop, now_monotonic_ms,
+    now_unix_secs, pidfd_open, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const GAMING_CONFIRM_MS: u64 = 1_000;
+const GAMING_EXIT_MS: u64 = 8_000;
+const ROLE_APPLY_MS: u64 = 5_000;
+const LEVEL1_MS: u64 = 60_000;
+const LEVEL2_MS: u64 = 30_000;
+const LEVEL3_MS: u64 = 45_000;
+const CLEAN_MS: u64 = 6 * 60 * 60 * 1_000;
+const ZRAM_MS: u64 = 30 * 60 * 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Desktop,
+    Gaming,
+    Build,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Protected,
+    Game,
+    Background,
+    Indexer,
+}
+
+impl Role {
+    fn priority(self) -> u8 {
+        match self {
+            Role::Protected => 4,
+            Role::Game => 3,
+            Role::Indexer => 2,
+            Role::Background => 1,
+        }
+    }
+    fn scope(self) -> ScopeRole {
+        match self {
+            Role::Protected => ScopeRole::Protected,
+            Role::Game => ScopeRole::Game,
+            Role::Background => ScopeRole::Background,
+            Role::Indexer => ScopeRole::Indexer,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProcState {
+    comm: String,
+    cgroup: String,
+    last_cpu_ticks: u64,
+    last_active_ms: u64,
+    last_seen_ms: u64,
+    oom_sent: Option<i32>,
+}
+
+impl ProcState {
+    fn idle_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.last_active_ms)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    pid: i32,
+    starttime: u64,
+    comm: String,
+    cgroup: String,
+    role: Role,
+    private_pss_kb: u64,
+    idle_ms: u64,
+}
+
+impl Candidate {
+    fn score(&self) -> u128 {
+        self.idle_ms as u128 * self.private_pss_kb as u128
+    }
+}
+
+pub struct PolicyEngine {
+    cfg: Config,
+    mode: Mode,
+    mode_since_ms: u64,
+    cgroup_mgr: CgroupManager,
+    profiles: ProfileStore,
+    proc_states: HashMap<(i32, u64), ProcState>,
+    clamped_cgroups: HashSet<String>,
+    clamp_levels: HashMap<String, (u64, u64, u64)>,
+    unclamp_good_since_ms: Option<u64>,
+    gaming_candidate_since: Option<u64>,
+    gaming_absent_since: Option<u64>,
+    thermal_hot_since_ms: Option<u64>,
+    thermal_cool_since_ms: Option<u64>,
+    last_role_apply_ms: Option<u64>,
+    last_level1_ms: Option<u64>,
+    last_level2_ms: Option<u64>,
+    last_level3_ms: Option<u64>,
+    last_clean_ms: Option<u64>,
+    last_zram_ms: Option<u64>,
+    last_zram_recomp_ms: Option<u64>,
+    zram_recomp_skip_until_ms: u64,
+    last_profile_save_ms: Option<u64>,
+    last_psi_mem_full_us: Option<(u64, u64)>,
+    psi_mem_full_stall_ms_s: u64,
+    prev_refault: Option<(u64, u64)>,
+    refault_factor_permille: u64,
+    refault_per_gib_x1000: u64,
+    prev_swapfile_used_bytes: Option<u64>,
+    last_avail_mb: u64,
+    last_total_mb: u64,
+    current_now_ms: u64,
+    helper_backoff_until_ms: u64,
+    helper_connected: bool,
+    helper_calls_ok: u64,
+    helper_calls_err: u64,
+    helper_last_error: String,
+    cold_bytes_total: u64,
+    pageout_bytes_total: u64,
+    zram_recompressed_saved_bytes_total: u64,
+    recent_trimmed_apps: VecDeque<(u64, String)>,
+    telemetry_ring: VecDeque<(u64, u64, u64, u64, u64)>,
+    last_action: Option<LastActionSnapshot>,
+    active_roles: Vec<(String, Role)>,
+    hardware_applied: bool,
+    last_hw_heartbeat_ms: u64,
+    thermal_throttled: bool,
+    shutdown_done: bool,
+}
+
+impl PolicyEngine {
+    pub fn new(cfg: Config) -> Self {
+        let now_ms = now_monotonic_ms();
+        Self {
+            cfg,
+            mode: Mode::Desktop,
+            mode_since_ms: now_ms,
+            cgroup_mgr: CgroupManager::default(),
+            profiles: ProfileStore::load_default(),
+            proc_states: HashMap::new(),
+            clamped_cgroups: HashSet::new(),
+            clamp_levels: HashMap::new(),
+            unclamp_good_since_ms: None,
+            gaming_candidate_since: None,
+            gaming_absent_since: None,
+            thermal_hot_since_ms: None,
+            thermal_cool_since_ms: None,
+            last_role_apply_ms: None,
+            last_level1_ms: None,
+            last_level2_ms: None,
+            last_level3_ms: None,
+            last_clean_ms: None,
+            last_zram_ms: None,
+            last_zram_recomp_ms: None,
+            zram_recomp_skip_until_ms: 0,
+            last_profile_save_ms: None,
+            last_psi_mem_full_us: None,
+            psi_mem_full_stall_ms_s: 0,
+            prev_refault: None,
+            refault_factor_permille: 1_000,
+            refault_per_gib_x1000: 0,
+            prev_swapfile_used_bytes: None,
+            last_avail_mb: u64::MAX,
+            last_total_mb: 16_384,
+            current_now_ms: now_ms,
+            helper_backoff_until_ms: 0,
+            helper_connected: false,
+            helper_calls_ok: 0,
+            helper_calls_err: 0,
+            helper_last_error: String::new(),
+            cold_bytes_total: 0,
+            pageout_bytes_total: 0,
+            zram_recompressed_saved_bytes_total: 0,
+            recent_trimmed_apps: VecDeque::new(),
+            telemetry_ring: VecDeque::new(),
+            last_action: None,
+            active_roles: Vec::new(),
+            hardware_applied: false,
+            last_hw_heartbeat_ms: 0,
+            thermal_throttled: false,
+            shutdown_done: false,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn mode_since_ms(&self) -> u64 {
+        self.mode_since_ms
+    }
+
+    pub fn refault_factor_permille(&self) -> u64 {
+        self.refault_factor_permille
+    }
+
+    pub fn hardware_applied(&self) -> bool {
+        self.hardware_applied
+    }
+
+    pub fn thermal_throttled(&self) -> bool {
+        self.thermal_throttled
+    }
+
+    pub fn update_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+    }
+
+    pub fn poll_interval_ms(&self) -> u64 {
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        if self.mode != Mode::Desktop
+            || self.gaming_candidate_since.is_some()
+            || self.gaming_absent_since.is_some()
+            || self.last_avail_mb < eff.low_mem_cold_mb
+        {
+            self.cfg.active_poll_ms.max(50)
+        } else {
+            self.cfg.idle_poll_ms.max(self.cfg.active_poll_ms).max(50)
+        }
+    }
+
+    pub fn tick(&mut self, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
+        self.tick_at(now_monotonic_ms(), metrics, procs)
+    }
+
+    pub fn tick_at(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
+        self.current_now_ms = now_ms;
+        self.shutdown_done = false;
+        let owned = self.enriched_copy(procs);
+        self.update_proc_states(now_ms, &owned);
+        self.update_profiles(now_ms, &owned);
+        self.calibrate_refault(now_ms, metrics);
+
+        if let Some((prev_us, prev_t)) = self.last_psi_mem_full_us {
+            let dt_ms = now_ms.saturating_sub(prev_t);
+            if dt_ms >= 200 {
+                let du = metrics.psi_mem.full_total_us.saturating_sub(prev_us);
+                self.psi_mem_full_stall_ms_s = du / dt_ms;
+            }
+        }
+        self.last_psi_mem_full_us = Some((metrics.psi_mem.full_total_us, now_ms));
+
+        let avail_mb = metrics.mem.avail_kb / 1024;
+        self.last_avail_mb = avail_mb;
+        if metrics.mem.total_kb > 0 {
+            self.last_total_mb = (metrics.mem.total_kb / 1024).max(512);
+        }
+        let old_mode = self.mode;
+        let new_mode = self.decide_mode(now_ms, metrics, &owned);
+        self.mode = new_mode;
+        if old_mode != new_mode {
+            self.mode_since_ms = now_ms;
+        }
+
+        self.apply_roles(now_ms, metrics, &owned, old_mode != new_mode);
+
+        if old_mode != new_mode {
+            self.on_mode_transition(old_mode, new_mode, avail_mb, &owned);
+        }
+
+        self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
+        self.apply_oom_scores(now_ms, &owned);
+
+        if new_mode == Mode::Gaming {
+            self.update_thermal_backoff(now_ms, metrics);
+        } else {
+            self.thermal_throttled = false;
+            self.thermal_hot_since_ms = None;
+            self.thermal_cool_since_ms = None;
+            self.memory_pressure_tick(now_ms, metrics, avail_mb, &owned);
+        }
+
+        self.periodic_zram(now_ms, metrics);
+        self.periodic_clean(now_ms);
+        self.prune_states(now_ms);
+        self.self_flush_profiles(now_ms);
+        self.mode
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        let _ = self.profiles.save_atomic(&profiles_path());
+        let clamped: Vec<String> = self.clamped_cgroups.drain().collect();
+        self.clamp_levels.clear();
+        if !self.cfg.dry_run {
+            for cgroup in clamped {
+                let _ = self.cgroup_mgr.set_memory_high(&cgroup, None);
+            }
+            self.cgroup_mgr.restore_all();
+        }
+        if self.hardware_applied {
+            let req = HelperRequest::new(HelperCmd::SetGamingHw);
+            self.send_helper(req, None);
+            self.hardware_applied = false;
+        }
+    }
+
+    fn enriched_copy(&self, procs: &[ProcEntry]) -> Vec<ProcEntry> {
+        let mut owned = procs.to_vec();
+        let mut heavy: Vec<usize> = owned
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.rss_kb >= self.cfg.min_rss_kb && !p.enriched)
+            .map(|(idx, _)| idx)
+            .collect();
+        heavy.sort_by(|a, b| owned[*b].rss_kb.cmp(&owned[*a].rss_kb));
+        for idx in heavy.into_iter().take(25) {
+            enrich_proc(&mut owned[idx]);
+            if owned[idx].pss_kb == 0 {
+                owned[idx].pss_kb = owned[idx].rss_kb;
+            }
+        }
+        for proc_entry in &mut owned {
+            if proc_entry.pss_kb == 0 {
+                proc_entry.pss_kb = proc_entry.rss_kb;
+            }
+        }
+        owned
+    }
+
+    fn update_proc_states(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        for proc_entry in procs {
+            let cpu_ticks = proc_entry
+                .utime_ticks
+                .saturating_add(proc_entry.stime_ticks);
+            let key = (proc_entry.pid, proc_entry.starttime);
+            match self.proc_states.get_mut(&key) {
+                Some(state) => {
+                    let delta = cpu_ticks.saturating_sub(state.last_cpu_ticks);
+                    if delta > 2 {
+                        state.last_active_ms = now_ms;
+                    }
+                    state.last_cpu_ticks = cpu_ticks;
+                    state.last_seen_ms = now_ms;
+                    state.comm.clone_from(&proc_entry.comm);
+                    state.cgroup.clone_from(&proc_entry.cgroup);
+                }
+                None => {
+                    self.proc_states.insert(
+                        key,
+                        ProcState {
+                            comm: proc_entry.comm.clone(),
+                            cgroup: proc_entry.cgroup.clone(),
+                            last_cpu_ticks: cpu_ticks,
+                            last_active_ms: now_ms,
+                            last_seen_ms: now_ms,
+                            oom_sent: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn prune_states(&mut self, now_ms: u64) {
+        self.proc_states
+            .retain(|_, state| now_ms.saturating_sub(state.last_seen_ms) < 10 * 60 * 1_000);
+    }
+
+    fn decide_mode(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
+        let game_present = procs.iter().any(is_game_process);
+        let gpu_load = is_gpu_gaming_load(metrics);
+        let build_present = is_build_load(procs);
+
+        if game_present {
+            self.gaming_absent_since = None;
+            if self.mode == Mode::Gaming || gpu_load {
+                self.gaming_candidate_since = None;
+                return Mode::Gaming;
+            }
+            let since = *self.gaming_candidate_since.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= GAMING_CONFIRM_MS {
+                self.gaming_candidate_since = None;
+                return Mode::Gaming;
+            }
+        } else {
+            self.gaming_candidate_since = None;
+            if self.mode == Mode::Gaming {
+                let since = *self.gaming_absent_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) < GAMING_EXIT_MS {
+                    return Mode::Gaming;
+                }
+                self.gaming_absent_since = None;
+            }
+        }
+
+        if build_present {
+            Mode::Build
+        } else {
+            Mode::Desktop
+        }
+    }
+
+    fn on_mode_transition(
+        &mut self,
+        old_mode: Mode,
+        new_mode: Mode,
+        avail_mb: u64,
+        procs: &[ProcEntry],
+    ) {
+        self.apply_hardware(new_mode == Mode::Gaming);
+        if self.cfg.enable_notify && !self.cfg.dry_run {
+            let body = match new_mode {
+                Mode::Gaming => "Gaming mode enabled (DMA latency, 3D profile, background clamped)",
+                Mode::Build => "Build mode enabled",
+                Mode::Desktop => "Desktop mode restored",
+            };
+            notify_desktop("low", "syszen", body);
+        }
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        if new_mode == Mode::Gaming && avail_mb < eff.pregame_flush_avail_mb {
+            let batch = self.cfg.madv_pregame_mb.saturating_mul(MIB);
+            self.run_pageout(procs, batch, 30_000);
+            self.last_level3_ms = Some(self.current_now_ms);
+        }
+        if old_mode == Mode::Gaming && new_mode != Mode::Gaming {
+            self.clean_all();
+            self.last_clean_ms = Some(self.current_now_ms);
+        }
+    }
+
+    fn apply_roles(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        force: bool,
+    ) {
+        if self.cfg.dry_run {
+            return;
+        }
+        if !force {
+            if let Some(last) = self.last_role_apply_ms {
+                if now_ms.saturating_sub(last) < ROLE_APPLY_MS {
+                    return;
+                }
+            }
+        }
+        self.last_role_apply_ms = Some(now_ms);
+        let mut by_cgroup: HashMap<String, Role> = HashMap::new();
+        for proc_entry in procs {
+            if proc_entry.cgroup.is_empty() {
+                continue;
+            }
+            let role = classify_role(proc_entry);
+            let replace = by_cgroup
+                .get(&proc_entry.cgroup)
+                .map_or(true, |old| role.priority() > old.priority());
+            if replace {
+                by_cgroup.insert(proc_entry.cgroup.clone(), role);
+            }
+            if role == Role::Indexer {
+                for tid in list_tids(proc_entry.pid) {
+                    let _ = ioprio_set_tid(tid, true);
+                }
+            }
+        }
+        let total_ram_bytes = metrics.mem.total_kb.saturating_mul(1024);
+        let gaming_active = self.mode == Mode::Gaming;
+        let allow_freeze = self.cfg.enable_cgroup_freeze && gaming_active;
+        let mut active: Vec<(String, Role)> = Vec::new();
+        for (cgroup, role) in by_cgroup {
+            let game_low = if role == Role::Game {
+                let key = normalize_app_key(&cgroup);
+                self.profiles.recommended_game_low_bytes(&key, total_ram_bytes)
+            } else {
+                None
+            };
+            let _ = self.cgroup_mgr.apply_role_tuned(
+                &cgroup,
+                role.scope(),
+                gaming_active,
+                allow_freeze,
+                total_ram_bytes,
+                game_low,
+                self.thermal_throttled,
+            );
+            active.push((cgroup, role));
+        }
+        self.active_roles = active;
+    }
+
+    fn candidates(&self, now_ms: u64, procs: &[ProcEntry]) -> Vec<Candidate> {
+        procs
+            .iter()
+            .map(|proc_entry| {
+                let idle_ms = self
+                    .proc_states
+                    .get(&(proc_entry.pid, proc_entry.starttime))
+                    .map_or(0, |state| state.idle_ms(now_ms));
+                Candidate {
+                    pid: proc_entry.pid,
+                    starttime: proc_entry.starttime,
+                    comm: proc_entry.comm.clone(),
+                    cgroup: proc_entry.cgroup.clone(),
+                    role: classify_role(proc_entry),
+                    private_pss_kb: proc_entry
+                        .pss_kb
+                        .saturating_sub(proc_entry.swap_pss_kb),
+                    idle_ms,
+                }
+            })
+            .collect()
+    }
+
+    fn memory_pressure_tick(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        avail_mb: u64,
+        procs: &[ProcEntry],
+    ) {
+        let psi_some = self.cfg.psi_memory_some10_threshold > 0.0
+            && metrics.psi_mem.some10 >= self.cfg.psi_memory_some10_threshold;
+        let psi_full = metrics.psi_mem.full10 >= 1.0;
+        let swap_growth = self.swapfile_growth_bytes(metrics) > 128 * MIB;
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+
+        if avail_mb < eff.low_mem_pageout_mb || psi_full || swap_growth {
+            if due(self.last_level3_ms, now_ms, LEVEL3_MS) {
+                self.last_level3_ms = Some(now_ms);
+                let batch = self.scaled_batch_bytes(self.cfg.madv_batch_mb);
+                self.run_pageout(procs, batch, 60_000);
+            }
+        } else if avail_mb < eff.low_mem_cold_mb || psi_some {
+            if due(self.last_level2_ms, now_ms, LEVEL2_MS) {
+                self.last_level2_ms = Some(now_ms);
+                self.run_level2(now_ms, procs);
+            }
+        } else if self.mode == Mode::Desktop && avail_mb < (self.last_total_mb / 2).max(eff.low_mem_cold_mb) {
+            if due(self.last_level1_ms, now_ms, LEVEL1_MS) {
+                self.last_level1_ms = Some(now_ms);
+                self.run_level1(now_ms, procs);
+            }
+        }
+    }
+
+    fn run_level1(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        let mut candidates: Vec<Candidate> = self
+            .candidates(now_ms, procs)
+            .into_iter()
+            .filter(|c| {
+                c.role == Role::Background
+                    && c.idle_ms >= 120_000
+                    && c.private_pss_kb >= 256 * 1024
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.private_pss_kb.cmp(&a.private_pss_kb));
+        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        let mut reclaimed: HashSet<String> = HashSet::new();
+        for candidate in candidates {
+            if budget == 0 {
+                break;
+            }
+            let bytes = (64 * MIB).min(budget);
+            if self.cfg.enable_madv_cold {
+                let mut req = HelperRequest::new(HelperCmd::MadvCold);
+                req.pid = candidate.pid;
+                req.starttime = candidate.starttime;
+                req.max_bytes = bytes;
+                let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+                self.cold_bytes_total = self.cold_bytes_total.saturating_add(advised);
+                budget = budget.saturating_sub(bytes);
+            }
+            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
+                self.try_reclaim(&candidate.cgroup, 32 * MIB);
+            }
+        }
+    }
+
+    fn run_level2(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        let all = self.candidates(now_ms, procs);
+        self.apply_dynamic_memory_high(&all);
+        let mut candidates: Vec<Candidate> = all
+            .into_iter()
+            .filter(|c| {
+                c.role == Role::Background
+                    && c.idle_ms >= 60_000
+                    && c.private_pss_kb >= 128 * 1024
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.score().cmp(&a.score()));
+        let per_proc = self.scaled_batch_bytes(self.cfg.madv_batch_mb);
+        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        let mut reclaimed: HashSet<String> = HashSet::new();
+        for candidate in candidates {
+            if budget == 0 {
+                break;
+            }
+            let bytes = per_proc.min(budget);
+            if self.cfg.enable_madv_cold {
+                let mut req = HelperRequest::new(HelperCmd::MadvCold);
+                req.pid = candidate.pid;
+                req.starttime = candidate.starttime;
+                req.max_bytes = bytes;
+                let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+                self.cold_bytes_total = self.cold_bytes_total.saturating_add(advised);
+                budget = budget.saturating_sub(bytes);
+            }
+            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
+                self.try_reclaim(&candidate.cgroup, 64 * MIB);
+            }
+        }
+    }
+
+    fn run_pageout(&mut self, procs: &[ProcEntry], per_proc_bytes: u64, min_idle_ms: u64) {
+        if !self.cfg.enable_madv_pageout {
+            return;
+        }
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        let urgent = self.last_avail_mb < eff.low_mem_pageout_mb / 2;
+        if self.refault_per_gib_x1000 > 80 && !urgent {
+            return;
+        }
+        let now_ms = self.current_now_ms;
+        let mut candidates: Vec<Candidate> = self
+            .candidates(now_ms, procs)
+            .into_iter()
+            .filter(|c| {
+                c.role == Role::Background
+                    && c.idle_ms >= min_idle_ms
+                    && c.private_pss_kb >= 128 * 1024
+                    && !self.profiles.is_pageout_sensitive(&normalize_app_key(if c.cgroup.is_empty() {
+                        &c.comm
+                    } else {
+                        &c.cgroup
+                    }))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.score().cmp(&a.score()));
+        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        for candidate in candidates {
+            if budget == 0 {
+                break;
+            }
+            let private_bytes = candidate.private_pss_kb.saturating_mul(1024);
+            let bytes = per_proc_bytes.min(private_bytes).min(budget);
+            if bytes < MIB {
+                continue;
+            }
+            let mut req = HelperRequest::new(HelperCmd::MadvPageout);
+            req.pid = candidate.pid;
+            req.starttime = candidate.starttime;
+            req.max_bytes = bytes;
+            let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+            self.pageout_bytes_total = self.pageout_bytes_total.saturating_add(advised);
+            if advised > 0 {
+                let app_key = normalize_app_key(if candidate.cgroup.is_empty() {
+                    &candidate.comm
+                } else {
+                    &candidate.cgroup
+                });
+                if !app_key.is_empty() {
+                    self.recent_trimmed_apps.push_back((now_ms, app_key));
+                }
+            }
+            budget = budget.saturating_sub(bytes);
+        }
+    }
+
+    fn apply_dynamic_memory_high(&mut self, candidates: &[Candidate]) {
+        if self.cfg.dry_run {
+            return;
+        }
+        let now_ms = self.current_now_ms;
+        self.unclamp_good_since_ms = None;
+        let mut by_cgroup: HashMap<String, u64> = HashMap::new();
+        for candidate in candidates {
+            if candidate.role == Role::Background
+                && !candidate.cgroup.is_empty()
+                && is_bloated_background(&candidate.comm)
+            {
+                *by_cgroup.entry(candidate.cgroup.clone()).or_default() +=
+                    candidate.private_pss_kb.saturating_mul(1024);
+            }
+        }
+        for (cgroup, pss_bytes) in by_cgroup {
+            if pss_bytes < 700 * MIB {
+                continue;
+            }
+            let (floor, cur, last_ms) = if let Some(&(f, c, t)) = self.clamp_levels.get(&cgroup) {
+                if now_ms.saturating_sub(t) < 2_000 {
+                    continue;
+                }
+                (f, c, t)
+            } else {
+                let f = (pss_bytes / 2).max(256 * MIB);
+                let init = pss_bytes.clamp(512 * MIB, 4 * GIB);
+                (f, init, 0)
+            };
+            let _ = last_ms;
+            let target = (cur.saturating_mul(9) / 10).max(floor).clamp(256 * MIB, 4 * GIB);
+            if self
+                .cgroup_mgr
+                .set_memory_high(&cgroup, Some(target))
+                .is_ok()
+            {
+                self.clamped_cgroups.insert(cgroup.clone());
+                self.clamp_levels.insert(cgroup, (floor, target, now_ms));
+            }
+        }
+    }
+
+    fn maybe_reset_memory_high(&mut self, now_ms: u64, metrics: &SystemMetrics, avail_mb: u64) {
+        if self.clamped_cgroups.is_empty() {
+            self.unclamp_good_since_ms = None;
+            return;
+        }
+        let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        let good = avail_mb >= eff.low_mem_cold_mb.saturating_add(1024)
+            && metrics.psi_mem.some10 < 1.0;
+        if !good {
+            self.unclamp_good_since_ms = None;
+            return;
+        }
+        let since = *self.unclamp_good_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < 10_000 {
+            return;
+        }
+        let clamped: Vec<String> = self.clamped_cgroups.drain().collect();
+        self.clamp_levels.clear();
+        self.unclamp_good_since_ms = None;
+        if !self.cfg.dry_run {
+            for cgroup in clamped {
+                let _ = self.cgroup_mgr.set_memory_high(&cgroup, None);
+            }
+        }
+    }
+
+    fn try_reclaim(&mut self, cgroup: &str, bytes: u64) {
+        if !self.cfg.dry_run {
+            let _ = self.cgroup_mgr.try_reclaim_bytes(cgroup, bytes);
+        }
+    }
+
+    fn apply_oom_scores(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        let candidates = self.candidates(now_ms, procs);
+        for candidate in candidates {
+            let desired = desired_oom_score_adj(&candidate);
+            let key = (candidate.pid, candidate.starttime);
+            let previous = self.proc_states.get(&key).and_then(|s| s.oom_sent);
+            if desired == previous {
+                continue;
+            }
+            if desired.is_none() && previous.is_none() {
+                continue;
+            }
+            let value = desired.unwrap_or(0);
+            if !self.cfg.dry_run {
+                let path = format!("/proc/{}/oom_score_adj", candidate.pid);
+                if let Ok(cur) = fs::read_to_string(&path) {
+                    if let Ok(cur_val) = cur.trim().parse::<i32>() {
+                        if cur_val >= 0 && cur_val < value {
+                            let _ = fs::write(&path, format!("{value}\n"));
+                        }
+                    }
+                }
+            }
+            if let Some(state) = self.proc_states.get_mut(&key) {
+                state.oom_sent = desired;
+            }
+        }
+    }
+
+    fn update_profiles(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        let now_unix = now_unix_secs();
+        let mut by_key: HashMap<String, u64> = HashMap::new();
+        for p in procs {
+            if p.rss_kb < 32 * 1024 {
+                continue;
+            }
+            let key = normalize_app_key(if p.cgroup.is_empty() {
+                &p.comm
+            } else {
+                &p.cgroup
+            });
+            if key.is_empty() {
+                continue;
+            }
+            let pss = p.pss_kb.max(p.rss_kb).saturating_sub(p.swap_pss_kb);
+            *by_key.entry(key).or_default() += pss;
+        }
+        // Sample once every ~10 seconds so EWMA convergence mirrors real residency time
+        let should_sample = match self.last_profile_save_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= 10_000,
+        };
+        if should_sample {
+            for (k, pss_kb) in by_key {
+                self.profiles.observe(&k, pss_kb, now_unix);
+            }
+        }
+    }
+
+    fn self_flush_profiles(&mut self, now_ms: u64) {
+        if !self.cfg.dry_run
+            && self.profiles.is_dirty()
+            && due(self.last_profile_save_ms, now_ms, 60_000)
+        {
+            self.last_profile_save_ms = Some(now_ms);
+            let _ = self.profiles.save_atomic(&profiles_path());
+        } else if self.last_profile_save_ms.is_none() {
+            self.last_profile_save_ms = Some(now_ms);
+        }
+    }
+
+    fn update_thermal_backoff(&mut self, now_ms: u64, metrics: &SystemMetrics) {
+        let gpu_edge = metrics
+            .gpus
+            .iter()
+            .map(|g| g.temp_edge_c)
+            .fold(0.0f64, f64::max);
+        let gpu_junc = metrics
+            .gpus
+            .iter()
+            .map(|g| g.temp_junc_c)
+            .fold(0.0f64, f64::max);
+        let cpu_temp = metrics.k10temp_c.unwrap_or(0.0);
+
+        let is_hot = gpu_edge >= 83.0 || gpu_junc >= 98.0 || cpu_temp >= 90.0;
+        let is_cool = gpu_edge <= 78.0 && gpu_junc <= 92.0 && cpu_temp <= 85.0;
+
+        let prev_throttled = self.thermal_throttled;
+        if !self.thermal_throttled {
+            self.thermal_cool_since_ms = None;
+            if is_hot {
+                let since = *self.thermal_hot_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= 5_000 {
+                    self.thermal_throttled = true;
+                    self.thermal_hot_since_ms = None;
+                }
+            } else {
+                self.thermal_hot_since_ms = None;
+            }
+        } else {
+            self.thermal_hot_since_ms = None;
+            if is_cool {
+                let since = *self.thermal_cool_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= 15_000 {
+                    self.thermal_throttled = false;
+                    self.thermal_cool_since_ms = None;
+                }
+            } else {
+                self.thermal_cool_since_ms = None;
+            }
+        }
+
+        if prev_throttled != self.thermal_throttled {
+            self.apply_hardware(true);
+            self.last_role_apply_ms = None; // force uclamp adjustment on next role pass
+        } else if now_ms.saturating_sub(self.last_hw_heartbeat_ms) >= 25_000 {
+            self.apply_hardware(true);
+        }
+    }
+
+    fn calibrate_refault(&mut self, now_ms: u64, metrics: &SystemMetrics) {
+        let current = (
+            metrics.vmstat.workingset_refault_anon,
+            metrics.vmstat.pgmajfault,
+        );
+        if let Some(previous) = self.prev_refault {
+            let refault_delta = current.0.saturating_sub(previous.0);
+            let majflt_delta = current.1.saturating_sub(previous.1);
+            let pressure = refault_delta.saturating_add(majflt_delta.saturating_mul(16));
+            if pressure > 10_000 {
+                self.refault_factor_permille =
+                    self.refault_factor_permille.saturating_sub(250).max(500);
+                // Attribute refault spike to any app paged out within last 90 seconds
+                while let Some(&(ts, _)) = self.recent_trimmed_apps.front() {
+                    if now_ms.saturating_sub(ts) > 90_000 {
+                        self.recent_trimmed_apps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let mut seen: HashSet<String> = HashSet::new();
+                for (_, app) in &self.recent_trimmed_apps {
+                    if seen.insert(app.clone()) {
+                        self.profiles.record_refault_hit(app);
+                    }
+                }
+            } else if pressure < 1_000 {
+                self.refault_factor_permille =
+                    self.refault_factor_permille.saturating_add(100).min(1_500);
+            }
+        }
+        self.prev_refault = Some(current);
+
+        // Update 5-minute sliding window telemetry
+        let zram_mem_kb = metrics.zram.mem_used_total / 1024;
+        self.telemetry_ring.push_back((
+            now_ms,
+            self.cold_bytes_total,
+            self.pageout_bytes_total,
+            metrics.vmstat.workingset_refault_anon,
+            zram_mem_kb,
+        ));
+        while let Some(&(ts, ..)) = self.telemetry_ring.front() {
+            if now_ms.saturating_sub(ts) > 5 * 60 * 1_000 {
+                self.telemetry_ring.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let (Some(old), Some(cur)) = (self.telemetry_ring.front(), self.telemetry_ring.back()) {
+            let advised_5m = cur.1.saturating_sub(old.1).saturating_add(cur.2.saturating_sub(old.2));
+            let refault_pages_5m = cur.3.saturating_sub(old.3);
+            let refault_bytes_5m = refault_pages_5m.saturating_mul(4096);
+            self.refault_per_gib_x1000 = if advised_5m >= MIB {
+                refault_bytes_5m
+                    .saturating_mul(GIB)
+                    .checked_div(advised_5m)
+                    .unwrap_or(0)
+                    .saturating_mul(1000)
+                    / GIB
+            } else {
+                0
+            };
+        }
+    }
+
+    fn scaled_batch_bytes(&self, batch_mb: u64) -> u64 {
+        batch_mb
+            .saturating_mul(MIB)
+            .saturating_mul(self.refault_factor_permille)
+            .checked_div(1_000)
+            .unwrap_or(16 * MIB)
+            .clamp(16 * MIB, 256 * MIB)
+    }
+
+    fn swapfile_growth_bytes(&mut self, metrics: &SystemMetrics) -> u64 {
+        let used: u64 = metrics
+            .swaps
+            .iter()
+            .filter(|swap| swap.path.to_ascii_lowercase().contains("swapfile"))
+            .map(|swap| swap.used_bytes)
+            .sum();
+        let growth = self
+            .prev_swapfile_used_bytes
+            .map_or(0, |previous| used.saturating_sub(previous));
+        self.prev_swapfile_used_bytes = Some(used);
+        growth
+    }
+
+    fn periodic_zram(&mut self, now_ms: u64, metrics: &SystemMetrics) {
+        if self.mode != Mode::Desktop || !metrics.zram.present {
+            return;
+        }
+        if due(self.last_zram_ms, now_ms, ZRAM_MS) {
+            self.last_zram_ms = Some(now_ms);
+            let waste_bytes = metrics
+                .zram
+                .mem_used_total
+                .saturating_sub(metrics.zram.compr_data_size);
+            let min_waste = self.cfg.zram_min_waste_mb.saturating_mul(MIB);
+            if self.cfg.enable_zram_compact && waste_bytes >= min_waste {
+                let mut req = HelperRequest::new(HelperCmd::ZramCompact);
+                req.max_bytes = min_waste;
+                let _ = self.send_helper_bytes(req, None, "zram0");
+            }
+        }
+        // Idle recompression (e.g. lzo-rle -> zstd) only when calm and worthwhile
+        if self.cfg.enable_zram_recompress
+            && !metrics.zram.recomp_algorithm.is_empty()
+            && metrics.zram.orig_data_size >= 32 * MIB
+            && now_ms >= self.zram_recomp_skip_until_ms
+            && due(self.last_zram_recomp_ms, now_ms, ZRAM_MS)
+            && metrics.psi_mem.some60 < 1.0
+            && metrics.psi_cpu.some60 < 5.0
+        {
+            self.last_zram_recomp_ms = Some(now_ms);
+            let saved = self.send_helper_bytes(
+                HelperRequest::new(HelperCmd::ZramRecompress),
+                None,
+                "zram0",
+            );
+            self.zram_recompressed_saved_bytes_total =
+                self.zram_recompressed_saved_bytes_total.saturating_add(saved);
+            // If saving was < 2% of original data, back off automatic recompress for 2 hours
+            if saved.saturating_mul(50) < metrics.zram.orig_data_size {
+                self.zram_recomp_skip_until_ms = now_ms.saturating_add(2 * 60 * 60 * 1_000);
+            }
+        }
+    }
+
+    fn periodic_clean(&mut self, now_ms: u64) {
+        match self.last_clean_ms {
+            None => self.last_clean_ms = Some(now_ms),
+            Some(last) if now_ms.saturating_sub(last) >= CLEAN_MS => {
+                self.last_clean_ms = Some(now_ms);
+                self.clean_all();
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn clean_all(&self) {
+        let dry_run = self.cfg.dry_run;
+        let max_age_sec = self.cfg.clean_max_age_days.saturating_mul(86_400);
+        let _ = clean_user_tmp_top(current_uid(), max_age_sec.max(3 * 86_400), dry_run);
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let thumbnails = home.join(".cache").join("thumbnails");
+        let _ = clean_dir_max_bytes(&thumbnails, 128 * MIB, 3 * 86_400, dry_run);
+        for relative in [
+            ".cache/yay",
+            ".cache/paru",
+            ".local/share/Trash/files",
+            ".config/discord/logs",
+            ".config/Discord/logs",
+            ".var/app/com.discordapp.Discord/config/discord/logs",
+        ] {
+            let _ = clean_dir_safe(&home.join(relative), max_age_sec, dry_run);
+        }
+        clean_crashpad_dirs(&home, max_age_sec.min(3 * 86_400), dry_run);
+
+        let home_str = home.to_string_lossy();
+        let home_free = disk_free_bytes(&home_str).map(|(_, a)| a).unwrap_or(u64::MAX);
+        if home_free < 4 * GIB {
+            clean_named_caches(&home.join(".config"), 0, max_age_sec, dry_run);
+            clean_named_caches(&home.join(".cache"), 0, max_age_sec, dry_run);
+            clean_named_caches(&home.join(".var/app"), 0, max_age_sec, dry_run);
+        }
+        let root = Path::new("/");
+        let root_free = disk_free_bytes("/").map(|(_, a)| a).unwrap_or(u64::MAX);
+        if root_free < 4 * GIB || (same_filesystem(root, &home) && home_free < 4 * GIB) {
+            let _ = clean_dir_safe(
+                Path::new("/tmp/helium-cache"),
+                max_age_sec,
+                dry_run,
+            );
+        }
+    }
+
+    fn hardware_flags(&self) -> u32 {
+        let mut flags = 0u32;
+        if self.cfg.enable_epp {
+            flags |= HW_FLAG_EPP_PERF;
+        }
+        if self.cfg.enable_gpu_boost && self.cfg.gpu_profile > 0 && !self.thermal_throttled {
+            flags |= HW_FLAG_GPU_BOOST;
+        }
+        if self.cfg.enable_dma_latency {
+            flags |= HW_FLAG_DMA_LATENCY;
+        }
+        flags | HW_FLAG_WATERMARK
+    }
+
+    fn apply_hardware(&mut self, gaming: bool) {
+        let mut req = HelperRequest::new(HelperCmd::SetGamingHw);
+        if gaming {
+            let flags = self.hardware_flags();
+            req.flags = flags | HW_FLAG_ACTIVE;
+            req.arg0 = self.cfg.gpu_profile;
+            req.dma_latency_us = self.cfg.dma_latency_us;
+            req.watermark_scale = self.cfg.gaming_watermark_scale;
+            if self.send_helper(req, None) {
+                self.hardware_applied = true;
+                self.last_hw_heartbeat_ms = self.current_now_ms;
+            }
+        } else {
+            req.flags = 0;
+            let _ = self.send_helper(req, None);
+            self.hardware_applied = false;
+        }
+    }
+
+    fn send_helper(&mut self, request: HelperRequest, pid: Option<i32>) -> bool {
+        self.send_helper_resp(request, pid, "system").is_some_and(|r| r.status == 0)
+    }
+
+    fn send_helper_bytes(&mut self, request: HelperRequest, pid: Option<i32>, target: &str) -> u64 {
+        self.send_helper_resp(request, pid, target)
+            .filter(|r| r.status == 0)
+            .map_or(0, |r| r.bytes)
+    }
+
+    fn send_helper_resp(&mut self, request: HelperRequest, pid: Option<i32>, target: &str) -> Option<HelperResponse> {
+        if self.cfg.dry_run || self.current_now_ms < self.helper_backoff_until_ms {
+            return None;
+        }
+        let kind = match HelperCmd::from_u16(request.cmd) {
+            Some(HelperCmd::Ping) => "ping",
+            Some(HelperCmd::MadvCold) => "madv_cold",
+            Some(HelperCmd::MadvPageout) => "madv_pageout",
+            Some(HelperCmd::ZramCompact) => "zram_compact",
+            Some(HelperCmd::ZramRecompress) => "zram_recompress",
+            Some(HelperCmd::SetGamingHw) => "set_gaming_hw",
+            None => "unknown",
+        };
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(1));
+        let fd = match seqpacket_connect(HELPER_SOCKET_PATH, timeout) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.helper_connected = false;
+                self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+                self.helper_last_error = format!("connect: {e}");
+                self.helper_backoff_until_ms = self
+                    .current_now_ms
+                    .saturating_add(30_000.max(self.cfg.helper_timeout_ms));
+                return None;
+            }
+        };
+        self.helper_connected = true;
+        let pidfd = pid.and_then(|value| pidfd_open(value).ok());
+        if let Err(e) = seqpacket_send_fd(
+            fd.as_raw_fd(),
+            request.as_bytes(),
+            pidfd.as_ref().map(|f| f.as_raw_fd()),
+        ) {
+            self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+            self.helper_last_error = format!("send: {e}");
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        if let Ok((len, _returned_fd)) = seqpacket_recv_fd(fd.as_raw_fd(), &mut buf) {
+            if let Some(resp) = HelperResponse::from_bytes(&buf[..len]) {
+                if resp.status == 0 {
+                    self.helper_calls_ok = self.helper_calls_ok.saturating_add(1);
+                    self.helper_last_error.clear();
+                    self.last_action = Some(LastActionSnapshot {
+                        ts_mono_ms: self.current_now_ms,
+                        kind: kind.to_string(),
+                        target: target.to_string(),
+                        bytes: resp.bytes,
+                        result: "ok".to_string(),
+                    });
+                } else {
+                    self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+                    self.helper_last_error = format!("{kind}: errno={}", resp.err_no);
+                }
+                return Some(resp);
+            }
+        }
+        None
+    }
+
+    pub fn snapshot(&self, metrics: &SystemMetrics, now_ms: u64, seq: u64) -> StateSnapshot {
+        let mode_str = match self.mode {
+            Mode::Gaming if self.thermal_throttled => "gaming_thermal_backoff",
+            Mode::Gaming => "gaming",
+            Mode::Build => "build",
+            Mode::Desktop => "desktop",
+        };
+        let swap_disk_used_kb: u64 = metrics
+            .swaps
+            .iter()
+            .filter(|s| s.kind != "zram" && !s.path.contains("zram"))
+            .map(|s| s.used_bytes / 1024)
+            .sum();
+        let orig_kb = metrics.zram.orig_data_size / 1024;
+        let compr_kb = metrics.zram.compr_data_size / 1024;
+        let mem_used_kb = metrics.zram.mem_used_total / 1024;
+        let ratio_x1000 = if metrics.zram.compr_data_size > 0 {
+            metrics
+                .zram
+                .orig_data_size
+                .saturating_mul(1000)
+                / metrics.zram.compr_data_size
+        } else {
+            1000
+        };
+        let (cold_5m, pageout_5m, est_net_5m) =
+            if let (Some(old), Some(cur)) = (self.telemetry_ring.front(), self.telemetry_ring.back()) {
+                let c5 = cur.1.saturating_sub(old.1);
+                let p5 = cur.2.saturating_sub(old.2);
+                let refault_kb = cur.3.saturating_sub(old.3).saturating_mul(4) as i64;
+                let dzram_kb = cur.4 as i64 - old.4 as i64;
+                let net = (p5 / 1024) as i64 - refault_kb - dzram_kb.max(0);
+                (c5, p5, net)
+            } else {
+                (0, 0, 0)
+            };
+        let refault_health = if self.refault_per_gib_x1000 > 80 {
+            "stop_pageout"
+        } else if self.refault_per_gib_x1000 >= 20 {
+            "marginal"
+        } else {
+            "good"
+        };
+        let mut scopes: Vec<ScopeSnapshot> = self
+            .active_roles
+            .iter()
+            .filter_map(|(rel, role)| {
+                let kind = match role {
+                    Role::Game => "game",
+                    Role::Protected => "protected",
+                    Role::Indexer => "indexer",
+                    Role::Background => "background",
+                };
+                let boosted = matches!(role, Role::Game | Role::Protected);
+                let clamped = self.clamped_cgroups.contains(rel)
+                    || (self.mode == Mode::Gaming && *role == Role::Background);
+                self.cgroup_mgr
+                    .read_scope_snapshot(rel, kind, boosted, clamped)
+            })
+            .collect();
+        scopes.sort_by(|a, b| b.memory_current_kb.cmp(&a.memory_current_kb));
+        scopes.truncate(12);
+
+        let pp_profile = metrics
+            .gpus
+            .iter()
+            .filter(|g| !g.power_profile.is_empty())
+            .max_by_key(|g| g.vram_total_b)
+            .map(|g| g.power_profile.clone())
+            .unwrap_or_default();
+        let watermark = fs::read_to_string("/proc/sys/vm/watermark_scale_factor")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let gpu_edge = metrics.gpus.iter().map(|g| g.temp_edge_c).fold(0.0f64, f64::max);
+        let gpu_junc = metrics.gpus.iter().map(|g| g.temp_junc_c).fold(0.0f64, f64::max);
+        let cpu_temp = metrics.k10temp_c.unwrap_or(0.0);
+
+        StateSnapshot {
+            v: 1,
+            seq,
+            pid: current_pid(),
+            ts_mono_ms: now_ms,
+            ts_wall_s: now_unix_secs(),
+            mode: mode_str.to_string(),
+            mode_since_mono_ms: self.mode_since_ms,
+            tick_ms: self.poll_interval_ms(),
+            psi_mem_some_avg10_x1000: (metrics.psi_mem.some10 * 1000.0).round() as u64,
+            psi_mem_full_avg10_x1000: (metrics.psi_mem.full10 * 1000.0).round() as u64,
+            psi_mem_full_stall_ms_s: self.psi_mem_full_stall_ms_s,
+            psi_cpu_some_avg10_x1000: (metrics.psi_cpu.some10 * 1000.0).round() as u64,
+            psi_io_some_avg10_x1000: (metrics.psi_io.some10 * 1000.0).round() as u64,
+            mem_total_kb: metrics.mem.total_kb,
+            mem_available_kb: metrics.mem.avail_kb,
+            swap_disk_used_kb,
+            zram: ZramSnapshot {
+                present: metrics.zram.present,
+                orig_kb,
+                compr_kb,
+                mem_used_kb,
+                ratio_x1000,
+                huge_pages: metrics.zram.huge_pages,
+                huge_pages_since: metrics.zram.huge_pages_since,
+                comp_alg: metrics.zram.comp_algorithm.clone(),
+                recomp_alg: metrics.zram.recomp_algorithm.clone(),
+                recompressed_saved_kb_total: self.zram_recompressed_saved_bytes_total / 1024,
+            },
+            refault: RefaultSnapshot {
+                total_anon: metrics.vmstat.workingset_refault_anon,
+                per_gib_advised_x1000: self.refault_per_gib_x1000,
+                calibrated_factor_x1000: self.refault_factor_permille,
+                health: refault_health.to_string(),
+            },
+            advised: AdvisedSnapshot {
+                cold_bytes_total: self.cold_bytes_total,
+                pageout_bytes_total: self.pageout_bytes_total,
+                cold_bytes_5m: cold_5m,
+                pageout_bytes_5m: pageout_5m,
+                est_net_saved_kb_5m: est_net_5m,
+            },
+            helper: HelperSnapshot {
+                connected: self.helper_connected,
+                hw_boost: self.hardware_applied,
+                pp_profile,
+                watermark_scale_factor: watermark,
+                dma_latency_us: if self.hardware_applied { self.cfg.dma_latency_us } else { -1 },
+                calls_ok: self.helper_calls_ok,
+                calls_err: self.helper_calls_err,
+                last_error: self.helper_last_error.clone(),
+            },
+            thermal: ThermalSnapshot {
+                gpu_edge_c_x10: (gpu_edge * 10.0).round() as i32,
+                gpu_junc_c_x10: (gpu_junc * 10.0).round() as i32,
+                cpu_temp_c_x10: (cpu_temp * 10.0).round() as i32,
+                throttled: self.thermal_throttled,
+            },
+            learned_profiles: self.profiles.len(),
+            scopes,
+            last_action: self.last_action.clone(),
+        }
+    }
+}
+
+impl Drop for PolicyEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn due(last: Option<u64>, now_ms: u64, interval_ms: u64) -> bool {
+    last.map_or(true, |value| now_ms.saturating_sub(value) >= interval_ms)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) {
+    let config = home.join(".config");
+    let Ok(entries) = fs::read_dir(config) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        for leaf in ["reports", "completed"] {
+            let crashpad = path.join("Crashpad").join(leaf);
+            if crashpad.is_dir() {
+                let _ = clean_dir_safe(&crashpad, max_age_sec, dry_run);
+            }
+        }
+    }
+}
+
+fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool) {
+    const CACHE_NAMES: [&str; 6] = [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "GPUPersistentCache",
+    ];
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if CACHE_NAMES.iter().any(|cache| name == *cache) {
+            let _ = clean_dir_safe(&path, max_age_sec, dry_run);
+        } else {
+            clean_named_caches(&path, depth + 1, max_age_sec, dry_run);
+        }
+    }
+}
+
+fn lower(value: &str) -> String {
+    value.to_ascii_lowercase()
+}
+
+fn is_game_process(proc_entry: &ProcEntry) -> bool {
+    let comm = lower(&proc_entry.comm);
+    let exe = lower(&proc_entry.exe);
+    let cmdline = lower(&proc_entry.cmdline);
+    let cgroup = lower(&proc_entry.cgroup);
+    if comm.contains("steamwebhelper")
+        || exe.contains("steamwebhelper")
+        || comm == "gamemoded"
+    {
+        return false;
+    }
+    let steam_wrapper = comm == "steam"
+        || exe.ends_with("/steam")
+        || comm.starts_with("srt-")
+        || comm == "pv-adverb"
+        || (comm == "bash" && cmdline.contains("steam.sh"));
+    let game_payload = cmdline.contains("wine")
+        || cmdline.contains("proton")
+        || cmdline.contains(".exe")
+        || exe.contains("wine")
+        || exe.contains("proton")
+        || exe.ends_with(".exe");
+    if steam_wrapper && !game_payload {
+        return false;
+    }
+    const GAME_COMMS: [&str; 6] = [
+        "gamescope",
+        "reaper",
+        "mangohud",
+        "lutris",
+        "heroic",
+        "retroarch",
+    ];
+    if GAME_COMMS.iter().any(|name| comm == *name || comm.contains(name)) {
+        return true;
+    }
+    if comm == "sober" || exe.contains("sober") {
+        return true;
+    }
+    if game_payload {
+        return true;
+    }
+    const GAME_CGROUPS: [&str; 4] = [
+        "steam_app_",
+        "org.vinegarhq.sober",
+        "net.lutris",
+        "com.heroicgameslauncher",
+    ];
+    GAME_CGROUPS.iter().any(|name| cgroup.contains(name))
+}
+
+fn is_gpu_gaming_load(metrics: &SystemMetrics) -> bool {
+    metrics.gpus.iter().any(|gpu| {
+        gpu.gpu_busy_pct >= 55
+            && (gpu.power_w >= 55.0 || gpu.vram_used_b >= 2 * GIB || gpu.power_cap_w <= 0.0)
+    })
+}
+
+fn is_protected_process(proc_entry: &ProcEntry) -> bool {
+    let comm = lower(&proc_entry.comm);
+    const PROTECTED: [&str; 32] = [
+        "cinnamon",
+        "muffin",
+        "marco",
+        "xfwm4",
+        "niri",
+        "wayfire",
+        "river",
+        "labwc",
+        "hyprland",
+        "sway",
+        "kwin_wayland",
+        "mutter",
+        "gnome-shell",
+        "plasmashell",
+        "xorg",
+        "pipewire",
+        "wireplumber",
+        "systemd",
+        "dbus-daemon",
+        "networkmanager",
+        "wpa_supplicant",
+        "polkitd",
+        "upowerd",
+        "accounts-daemon",
+        "gdm",
+        "sddm",
+        "lightdm",
+        "pulseaudio",
+        "xdg-desktop-portal",
+        "gnome-session",
+        "cinnamon-session",
+        "kwin_x11",
+    ];
+    PROTECTED.iter().any(|name| comm == *name)
+        || comm.starts_with("systemd-")
+        || comm.starts_with("xdg-")
+}
+
+fn is_indexer_process(proc_entry: &ProcEntry) -> bool {
+    let comm = lower(&proc_entry.comm);
+    comm.starts_with("tracker-miner")
+        || comm.starts_with("tracker-extract")
+        || comm.starts_with("localsearch")
+        || comm == "baloo_file"
+        || comm.starts_with("gvfsd-")
+        || comm == "gvfsd"
+}
+
+fn classify_role(proc_entry: &ProcEntry) -> Role {
+    if is_protected_process(proc_entry) {
+        Role::Protected
+    } else if is_game_process(proc_entry) {
+        Role::Game
+    } else if is_indexer_process(proc_entry) {
+        Role::Indexer
+    } else {
+        Role::Background
+    }
+}
+
+fn is_build_load(procs: &[ProcEntry]) -> bool {
+    const BUILD_COMMS: [&str; 16] = [
+        "cargo",
+        "rustc",
+        "cc1",
+        "cc1plus",
+        "clang",
+        "clang++",
+        "gcc",
+        "g++",
+        "ld",
+        "ld.lld",
+        "mold",
+        "ninja",
+        "make",
+        "cmake",
+        "go",
+        "javac",
+    ];
+    let count = procs
+        .iter()
+        .filter(|proc_entry| {
+            let comm = lower(&proc_entry.comm);
+            BUILD_COMMS.iter().any(|name| comm == *name)
+        })
+        .count();
+    count >= 2
+}
+
+fn is_browser(comm: &str) -> bool {
+    let comm = lower(comm);
+    [
+        "helium",
+        "waterfox",
+        "firefox",
+        "chromium",
+        "chrome",
+        "brave",
+        "vivaldi",
+        "opera",
+        "zen",
+    ]
+    .iter()
+    .any(|name| comm.contains(name))
+}
+
+fn is_electron_or_chat(comm: &str) -> bool {
+    let comm = lower(comm);
+    [
+        "discord",
+        "steamwebhelper",
+        "antigravity",
+        "slack",
+        "telegram",
+        "signal",
+        "electron",
+    ]
+    .iter()
+    .any(|name| comm.contains(name))
+}
+
+fn is_bloated_background(comm: &str) -> bool {
+    let comm = lower(comm);
+    ["helium", "waterfox", "discord", "steamwebhelper", "antigravity"]
+        .iter()
+        .any(|name| comm.contains(name))
+}
+
+fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {
+    if candidate.role == Role::Indexer {
+        return Some(800);
+    }
+    if candidate.role != Role::Background || candidate.idle_ms < 120_000 {
+        return None;
+    }
+    if is_browser(&candidate.comm) && candidate.private_pss_kb > 700 * 1024 {
+        Some(600)
+    } else if is_electron_or_chat(&candidate.comm)
+        && candidate.private_pss_kb > 400 * 1024
+    {
+        Some(400)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.active_poll_ms = 500;
+        cfg.idle_poll_ms = 2_000;
+        cfg.helper_timeout_ms = 1_000;
+        cfg.madv_batch_mb = 128;
+        cfg.madv_pregame_mb = 256;
+        cfg.madv_max_mb = 1_024;
+        cfg.zram_min_waste_mb = 512;
+        cfg.min_rss_kb = 10_000_000;
+        cfg.clean_max_age_days = 7;
+        cfg.psi_memory_some10_threshold = 10.0;
+        cfg.low_mem_cold_mb = 4_096;
+        cfg.low_mem_pageout_mb = 2_048;
+        cfg.pregame_flush_avail_mb = 8_192;
+        cfg.enable_madv_cold = true;
+        cfg.enable_madv_pageout = true;
+        cfg.enable_notify = false;
+        cfg.dry_run = true;
+        cfg
+    }
+
+    fn metrics(avail_mb: u64) -> SystemMetrics {
+        let mut metrics = SystemMetrics::default();
+        metrics.mem.total_kb = 32 * 1024 * 1024;
+        metrics.mem.avail_kb = avail_mb * 1024;
+        metrics
+    }
+
+    fn proc_entry(pid: i32, comm: &str, cgroup: &str, rss_kb: u64) -> ProcEntry {
+        ProcEntry {
+            pid,
+            ppid: 1,
+            uid: 1000,
+            starttime: pid as u64 + 10_000,
+            comm: comm.to_owned(),
+            exe: format!("/usr/bin/{comm}"),
+            cmdline: comm.to_owned(),
+            cgroup: cgroup.to_owned(),
+            state: 'S',
+            rss_kb,
+            pss_kb: rss_kb,
+            swap_pss_kb: 0,
+            read_bytes: 0,
+            write_bytes: 0,
+            utime_ticks: 100,
+            stime_ticks: 0,
+            ctxt_switches: 0,
+            majflt: 0,
+            num_threads: 1,
+            oom_score_adj: 0,
+            enriched: true,
+        }
+    }
+
+    #[test]
+    fn gaming_hysteresis_cinnamon_steam_and_sober() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let game = proc_entry(
+            101,
+            "game.exe",
+            "app-cinnamon-steam-123.scope",
+            1_000_000,
+        );
+        assert_eq!(engine.tick_at(0, &metrics(16_384), &[game.clone()]), Mode::Desktop);
+        assert_eq!(engine.tick_at(1_000, &metrics(16_384), &[game]), Mode::Gaming);
+        assert_eq!(engine.tick_at(2_000, &metrics(16_384), &[]), Mode::Gaming);
+        assert_eq!(engine.tick_at(10_000, &metrics(16_384), &[]), Mode::Desktop);
+
+        let mut sober_engine = PolicyEngine::new(test_cfg());
+        let sober = proc_entry(
+            102,
+            "sober",
+            "app-org.vinegarhq.sober.scope",
+            1_000_000,
+        );
+        assert_eq!(
+            sober_engine.tick_at(0, &metrics(16_384), &[sober.clone()]),
+            Mode::Desktop
+        );
+        assert_eq!(
+            sober_engine.tick_at(1_000, &metrics(16_384), &[sober]),
+            Mode::Gaming
+        );
+    }
+
+    #[test]
+    fn steam_launcher_and_idle_gamemoded_are_not_gaming() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let helper = proc_entry(103, "steamwebhelper", "app-cinnamon-steam-24675.scope", 900_000);
+        let steam_sh = proc_entry(104, "bash", "app-cinnamon-steam-24675.scope", 20_000);
+        let srt = proc_entry(105, "srt-bwrap", "app-cinnamon-steam-24675.scope", 20_000);
+        let gm = proc_entry(106, "gamemoded", "gamemoded.service", 10_000);
+        assert!(!is_game_process(&helper));
+        assert!(!is_game_process(&steam_sh));
+        assert!(!is_game_process(&srt));
+        assert!(!is_game_process(&gm));
+        assert_eq!(classify_role(&helper), Role::Background);
+        let list = [helper, steam_sh, srt, gm];
+        assert_eq!(engine.tick_at(0, &metrics(16_384), &list), Mode::Desktop);
+        assert_eq!(engine.tick_at(10_000, &metrics(16_384), &list), Mode::Desktop);
+    }
+
+    #[test]
+    fn cinnamon_is_protected() {
+        let cinnamon = proc_entry(104, "cinnamon", "session.scope", 300_000);
+        assert_eq!(classify_role(&cinnamon), Role::Protected);
+    }
+
+    #[test]
+    fn build_mode_detected() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let procs = vec![
+            proc_entry(105, "cargo", "build.scope", 200_000),
+            proc_entry(106, "rustc", "build.scope", 800_000),
+        ];
+        assert_eq!(engine.tick_at(0, &metrics(16_384), &procs), Mode::Build);
+    }
+
+    #[test]
+    fn refault_calibration_reduces_batch() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.prev_refault = Some((0, 0));
+        let mut metrics = metrics(16_384);
+        metrics.vmstat.workingset_refault_anon = 20_000;
+        engine.calibrate_refault(1_000, &metrics);
+        assert!(engine.refault_factor_permille < 1_000);
+        assert!(engine.scaled_batch_bytes(128) < 128 * MIB);
+    }
+
+    #[test]
+    fn thermal_backoff_hysteresis_and_recovery() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let mut m = metrics(16_384);
+        let gpu = crate::metrics::GpuInfo {
+            card: "card1".to_string(),
+            model: "RX 6700".to_string(),
+            gpu_busy_pct: 90,
+            vram_used_b: 4 * GIB,
+            power_w: 140.0,
+            temp_edge_c: 85.0,
+            temp_junc_c: 95.0,
+            ..Default::default()
+        };
+        m.gpus = vec![gpu];
+        let game = vec![proc_entry(400, "reaper", "user.slice/user-1000.slice/app.slice/steam_app_730.scope", 1024 * 1024)];
+        assert_eq!(engine.tick_at(0, &m, &game), Mode::Gaming);
+        assert!(!engine.thermal_throttled());
+        // After 4s hot (<5s): still not throttled
+        engine.tick_at(4_000, &m, &game);
+        assert!(!engine.thermal_throttled());
+        // At 6s hot (>=5s): enters thermal backoff
+        engine.tick_at(6_000, &m, &game);
+        assert!(engine.thermal_throttled());
+        // Cool down to 76C edge / 88C junc: stays throttled for 15s hysteresis window
+        m.gpus[0].temp_edge_c = 76.0;
+        m.gpus[0].temp_junc_c = 88.0;
+        engine.tick_at(10_000, &m, &game);
+        assert!(engine.thermal_throttled());
+        engine.tick_at(26_000, &m, &game);
+        assert!(!engine.thermal_throttled());
+    }
+
+    #[test]
+    fn idle_ms_scoring() {
+        let mut cfg = test_cfg();
+        cfg.min_rss_kb = 1_024;
+        let mut engine = PolicyEngine::new(cfg);
+        let mut browser = proc_entry(999_999, "helium", "browser.scope", 800 * 1024);
+        browser.enriched = false;
+        assert_eq!(
+            engine.tick_at(0, &metrics(16_384), &[browser.clone()]),
+            Mode::Desktop
+        );
+        browser.utime_ticks += 1;
+        assert_eq!(
+            engine.tick_at(180_000, &metrics(16_384), &[browser.clone()]),
+            Mode::Desktop
+        );
+        let candidates = engine.candidates(180_000, &[browser]);
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].idle_ms >= 180_000);
+        assert!(candidates[0].score() > 0);
+        assert_eq!(desired_oom_score_adj(&candidates[0]), Some(600));
+    }
+}

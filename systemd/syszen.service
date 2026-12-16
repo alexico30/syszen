@@ -1,0 +1,20 @@
+[Unit]
+Description=syszen autonomous system optimizer
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/syszen daemon --foreground
+ExecReload=/bin/kill -HUP $MAINPID
+WatchdogSec=45s
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=syszen
+
+[Install]
+WantedBy=graphical-session.target

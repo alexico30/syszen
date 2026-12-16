@@ -1,0 +1,1029 @@
+use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, dir_usage_bytes};
+use crate::config::{user_config_path, Config};
+use crate::daemon;
+use crate::metrics::{collect_metrics, has_mount_opt, read_cpu_totals, PsiStats, SystemMetrics};
+use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
+use crate::profile::{profiles_path, ProfileStore};
+use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
+use crate::state::{find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot};
+use crate::sys::{
+    clock_nanosleep_abstime, current_uid, disk_free_bytes, is_flock_held, now_monotonic_ms,
+    now_monotonic_ns, poll_stdin_key, seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
+    set_timerslack_ns, RawTermGuard,
+};
+use std::cmp::{Ordering, Reverse};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => { out.push('\\'); out.push('"'); }
+            '\\' => { out.push('\\'); out.push('\\'); }
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn gib_kb(kb: u64) -> f64 { kb as f64 / 1_048_576.0 }
+fn opt_f(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".to_string())
+}
+fn psi_line(name: &str, p: &PsiStats) -> String {
+    if p.present {
+        format!("{name}: some10={:.2} some60={:.2} full10={:.2} full_total={}us",
+            p.some10, p.some60, p.full10, p.full_total_us)
+    } else {
+        format!("{name}: n/a")
+    }
+}
+type PrevMap = HashMap<crate::procfs::ProcKey, (u64, u64, u64)>;
+fn prev_map(procs: &[ProcEntry]) -> PrevMap {
+    procs.iter().map(|p| (p.key(), (p.read_bytes, p.write_bytes, p.ctxt_switches))).collect()
+}
+fn rates(p: &ProcEntry, prev: &PrevMap, dt: f64) -> (f64, f64, f64) {
+    match prev.get(&p.key()) {
+        Some(&(r, w, c)) if dt > 0.0 => (
+            p.read_bytes.saturating_sub(r) as f64 / dt / 1_048_576.0,
+            p.write_bytes.saturating_sub(w) as f64 / dt / 1_048_576.0,
+            p.ctxt_switches.saturating_sub(c) as f64 / dt,
+        ),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
+    let uid = current_uid();
+    let cpu1 = read_cpu_totals();
+    let m1 = collect_metrics();
+    let mut p1 = collect_procs_light(Some(uid));
+    p1.sort_by_key(|p| Reverse(p.rss_kb));
+    for p in p1.iter_mut().take(25) { enrich_proc(p); }
+    std::thread::sleep(Duration::from_millis(250));
+    let cpu2 = read_cpu_totals();
+    let m = collect_metrics();
+    let mut procs = collect_procs_light(Some(uid));
+    let dt = 0.25f64;
+    let cpu_pct = match (cpu1, cpu2) {
+        (Some((t1, i1)), Some((t2, i2))) if t2 > t1 => {
+            let total = (t2 - t1) as f64;
+            let idle = i2.saturating_sub(i1) as f64;
+            (100.0 * (1.0 - idle / total)).clamp(0.0, 100.0)
+        }
+        _ => 0.0,
+    };
+    let prev = prev_map(&p1);
+    procs.sort_by_key(|p| Reverse(p.rss_kb));
+    for p in procs.iter_mut().take(15) { enrich_proc(p); }
+    let nvme_busy: Vec<(String, f64)> = m.nvmes.iter().map(|n| {
+        let busy = m1.nvmes.iter().find(|o| o.name == n.name)
+            .map(|o| (n.io_ticks_ms.saturating_sub(o.io_ticks_ms) as f64 / 250.0 * 100.0).min(100.0))
+            .unwrap_or(0.0);
+        (n.name.clone(), busy)
+    }).collect();
+    let now_ms = now_monotonic_ms();
+    let daemon_running = is_flock_held(&daemon::lock_path());
+    let snap = StateSnapshot::read_from(&state_path());
+    let snap_fresh = snap.as_ref().is_some_and(|s| !s.is_stale(now_ms));
+
+    if json {
+        let mut out = format!(
+            r#"{{"schema_version":3,"daemon_running":{},"snapshot_fresh":{},"cpu_model":"{}","cpu_pct":{:.2},"k10temp_c":{},"psi":{{"cpu_some10":{:.2},"mem_some10":{:.2},"mem_full10":{:.2},"io_some10":{:.2},"irq_some10":{:.2}}},"mem":{{"total_kb":{},"avail_kb":{},"cached_kb":{},"dirty_kb":{},"swap_total_kb":{},"swap_free_kb":{}}},"zram":{{"present":{},"orig_data_size":{},"compr_data_size":{},"mem_used_total":{},"comp_algorithm":"{}","recomp_algorithm":"{}"}},"sched_ext_state":"{}","sched_ext_ops":"{}","snapshot":{},"procs":["#,
+            daemon_running,
+            snap_fresh,
+            esc(&m.cpu_model), cpu_pct,
+            m.k10temp_c.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".to_string()),
+            m.psi_cpu.some10, m.psi_mem.some10, m.psi_mem.full10, m.psi_io.some10, m.psi_irq.some10,
+            m.mem.total_kb, m.mem.avail_kb, m.mem.cached_kb, m.mem.dirty_kb,
+            m.mem.swap_total_kb, m.mem.swap_free_kb,
+            m.zram.present, m.zram.orig_data_size, m.zram.compr_data_size, m.zram.mem_used_total,
+            esc(&m.zram.comp_algorithm), esc(&m.zram.recomp_algorithm),
+            esc(&m.sched.sched_ext_state), esc(&m.sched.sched_ext_ops),
+            snap.as_ref().map(|s| s.to_json().trim_end().to_string()).unwrap_or_else(|| "null".to_string())
+        );
+        for (i, p) in procs.iter().take(15).enumerate() {
+            let (r, w, wake) = rates(p, &prev, dt);
+            if i > 0 { out.push(','); }
+            out.push_str(&format!(
+                r#"{{"pid":{},"comm":"{}","rss_kb":{},"pss_kb":{},"swap_pss_kb":{},"read_mb_s":{:.3},"write_mb_s":{:.3},"wakeups_s":{:.1},"threads":{},"state":"{}"}}"#,
+                p.pid, esc(&p.comm), p.rss_kb, p.pss_kb, p.swap_pss_kb, r, w, wake,
+                p.num_threads, p.state
+            ));
+        }
+        out.push_str("]}");
+        println!("{out}");
+        return 0;
+    }
+    println!("syszen status");
+    if let Some(ref s) = snap {
+        let dwell_s = now_ms.saturating_sub(s.mode_since_mono_ms) / 1000;
+        let age_ms = now_ms.saturating_sub(s.ts_mono_ms);
+        println!(
+            "Daemon: {} mode={} dwell={}s tick={}ms age={}ms ({}) profiles={}",
+            if daemon_running { "running" } else { "stopped" },
+            s.mode,
+            dwell_s,
+            s.tick_ms,
+            age_ms,
+            if snap_fresh { "live" } else { "stale/fallback" },
+            s.learned_profiles,
+        );
+        println!(
+            "Advised: cold={:.1} MiB pageout={:.1} MiB 5m_net={:+.1} MiB refault_health={} ({:.3}/GiB, factor={:.2}x)",
+            s.advised.cold_bytes_total as f64 / 1_048_576.0,
+            s.advised.pageout_bytes_total as f64 / 1_048_576.0,
+            s.advised.est_net_saved_kb_5m as f64 / 1024.0,
+            s.refault.health,
+            s.refault.per_gib_advised_x1000 as f64 / 1000.0,
+            s.refault.calibrated_factor_x1000 as f64 / 1000.0,
+        );
+        println!(
+            "Helper: connected={} hw_boost={} ok={} err={} watermark={} dma_lat={}us profile={}",
+            s.helper.connected,
+            s.helper.hw_boost,
+            s.helper.calls_ok,
+            s.helper.calls_err,
+            s.helper.watermark_scale_factor,
+            s.helper.dma_latency_us,
+            if s.helper.pp_profile.is_empty() { "-" } else { &s.helper.pp_profile },
+        );
+        if let Some(ref la) = s.last_action {
+            println!(
+                "LastAction: {} target={} bytes={} result={} ({}s ago)",
+                la.kind,
+                la.target,
+                la.bytes,
+                la.result,
+                now_ms.saturating_sub(la.ts_mono_ms) / 1000
+            );
+        }
+        if !s.scopes.is_empty() {
+            println!("Active Cgroups (top {}):", s.scopes.len().min(5));
+            for sc in s.scopes.iter().take(5) {
+                let high = if sc.memory_high_kb == u64::MAX {
+                    "max".to_string()
+                } else {
+                    format!("{:.0}M", sc.memory_high_kb as f64 / 1024.0)
+                };
+                println!(
+                    "  {:<36.36} kind={:<10} cur={:>6.0}M low={:>5.0}M high={:>6} w={} uclamp={:.1}%{}",
+                    sc.unit,
+                    sc.kind,
+                    sc.memory_current_kb as f64 / 1024.0,
+                    sc.memory_low_kb as f64 / 1024.0,
+                    high,
+                    sc.cpu_weight,
+                    sc.uclamp_min_x1000 as f64 / 1000.0,
+                    if sc.clamped { " [CLAMPED]" } else if sc.boosted { " [BOOST]" } else { "" },
+                );
+            }
+        }
+    } else {
+        println!(
+            "Daemon: {} (snapshot={} unavailable, source=fallback)",
+            if daemon_running { "running" } else { "stopped" },
+            state_path().display()
+        );
+    }
+    println!("CPU: {}  {:.1}%  temp {} C", m.cpu_model, cpu_pct, opt_f(m.k10temp_c));
+    println!("PSI {}", psi_line("cpu", &m.psi_cpu));
+    println!("PSI {}", psi_line("mem", &m.psi_mem));
+    println!("PSI {}", psi_line("io ", &m.psi_io));
+    println!("PSI {}", psi_line("irq", &m.psi_irq));
+    println!("Mem: {:.1}/{:.1} GiB avail, cached {:.1} GiB, dirty {} KiB, writeback {} KiB",
+        gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb), gib_kb(m.mem.cached_kb),
+        m.mem.dirty_kb, m.mem.writeback_kb);
+    println!("Swap: {:.1}/{:.1} GiB free; zram present={} orig={} compr={} used={} algo={} recomp={}",
+        gib_kb(m.mem.swap_free_kb), gib_kb(m.mem.swap_total_kb), m.zram.present,
+        m.zram.orig_data_size, m.zram.compr_data_size, m.zram.mem_used_total,
+        m.zram.comp_algorithm, m.zram.recomp_algorithm);
+    for s in &m.swaps {
+        println!("  swap {} kind={} used={:.0}/{:.0} MiB prio={}", s.path, s.kind,
+            s.used_bytes as f64 / 1_048_576.0, s.size_bytes as f64 / 1_048_576.0, s.priority);
+    }
+    println!("VM: pgmajfault={} pswpin={} pswpout={} refault_anon={} refault_file={} scan_direct={} steal_direct={} oom_kill={}",
+        m.vmstat.pgmajfault, m.vmstat.pswpin, m.vmstat.pswpout,
+        m.vmstat.workingset_refault_anon, m.vmstat.workingset_refault_file,
+        m.vmstat.pgscan_direct, m.vmstat.pgsteal_direct, m.vmstat.oom_kill);
+    for g in &m.gpus {
+        println!("GPU {} {} busy={:.0}% sclk={}MHz mclk={}MHz vram={:.1}/{:.1}GiB edge={:.0}C junc={:.0}C fan={}rpm power={:.0}/{:.0}W dpm={} profile={}",
+            g.card, g.model, g.gpu_busy_pct, g.sclk_mhz, g.mclk_mhz,
+            g.vram_used_b as f64 / 1_073_741_824.0, g.vram_total_b as f64 / 1_073_741_824.0,
+            g.temp_edge_c, g.temp_junc_c, g.fan_rpm, g.power_w, g.power_cap_w,
+            g.dpm_level, g.power_profile);
+    }
+    for n in &m.nvmes {
+        let busy = nvme_busy.iter().find(|(name, _)| *name == n.name).map(|(_, b)| *b).unwrap_or(0.0);
+        println!("NVMe {} {} sched={} busy={:.1}% read={:.1}GiB write={:.1}GiB temp={}C",
+            n.name, n.model, n.scheduler, busy,
+            n.read_bytes as f64 / 1_073_741_824.0, n.write_bytes as f64 / 1_073_741_824.0,
+            opt_f(n.temp_c));
+    }
+    println!("Sched: ext={} ops={} cpufreq={}/{} epp={} mglru={:?} thp={} watermark={:?} c3_us={:?}",
+        m.sched.sched_ext_state, m.sched.sched_ext_ops, m.sched.cpufreq_driver,
+        m.sched.cpufreq_governor, m.sched.epp, m.sched.mglru_enabled, m.sched.thp_enabled,
+        m.sched.watermark_scale_factor, m.sched.c3_latency_us);
+    let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
+    println!("Config: mem_psi_threshold={:.2} cold={}M pageout={}M pregame={}M gpu_profile={} dma_latency_us={} gaming_watermark_scale={}",
+        cfg.psi_memory_some10_threshold, eff.low_mem_cold_mb, eff.low_mem_pageout_mb,
+        eff.pregame_flush_avail_mb, cfg.gpu_profile, cfg.dma_latency_us, cfg.gaming_watermark_scale);
+    println!("{:>7} {:<18} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "PID", "COMM", "RSS MiB", "PSS MiB", "SWAP MiB", "RD MB/s", "WR MB/s", "WAKE/s");
+    for p in procs.iter().take(15) {
+        let (r, w, wake) = rates(p, &prev, dt);
+        println!("{:>7} {:<18.18} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>9.2} {:>9.0}",
+            p.pid, p.comm, p.rss_kb as f64 / 1024.0, p.pss_kb as f64 / 1024.0,
+            p.swap_pss_kb as f64 / 1024.0, r, w, wake);
+    }
+    0
+}
+
+struct AltScreenGuard;
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        print!("\x1b[?1049l\x1b[?25h");
+        let _ = io::stdout().flush();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SortMode { Rss, Write, Wake }
+
+pub fn cmd_watch(cfg: &Config) -> i32 {
+    let uid = current_uid();
+    let _raw = RawTermGuard::enter();
+    let _alt = AltScreenGuard;
+    print!("\x1b[?1049h\x1b[?25l");
+    let _ = io::stdout().flush();
+    let mut sort = SortMode::Rss;
+    let mut prev: PrevMap = HashMap::new();
+    let mut prev_ms = now_monotonic_ms();
+    loop {
+        let m = collect_metrics();
+        let mut procs = collect_procs_light(Some(uid));
+        let now_ms = now_monotonic_ms();
+        let dt = (now_ms.saturating_sub(prev_ms) as f64 / 1000.0).max(0.001);
+        procs.sort_by_key(|p| Reverse(p.rss_kb));
+        for p in procs.iter_mut().take(30) { enrich_proc(p); }
+        let mut rows: Vec<(usize, f64, f64, f64)> = procs.iter().enumerate()
+            .map(|(i, p)| { let (r, w, wake) = rates(p, &prev, dt); (i, r, w, wake) })
+            .collect();
+        match sort {
+            SortMode::Rss => rows.sort_by_key(|row| Reverse(procs[row.0].pss_kb.max(procs[row.0].rss_kb))),
+            SortMode::Write => rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal)),
+            SortMode::Wake => rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(Ordering::Equal)),
+        }
+        let sort_name = match sort { SortMode::Rss => "pss/rss", SortMode::Write => "write", SortMode::Wake => "wakeups" };
+        let snap_line = match StateSnapshot::read_from(&state_path()) {
+            Some(s) if !s.is_stale(now_ms) => format!(
+                "mode={} hw_boost={} refault={}({:.2}x) advised={:.0}M",
+                s.mode,
+                s.helper.hw_boost,
+                s.refault.health,
+                s.refault.calibrated_factor_x1000 as f64 / 1000.0,
+                (s.advised.cold_bytes_total + s.advised.pageout_bytes_total) as f64 / 1_048_576.0,
+            ),
+            _ => "mode=fallback(daemon_offline)".to_string(),
+        };
+        let mut frame = String::new();
+        frame.push_str(&format!("syszen watch  {snap_line}  sort={sort_name}  mem {:.1}/{:.1}G\x1b[K\n",
+            gib_kb(m.mem.avail_kb), gib_kb(m.mem.total_kb)));
+        frame.push_str(&format!("PSI mem some10={:.2} io={:.2} irq={:.2}  zram={:.0}/{:.0}M ({})  threshold={:.2}\x1b[K\n",
+            m.psi_mem.some10, m.psi_io.some10, m.psi_irq.some10,
+            m.zram.compr_data_size as f64 / 1_048_576.0,
+            m.zram.orig_data_size as f64 / 1_048_576.0,
+            m.zram.comp_algorithm,
+            cfg.psi_memory_some10_threshold));
+        frame.push_str(&format!("{:>7} {:<18} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}\x1b[K\n",
+            "PID", "COMM", "RSS MiB", "PSS MiB", "SWAP MiB", "RD MB/s", "WR MB/s", "WAKE/s"));
+        for row in rows.iter().take(20) {
+            let p = &procs[row.0];
+            frame.push_str(&format!("{:>7} {:<18.18} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>9.2} {:>9.0}\x1b[K\n",
+                p.pid, p.comm, p.rss_kb as f64 / 1024.0, p.pss_kb as f64 / 1024.0,
+                p.swap_pss_kb as f64 / 1024.0, row.1, row.2, row.3));
+        }
+        frame.push_str("[r] PSS/RSS  [w] write MB/s  [c] wakeups/s  [q] quit\x1b[K\n");
+        print!("\x1b[H{frame}\x1b[J");
+        let _ = io::stdout().flush();
+        prev = prev_map(&procs);
+        prev_ms = now_ms;
+        match poll_stdin_key(500) {
+            Some(b'q') | Some(3) => break,
+            Some(b'r') => sort = SortMode::Rss,
+            Some(b'w') => sort = SortMode::Write,
+            Some(b'c') => sort = SortMode::Wake,
+            _ => {}
+        }
+    }
+    0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckStatus {
+    Ok,
+    Warn,
+    Skip,
+    Fail,
+}
+
+impl CheckStatus {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Warn => "WARN",
+            Self::Skip => "SKIP",
+            Self::Fail => "FAIL",
+        }
+    }
+
+    fn json_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Skip => "skip",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+struct Check {
+    name: &'static str,
+    status: CheckStatus,
+    detail: String,
+}
+
+pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
+    let m: SystemMetrics = collect_metrics();
+    let mut checks: Vec<Check> = Vec::new();
+    let is_req = |name: &str| cfg.doctor_require.iter().any(|r| r == name);
+    let mut add = |name: &'static str, mut status: CheckStatus, detail: String| {
+        if matches!(status, CheckStatus::Skip | CheckStatus::Warn) && is_req(name) {
+            status = CheckStatus::Fail;
+        }
+        checks.push(Check { name, status, detail });
+    };
+
+    let daemon_held = is_flock_held(&daemon::lock_path());
+    add(
+        "daemon",
+        if daemon_held {
+            CheckStatus::Ok
+        } else if is_req("daemon") {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        format!("lock {} held={daemon_held}", daemon::lock_path().display()),
+    );
+    let now_ms = now_monotonic_ms();
+    let snap = StateSnapshot::read_from(&state_path());
+    match snap {
+        Some(ref s) => {
+            let fresh = !s.is_stale(now_ms);
+            add(
+                "daemon_snapshot",
+                if fresh || !daemon_held { CheckStatus::Ok } else { CheckStatus::Fail },
+                format!(
+                    "mode={} seq={} age={}ms fresh={} helper_ok={} helper_err={}",
+                    s.mode,
+                    s.seq,
+                    now_ms.saturating_sub(s.ts_mono_ms),
+                    fresh,
+                    s.helper.calls_ok,
+                    s.helper.calls_err,
+                ),
+            );
+            let sum_low_kb: u64 = s.scopes.iter().map(|sc| sc.memory_low_kb).sum();
+            let max_safe_low_kb = m.mem.total_kb.saturating_sub(2 * 1024 * 1024);
+            add(
+                "memory_low_budget",
+                if sum_low_kb <= max_safe_low_kb { CheckStatus::Ok } else { CheckStatus::Fail },
+                format!(
+                    "sum_protected_low={:.0} MiB <= limit={:.0} MiB",
+                    sum_low_kb as f64 / 1024.0,
+                    max_safe_low_kb as f64 / 1024.0,
+                ),
+            );
+        }
+        None => add(
+            "daemon_snapshot",
+            if !daemon_held { CheckStatus::Skip } else { CheckStatus::Fail },
+            format!("missing {}", state_path().display()),
+        ),
+    }
+    let cfg_errs = cfg.validate();
+    add(
+        "config_valid",
+        if cfg_errs.is_empty() { CheckStatus::Ok } else { CheckStatus::Fail },
+        if cfg_errs.is_empty() {
+            "invariants OK".to_string()
+        } else {
+            cfg_errs.join("; ")
+        },
+    );
+    let ping_ok = match seqpacket_connect(HELPER_SOCKET_PATH, Duration::from_millis(cfg.helper_timeout_ms)) {
+        Ok(fd) => {
+            let req = HelperRequest::new(HelperCmd::Ping);
+            let _ = seqpacket_send_fd(fd.as_raw_fd(), req.as_bytes(), None);
+            let mut buf = [0u8; 128];
+            seqpacket_recv_fd(fd.as_raw_fd(), &mut buf)
+                .ok()
+                .and_then(|(n, _)| HelperResponse::from_bytes(&buf[..n]))
+                .is_some_and(|r| r.status == 0)
+        }
+        Err(_) => false,
+    };
+    add(
+        "helper_ping",
+        if ping_ok {
+            CheckStatus::Ok
+        } else if daemon_held {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Skip
+        },
+        format!("HELPER_CMD_PING via {HELPER_SOCKET_PATH}: {}", if ping_ok { "reachable" } else { "unreachable" }),
+    );
+    let ext_status = if m.sched.sched_ext_state == "enabled" {
+        CheckStatus::Ok
+    } else if std::path::Path::new("/sys/kernel/sched_ext").exists() {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Skip
+    };
+    add(
+        "sched_ext",
+        ext_status,
+        format!("state={} ops={}", m.sched.sched_ext_state, m.sched.sched_ext_ops),
+    );
+    let all = collect_procs_light(None);
+    let ananicy = all.iter().any(|p| p.comm == "ananicy-cpp" || p.comm == "ananicy");
+    add(
+        "ananicy_cpp",
+        if !ananicy { CheckStatus::Ok } else { CheckStatus::Warn },
+        if ananicy { "running (conflict)".into() } else { "not running".into() },
+    );
+    let mglru_status = match m.sched.mglru_enabled {
+        Some(v) if v > 0 => CheckStatus::Ok,
+        Some(_) => CheckStatus::Warn,
+        None => CheckStatus::Skip,
+    };
+    add("mglru", mglru_status, format!("mglru_enabled={:?}", m.sched.mglru_enabled));
+    add(
+        "zram",
+        if m.zram.present { CheckStatus::Ok } else { CheckStatus::Skip },
+        format!(
+            "present={} algo={} recomp_algorithm={} orig={} compr={}",
+            m.zram.present,
+            m.zram.comp_algorithm,
+            m.zram.recomp_algorithm,
+            m.zram.orig_data_size,
+            m.zram.compr_data_size
+        ),
+    );
+    let non_zram_used: u64 = m
+        .swaps
+        .iter()
+        .filter(|s| s.kind != "zram" && !s.path.contains("zram"))
+        .map(|s| s.used_bytes)
+        .sum();
+    add(
+        "swaps",
+        if non_zram_used <= 256 * 1024 * 1024 { CheckStatus::Ok } else { CheckStatus::Warn },
+        format!("{} tiers, non-zram used {:.0} MiB", m.swaps.len(), non_zram_used as f64 / 1_048_576.0),
+    );
+    add("psi_cpu", if m.psi_cpu.present { CheckStatus::Ok } else { CheckStatus::Warn }, psi_line("cpu", &m.psi_cpu));
+    let psi_mem_st = if !m.psi_mem.present {
+        CheckStatus::Warn
+    } else if m.psi_mem.some10 < cfg.psi_memory_some10_threshold.max(0.01) {
+        CheckStatus::Ok
+    } else {
+        CheckStatus::Warn
+    };
+    add(
+        "psi_mem",
+        psi_mem_st,
+        format!("{} threshold={:.2}", psi_line("mem", &m.psi_mem), cfg.psi_memory_some10_threshold),
+    );
+    add("psi_io", if m.psi_io.present { CheckStatus::Ok } else { CheckStatus::Warn }, psi_line("io", &m.psi_io));
+    let psi_irq_st = if !m.psi_irq.present {
+        CheckStatus::Skip
+    } else if m.psi_irq.some10 < 5.0 {
+        CheckStatus::Ok
+    } else {
+        CheckStatus::Warn
+    };
+    add("psi_irq", psi_irq_st, psi_line("irq", &m.psi_irq));
+    add(
+        "c3_dma_latency",
+        if m.sched.c3_latency_us.is_some() { CheckStatus::Ok } else { CheckStatus::Skip },
+        format!("hw C3={:?}us, gaming DMA cap<={}us", m.sched.c3_latency_us, cfg.dma_latency_us),
+    );
+    if m.gpus.is_empty() {
+        add("gpu", CheckStatus::Skip, "no DRM GPU found".into());
+    } else {
+        for g in &m.gpus {
+            let label = if g.power_profile.is_empty() {
+                "generic"
+            } else {
+                &g.power_profile
+            };
+            add(
+                "gpu",
+                CheckStatus::Ok,
+                format!(
+                    "{} ({}) profile={} gaming_target={} temp_edge={:.0}C",
+                    g.card, g.model, label, cfg.gpu_profile, g.temp_edge_c
+                ),
+            );
+        }
+    }
+    if m.nvmes.is_empty() {
+        add("nvme", CheckStatus::Skip, "no NVMe found".into());
+    } else {
+        for n in &m.nvmes {
+            let sched_ok = matches!(n.scheduler.as_str(), "none" | "mq-deadline" | "kyber" | "adios" | "bfq");
+            let temp_ok = n.temp_c.map(|t| t <= 72.0).unwrap_or(true);
+            add(
+                "nvme",
+                if sched_ok && temp_ok { CheckStatus::Ok } else { CheckStatus::Warn },
+                format!("{} {} scheduler={} temp={}C", n.name, n.model, n.scheduler, opt_f(n.temp_c)),
+            );
+        }
+    }
+    match disk_free_bytes("/") {
+        Ok((total, free)) => add(
+            "root_free",
+            if free >= 1_932_735_283 { CheckStatus::Ok } else { CheckStatus::Warn },
+            format!("{:.2} GiB free of {:.2} GiB", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0),
+        ),
+        Err(e) => add("root_free", CheckStatus::Fail, format!("statvfs /: {e}")),
+    }
+    let noatime = has_mount_opt("/", "noatime");
+    let relatime = has_mount_opt("/", "relatime");
+    add(
+        "root_atime",
+        if noatime || relatime { CheckStatus::Ok } else { CheckStatus::Warn },
+        format!("noatime={noatime} relatime={relatime}"),
+    );
+    let home = std::env::var("HOME").unwrap_or_default();
+    let df_native = PathBuf::from(&home).join(".config/discord-flags.conf");
+    let df_flatpak = PathBuf::from(&home).join(".var/app/com.discordapp.Discord/config/discord-flags.conf");
+    let discord_installed = PathBuf::from(&home).join(".config/discord").is_dir()
+        || PathBuf::from(&home).join(".var/app/com.discordapp.Discord").is_dir();
+    let df_ok = df_native.exists() || df_flatpak.exists();
+    let df_shown = if df_flatpak.exists() { df_flatpak } else { df_native };
+    let df_status = if df_ok {
+        CheckStatus::Ok
+    } else if discord_installed {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Skip
+    };
+    add(
+        "discord_flags",
+        df_status,
+        if df_ok {
+            format!("{}", df_shown.display())
+        } else if discord_installed {
+            format!("missing {}", df_shown.display())
+        } else {
+            "discord not installed".into()
+        },
+    );
+    let inc_path = daemon::incidents_path();
+    let (inc_total, inc_bad) = match fs::read_to_string(&inc_path) {
+        Ok(txt) => {
+            let mut total = 0usize;
+            let mut bad = 0usize;
+            for line in txt.lines().filter(|l| !l.trim().is_empty()) {
+                total += 1;
+                if !line.trim_start().starts_with('{')
+                    || find_u64(line, "ts").is_none()
+                    || (find_str(line, "reason").is_none() && find_str(line, "mode").is_none())
+                {
+                    bad += 1;
+                }
+            }
+            (total, bad)
+        }
+        Err(_) => (0, 0),
+    };
+    add(
+        "incidents_log",
+        if inc_bad == 0 { CheckStatus::Ok } else { CheckStatus::Fail },
+        format!("entries={inc_total} parse_errors={inc_bad} ({})", inc_path.display()),
+    );
+    let prof_count = ProfileStore::load_from(&profiles_path()).len();
+    add("app_profiles", CheckStatus::Ok, format!("learned={prof_count} ({})", profiles_path().display()));
+    let all_ok = checks.iter().all(|c| c.status != CheckStatus::Fail);
+    if json {
+        let mut out = format!(r#"{{"schema_version":3,"ok":{},"checks":["#, all_ok);
+        for (i, c) in checks.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!(
+                r#"{{"name":"{}","status":"{}","ok":{},"detail":"{}"}}"#,
+                c.name,
+                c.status.json_str(),
+                c.status != CheckStatus::Fail,
+                esc(&c.detail)
+            ));
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        println!("syszen doctor");
+        for c in &checks {
+            println!("[{:<4}] {:<18} {}", c.status.tag(), c.name, c.detail);
+        }
+    }
+    if all_ok { 0 } else { 1 }
+}
+
+fn percentile(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() { return 0; }
+    let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+fn sleep_iters(n: usize, record: bool, samples: &mut Vec<u64>) {
+    let mut target = now_monotonic_ns() + 1_000_000;
+    for _ in 0..n {
+        let _ = clock_nanosleep_abstime(target);
+        let wake = now_monotonic_ns();
+        if record {
+            samples.push(wake.saturating_sub(target) / 1000);
+        }
+        target += 1_000_000;
+        if target <= wake {
+            target = wake + 1_000_000;
+        }
+    }
+}
+
+pub fn cmd_latency(cfg: &Config, json: bool) -> i32 {
+    let before = collect_metrics();
+    let _ = set_timerslack_ns(1);
+    let mut samples: Vec<u64> = Vec::with_capacity(5000);
+    sleep_iters(200, false, &mut samples);
+    sleep_iters(5000, true, &mut samples);
+    let after = collect_metrics();
+    samples.sort_unstable();
+    let min = samples.first().copied().unwrap_or(0);
+    let max = samples.last().copied().unwrap_or(0);
+    let p50 = percentile(&samples, 50.0);
+    let p95 = percentile(&samples, 95.0);
+    let p99 = percentile(&samples, 99.0);
+    let p999 = percentile(&samples, 99.9);
+    let over100 = samples.iter().filter(|&&v| v > 100).count();
+    let over500 = samples.iter().filter(|&&v| v > 500).count();
+    let over1000 = samples.iter().filter(|&&v| v > 1000).count();
+    let irq_delta = after.psi_irq.some_total_us.saturating_sub(before.psi_irq.some_total_us);
+    if json {
+        println!(r#"{{"schema_version":2,"iters":5000,"period_us":1000,"min_us":{},"p50_us":{},"p95_us":{},"p99_us":{},"p99_9_us":{},"max_us":{},"over_100us":{},"over_500us":{},"over_1000us":{},"irq_psi_delta_us":{},"sched_ext_state":"{}","sched_ext_ops":"{}","dma_latency_us":{}}}"#,
+            min, p50, p95, p99, p999, max, over100, over500, over1000, irq_delta,
+            esc(&after.sched.sched_ext_state), esc(&after.sched.sched_ext_ops), cfg.dma_latency_us);
+    } else {
+        println!("syszen latency: 5000 x 1ms clock_nanosleep (timerslack=1ns, 200 warmup)");
+        println!("overshoot us: min={min} p50={p50} p95={p95} p99={p99} p99.9={p999} max={max}");
+        println!(">100us={over100} >500us={over500} >1000us={over1000}");
+        println!("irq PSI delta={irq_delta}us sched_ext={} ops={} dma_latency_us={}",
+            after.sched.sched_ext_state, after.sched.sched_ext_ops, cfg.dma_latency_us);
+    }
+    0
+}
+
+struct IncidentRecord {
+    ts: u64,
+    mode: String,
+    reason: String,
+    mem_full_us: u64,
+    io_full_us: u64,
+    mem_avail_kb: u64,
+    zram_used_kb: u64,
+    swap_disk_kb: u64,
+    refault_anon: u64,
+    gpu_busy: i64,
+    gpu_vram_mb: u64,
+    top_procs: Vec<(i32, String, u64)>,
+}
+
+fn parse_incident_line(line: &str) -> Option<IncidentRecord> {
+    let ts = find_u64(line, "ts")?;
+    let mode = find_str(line, "mode").unwrap_or_else(|| "unknown".to_string());
+    let reason = find_str(line, "reason").unwrap_or_else(|| format!("legacy_{mode}"));
+    let mem_full_us = find_u64(line, "psi_mem_full_total_us").unwrap_or(0);
+    let io_full_us = find_u64(line, "psi_io_full_total_us").unwrap_or(0);
+    let mem_avail_kb = find_u64(line, "mem_avail_kb").unwrap_or(0);
+    let zram_used_kb = find_u64(line, "zram_used_kb")
+        .or_else(|| find_u64(line, "zram_mem_used_bytes").map(|b| b / 1024))
+        .unwrap_or(0);
+    let swap_disk_kb = find_u64(line, "swap_disk_kb").unwrap_or(0);
+    let refault_anon = find_u64(line, "refault_anon").unwrap_or(0);
+    let gpu_busy = find_i64(line, "gpu_busy").unwrap_or(-1);
+    let gpu_vram_mb = find_u64(line, "gpu_vram_mb").unwrap_or(0);
+    let mut top_procs = Vec::new();
+    if let Some(arr) = find_array(line, "procs").or_else(|| find_array(line, "top")) {
+        for obj in split_objects(arr) {
+            let pid = find_i64(obj, "pid").unwrap_or(0) as i32;
+            let comm = find_str(obj, "comm").unwrap_or_default();
+            let rss = find_u64(obj, "rss_kb").unwrap_or(0);
+            if pid > 0 {
+                top_procs.push((pid, comm, rss));
+            }
+        }
+    }
+    Some(IncidentRecord {
+        ts,
+        mode,
+        reason,
+        mem_full_us,
+        io_full_us,
+        mem_avail_kb,
+        zram_used_kb,
+        swap_disk_kb,
+        refault_anon,
+        gpu_busy,
+        gpu_vram_mb,
+        top_procs,
+    })
+}
+
+pub fn cmd_history(json: bool) -> i32 {
+    let path = daemon::incidents_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if json {
+                println!(r#"{{"incidents":[]}}"#);
+            } else {
+                println!("no incidents recorded ({})", path.display());
+            }
+            return 0;
+        }
+        Err(e) => { eprintln!("syszen: read {}: {e}", path.display()); return 1; }
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        if json {
+            println!(r#"{{"incidents":[]}}"#);
+        } else {
+            println!("no incidents recorded ({})", path.display());
+        }
+        return 0;
+    }
+    if json {
+        print!("{{\"total\":{},\"incidents\":[", lines.len());
+        let recent: Vec<&&str> = lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, line) in recent.iter().enumerate() {
+            if i > 0 { print!(","); }
+            print!("{}", line.trim());
+        }
+        println!("]}}");
+        return 0;
+    }
+    println!("syszen incidents (last {} of {}):", lines.len().min(20), lines.len());
+    for (idx, line) in lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().enumerate() {
+        if let Some(rec) = parse_incident_line(line) {
+            let procs_summary: Vec<String> = rec
+                .top_procs
+                .iter()
+                .take(3)
+                .map(|(pid, c, rss)| format!("{c}({pid}):{:.0}M", *rss as f64 / 1024.0))
+                .collect();
+            println!(
+                "#{:<2} [{}] mode={} reason={} mem_full={}us io_full={}us avail={:.0}M zram={:.0}M disk_swap={:.0}M gpu={}%/{}M",
+                idx + 1,
+                rec.ts,
+                rec.mode,
+                rec.reason,
+                rec.mem_full_us,
+                rec.io_full_us,
+                rec.mem_avail_kb as f64 / 1024.0,
+                rec.zram_used_kb as f64 / 1024.0,
+                rec.swap_disk_kb as f64 / 1024.0,
+                rec.gpu_busy,
+                rec.gpu_vram_mb,
+            );
+            if !procs_summary.is_empty() {
+                println!("     top: {}", procs_summary.join(", "));
+            }
+        } else {
+            println!("  [unparsed] {}", line.chars().take(120).collect::<String>());
+        }
+    }
+    0
+}
+
+pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
+    let path = daemon::incidents_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("no incidents recorded ({})", path.display());
+            return 0;
+        }
+        Err(e) => { eprintln!("syszen: read {}: {e}", path.display()); return 1; }
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        println!("no incidents recorded ({})", path.display());
+        return 0;
+    }
+    let chosen_line = match target {
+        None | Some("last") => lines.last().copied(),
+        Some(q) => lines.iter().rev().find(|l| l.contains(q)).copied(),
+    };
+    let Some(raw) = chosen_line else {
+        eprintln!("syszen explain: no incident matching {:?}", target.unwrap_or(""));
+        return 1;
+    };
+    if json {
+        println!("{}", raw.trim());
+        return 0;
+    }
+    let Some(rec) = parse_incident_line(raw) else {
+        println!("raw: {raw}");
+        return 1;
+    };
+    println!("syszen incident explain [ts={}]", rec.ts);
+    println!("  Mode      : {}", rec.mode);
+    println!("  Trigger   : {}", rec.reason);
+    println!("  PSI Stall : mem_full_total={}us  io_full_total={}us", rec.mem_full_us, rec.io_full_us);
+    println!(
+        "  Memory    : avail={:.1} MiB  zram_used={:.1} MiB  disk_swap={:.1} MiB  refault_anon={}",
+        rec.mem_avail_kb as f64 / 1024.0,
+        rec.zram_used_kb as f64 / 1024.0,
+        rec.swap_disk_kb as f64 / 1024.0,
+        rec.refault_anon,
+    );
+    println!("  GPU       : busy={}%  vram={} MiB", rec.gpu_busy, rec.gpu_vram_mb);
+    println!("  Diagnosis :");
+    if rec.swap_disk_kb > 256 * 1024 {
+        println!("    - Heavy disk swap spill detected; consider closing idle browsers or raising zram capacity.");
+    } else if rec.mem_avail_kb < 2048 * 1024 {
+        println!("    - Available RAM tight (<2 GiB); syszen sheds background scopes via MADV_COLD/PAGEOUT.");
+    } else {
+        println!("    - Event recorded under healthy headroom (likely transition or transient PSI burst).");
+    }
+    if !rec.top_procs.is_empty() {
+        println!("  Top Processes:");
+        for (pid, comm, rss) in &rec.top_procs {
+            println!("    - {:<18} pid={:<7} rss={:.1} MiB", comm, pid, *rss as f64 / 1024.0);
+        }
+    }
+    0
+}
+
+pub fn cmd_config(cfg: &Config, action: &str, apply: bool) -> i32 {
+    match action {
+        "check" => {
+            let (_parsed, parse_warnings) = Config::load();
+            let errs = cfg.validate();
+            if parse_warnings.is_empty() && errs.is_empty() {
+                println!(
+                    "syszen config: OK (user_path={})",
+                    user_config_path().map_or_else(|| "-".to_string(), |p| p.display().to_string())
+                );
+                0
+            } else {
+                for w in parse_warnings {
+                    eprintln!("syszen config error: {w}");
+                }
+                for e in errs {
+                    eprintln!("syszen config invariant error: {e}");
+                }
+                1
+            }
+        }
+        "show" => {
+            let m = collect_metrics();
+            let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
+            print!("{}", cfg.dump());
+            println!("\n# effective thresholds for {:.1} GiB RAM:", m.mem.total_kb as f64 / 1_048_576.0);
+            println!("# effective_low_mem_cold_mb = {}", eff.low_mem_cold_mb);
+            println!("# effective_low_mem_pageout_mb = {}", eff.low_mem_pageout_mb);
+            println!("# effective_pregame_flush_avail_mb = {}", eff.pregame_flush_avail_mb);
+            0
+        }
+        "init" => {
+            let Some(path) = user_config_path() else {
+                eprintln!("syszen config init: cannot determine XDG_CONFIG_HOME/HOME");
+                return 1;
+            };
+            if path.exists() && !apply {
+                println!("{} already exists (pass --apply to overwrite)", path.display());
+                return 0;
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!("syszen config init: {e}");
+                    return 1;
+                }
+            }
+            let tmp = path.with_file_name(format!("config.tmp.{}", crate::sys::current_pid()));
+            let body = Config::render_default_conf();
+            let res = (|| -> io::Result<()> {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o644)
+                    .open(&tmp)?;
+                f.write_all(body.as_bytes())?;
+                fs::rename(&tmp, &path)
+            })();
+            match res {
+                Ok(()) => {
+                    println!("wrote default config to {}", path.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("syszen config init: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("syszen config: unknown subcommand '{other}' (expected check|show|init)");
+            2
+        }
+    }
+}
+
+pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
+    let effective_dry = dry_run || cfg.dry_run;
+    println!("syszen clean ({})", if effective_dry { "dry-run; pass --apply to delete" } else { "apply" });
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut errors = 0u64;
+    let tmp = clean_user_tmp_top(current_uid(), 86_400, effective_dry);
+    println!("/tmp top (uid {}): {} files, {} bytes, {} errors",
+        current_uid(), tmp.files_removed, tmp.bytes_freed, tmp.errors);
+    files += tmp.files_removed as u64;
+    bytes += tmp.bytes_freed as u64;
+    errors += tmp.errors as u64;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let thumbs = PathBuf::from(&home).join(".cache/thumbnails");
+    let thumbs_used = dir_usage_bytes(&thumbs);
+    match clean_dir_max_bytes(&thumbs, 128 * 1024 * 1024, 3 * 86_400, effective_dry) {
+        Ok(s) => {
+            println!("thumbnails {} (used {:.1} MiB, cap 128 MiB): {} files, {} bytes, {} errors",
+                thumbs.display(), thumbs_used as f64 / 1_048_576.0, s.files_removed, s.bytes_freed, s.errors);
+            files += s.files_removed;
+            bytes += s.bytes_freed;
+            errors += s.errors;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("thumbnails {}: missing, skipped", thumbs.display());
+        }
+        Err(e) => { eprintln!("thumbnails {}: {e}", thumbs.display()); errors += 1; }
+    }
+    let max_age = cfg.clean_max_age_days.saturating_mul(86_400).max(86_400);
+    for (label, rel) in [
+        ("yay", ".cache/yay"),
+        ("paru", ".cache/paru"),
+        ("trash", ".local/share/Trash/files"),
+        ("discord_logs", ".var/app/com.discordapp.Discord/config/discord/logs"),
+    ] {
+        let p = PathBuf::from(&home).join(rel);
+        let used = dir_usage_bytes(&p);
+        match clean_dir_safe(&p, max_age, effective_dry) {
+            Ok(s) => {
+                println!("{label} {} (used {:.1} MiB): {} files, {} bytes, {} errors",
+                    p.display(), used as f64 / 1_048_576.0, s.files_removed, s.bytes_freed, s.errors);
+                files += s.files_removed;
+                bytes += s.bytes_freed;
+                errors += s.errors;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => { eprintln!("{label} {}: {e}", p.display()); errors += 1; }
+        }
+    }
+    for rel in [
+        ".cache/mozilla",
+        ".cache/chromium",
+        ".cache/google-chrome",
+        ".cache/BraveSoftware",
+        ".cache/mesa_shader_cache",
+        ".cache/radv_builtin_shaders",
+    ] {
+        let p = PathBuf::from(&home).join(rel);
+        if p.exists() {
+            println!("protected cache ({:.1} MiB), skipped: {}",
+                dir_usage_bytes(&p) as f64 / 1_048_576.0, p.display());
+        }
+    }
+    println!("total: {files} files, {bytes} bytes, {errors} errors{}",
+        if effective_dry { " (nothing deleted)" } else { "" });
+    if errors == 0 { 0 } else { 1 }
+}

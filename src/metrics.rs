@@ -1,0 +1,574 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PsiStats {
+    pub some10: f64,
+    pub some60: f64,
+    pub some300: f64,
+    pub full10: f64,
+    pub full60: f64,
+    pub full300: f64,
+    pub some_total_us: u64,
+    pub full_total_us: u64,
+    pub present: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemInfo {
+    pub total_kb: u64,
+    pub avail_kb: u64,
+    pub free_kb: u64,
+    pub cached_kb: u64,
+    pub dirty_kb: u64,
+    pub writeback_kb: u64,
+    pub sreclaim_kb: u64,
+    pub sunreclaim_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VmStat {
+    pub pgmajfault: u64,
+    pub pswpin: u64,
+    pub pswpout: u64,
+    pub workingset_refault_anon: u64,
+    pub workingset_refault_file: u64,
+    pub pgscan_direct: u64,
+    pub pgsteal_direct: u64,
+    pub oom_kill: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ZramInfo {
+    pub present: bool,
+    pub orig_data_size: u64,
+    pub compr_data_size: u64,
+    pub mem_used_total: u64,
+    pub mem_used_max: u64,
+    pub same_pages: u64,
+    pub pages_compacted: u64,
+    pub huge_pages: u64,
+    pub huge_pages_since: u64,
+    pub failed_reads: u64,
+    pub failed_writes: u64,
+    pub comp_algorithm: String,
+    pub recomp_algorithm: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SwapTier {
+    pub path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GpuInfo {
+    pub card: String,
+    pub model: String,
+    pub gpu_busy_pct: i32,
+    pub sclk_mhz: u64,
+    pub mclk_mhz: u64,
+    pub vram_used_b: u64,
+    pub vram_total_b: u64,
+    pub gtt_used_b: u64,
+    pub temp_edge_c: f64,
+    pub temp_junc_c: f64,
+    pub fan_rpm: u32,
+    pub power_w: f64,
+    pub power_cap_w: f64,
+    pub dpm_level: String,
+    pub power_profile: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NvmeInfo {
+    pub name: String,
+    pub model: String,
+    pub scheduler: String,
+    pub io_ticks_ms: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub temp_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SchedInfo {
+    pub sched_ext_state: String,
+    pub sched_ext_ops: String,
+    pub cpufreq_driver: String,
+    pub cpufreq_governor: String,
+    pub epp: String,
+    pub mglru_enabled: Option<u64>,
+    pub mglru_min_ttl_ms: Option<u64>,
+    pub thp_enabled: String,
+    pub watermark_scale_factor: Option<u64>,
+    pub c3_latency_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemMetrics {
+    pub cpu_model: String,
+    pub k10temp_c: Option<f64>,
+    pub psi_cpu: PsiStats,
+    pub psi_mem: PsiStats,
+    pub psi_io: PsiStats,
+    pub psi_irq: PsiStats,
+    pub mem: MemInfo,
+    pub vmstat: VmStat,
+    pub zram: ZramInfo,
+    pub swaps: Vec<SwapTier>,
+    pub gpus: Vec<GpuInfo>,
+    pub nvmes: Vec<NvmeInfo>,
+    pub sched: SchedInfo,
+}
+
+fn read_trim(path: impl AsRef<Path>) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
+    let s = read_trim(path)?;
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+pub fn parse_psi_str(text: &str) -> PsiStats {
+    let mut out = PsiStats {
+        present: true,
+        ..PsiStats::default()
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else { continue; };
+        let is_some = kind == "some";
+        let is_full = kind == "full";
+        if !is_some && !is_full {
+            continue;
+        }
+        for tok in parts {
+            let Some((k, v)) = tok.split_once('=') else { continue; };
+            match (is_some, k) {
+                (true, "avg10") => out.some10 = v.parse().unwrap_or(0.0),
+                (true, "avg60") => out.some60 = v.parse().unwrap_or(0.0),
+                (true, "avg300") => out.some300 = v.parse().unwrap_or(0.0),
+                (true, "total") => out.some_total_us = v.parse().unwrap_or(0),
+                (false, "avg10") => out.full10 = v.parse().unwrap_or(0.0),
+                (false, "avg60") => out.full60 = v.parse().unwrap_or(0.0),
+                (false, "avg300") => out.full300 = v.parse().unwrap_or(0.0),
+                (false, "total") => out.full_total_us = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_bracketed(text: &str) -> String {
+    if let Some(a) = text.find('[') {
+        if let Some(b) = text[a + 1..].find(']') {
+            return text[a + 1..a + 1 + b].to_string();
+        }
+    }
+    text.trim().to_string()
+}
+
+fn parse_active_dpm_mhz(path: &Path) -> u64 {
+    let Some(s) = read_trim(path) else { return 0; };
+    for line in s.lines() {
+        if !line.contains('*') {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            if let Some(num) = tok.strip_suffix("Mhz").or_else(|| tok.strip_suffix("MHz")) {
+                if let Ok(v) = num.parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn parse_active_power_profile(path: &Path) -> String {
+    let Some(s) = read_trim(path) else { return String::new(); };
+    for line in s.lines() {
+        if let Some(star) = line.find('*') {
+            let prefix = line[..star].trim();
+            let mut toks = prefix.split_whitespace();
+            let idx = toks.next().unwrap_or("");
+            let name = toks.next().unwrap_or("");
+            if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                return if name.is_empty() { idx.to_string() } else { format!("{idx}:{name}") };
+            }
+        }
+    }
+    String::new()
+}
+
+fn find_hwmon_dir(dev_dir: &Path) -> Option<PathBuf> {
+    for candidate in [dev_dir.join("hwmon"), dev_dir.to_path_buf()] {
+        let Ok(rd) = fs::read_dir(&candidate) else { continue; };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("hwmon") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_meminfo() -> MemInfo {
+    let mut m = MemInfo::default();
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else { return m; };
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(k) = it.next() else { continue; };
+        let Some(v_str) = it.next() else { continue; };
+        let Ok(v) = v_str.parse::<u64>() else { continue; };
+        match k {
+            "MemTotal:" => m.total_kb = v,
+            "MemAvailable:" => m.avail_kb = v,
+            "MemFree:" => m.free_kb = v,
+            "Cached:" => m.cached_kb = v,
+            "Dirty:" => m.dirty_kb = v,
+            "Writeback:" => m.writeback_kb = v,
+            "SReclaimable:" => m.sreclaim_kb = v,
+            "SUnreclaim:" => m.sunreclaim_kb = v,
+            "SwapTotal:" => m.swap_total_kb = v,
+            "SwapFree:" => m.swap_free_kb = v,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn collect_vmstat() -> VmStat {
+    let mut v = VmStat::default();
+    let Ok(text) = fs::read_to_string("/proc/vmstat") else { return v; };
+    for line in text.lines() {
+        let Some((k, val_s)) = line.split_once(' ') else { continue; };
+        let Ok(val) = val_s.trim().parse::<u64>() else { continue; };
+        match k {
+            "pgmajfault" => v.pgmajfault = val,
+            "pswpin" => v.pswpin = val,
+            "pswpout" => v.pswpout = val,
+            "workingset_refault_anon" => v.workingset_refault_anon = val,
+            "workingset_refault_file" => v.workingset_refault_file = val,
+            "pgscan_direct" => v.pgscan_direct = val,
+            "pgsteal_direct" => v.pgsteal_direct = val,
+            "oom_kill" => v.oom_kill = val,
+            _ => {}
+        }
+    }
+    v
+}
+
+fn collect_zram() -> ZramInfo {
+    let mut z = ZramInfo::default();
+    let base = Path::new("/sys/block/zram0");
+    if !base.exists() {
+        return z;
+    }
+    z.present = true;
+    if let Some(mm) = read_trim(base.join("mm_stat")) {
+        let nums: Vec<u64> = mm.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if nums.len() >= 3 {
+            z.orig_data_size = nums[0];
+            z.compr_data_size = nums[1];
+            z.mem_used_total = nums[2];
+        }
+        if nums.len() >= 5 {
+            z.mem_used_max = nums[4];
+        }
+        if nums.len() >= 6 {
+            z.same_pages = nums[5];
+        }
+        if nums.len() >= 7 {
+            z.pages_compacted = nums[6];
+        }
+        if nums.len() >= 8 {
+            z.huge_pages = nums[7];
+        }
+        if nums.len() >= 9 {
+            z.huge_pages_since = nums[8];
+        }
+    }
+    if let Some(io_s) = read_trim(base.join("io_stat")) {
+        let nums: Vec<u64> = io_s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if nums.len() >= 2 {
+            z.failed_reads = nums[0];
+            z.failed_writes = nums[1];
+        }
+    }
+    if let Some(alg) = read_trim(base.join("comp_algorithm")) {
+        z.comp_algorithm = parse_bracketed(&alg);
+    }
+    if let Some(ralg) = read_trim(base.join("recomp_algorithm")) {
+        z.recomp_algorithm = parse_bracketed(&ralg);
+    }
+    z
+}
+
+fn collect_swaps() -> Vec<SwapTier> {
+    let mut out = Vec::new();
+    let Ok(text) = fs::read_to_string("/proc/swaps") else { return out; };
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let size_kb = cols[2].parse::<u64>().unwrap_or(0);
+            let used_kb = cols[3].parse::<u64>().unwrap_or(0);
+            let priority = cols[4].parse::<i32>().unwrap_or(0);
+            out.push(SwapTier {
+                path: cols[0].to_string(),
+                kind: cols[1].to_string(),
+                size_bytes: size_kb * 1024,
+                used_bytes: used_kb * 1024,
+                priority,
+            });
+        }
+    }
+    out
+}
+
+fn collect_cpu_info() -> (String, Option<f64>) {
+    let mut model = String::new();
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        for line in cpuinfo.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some((_, v)) = rest.split_once(':') {
+                    model = v.trim().to_string();
+                    break;
+                }
+            }
+        }
+    }
+    const SENSOR_PRIORITY: [&str; 5] = [
+        "k10temp",
+        "zenpower",
+        "coretemp",
+        "cpu_thermal",
+        "acpitz",
+    ];
+    let mut best: Option<(usize, f64)> = None;
+    if let Ok(rd) = fs::read_dir("/sys/class/hwmon") {
+        for entry in rd.flatten() {
+            let Some(name) = read_trim(entry.path().join("name")) else {
+                continue;
+            };
+            let Some(rank) = SENSOR_PRIORITY.iter().position(|&s| s == name) else {
+                continue;
+            };
+            let temp = (1..=4)
+                .find_map(|idx| read_u64(entry.path().join(format!("temp{idx}_input"))))
+                .map(|mc| mc as f64 / 1000.0);
+            if let Some(t) = temp {
+                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    best = Some((rank, t));
+                }
+            }
+        }
+    }
+    (model, best.map(|(_, t)| t))
+}
+
+fn collect_gpus() -> Vec<GpuInfo> {
+    let mut out = Vec::new();
+    for idx in 0..8u32 {
+        let card = format!("card{idx}");
+        let dev = PathBuf::from(format!("/sys/class/drm/{card}/device"));
+        if !dev.exists() {
+            continue;
+        }
+        let vendor = read_u64(dev.join("vendor")).unwrap_or(0);
+        let device = read_u64(dev.join("device")).unwrap_or(0);
+        let mut g = GpuInfo {
+            card,
+            model: format!("{vendor:04x}:{device:04x}"),
+            gpu_busy_pct: read_u64(dev.join("gpu_busy_percent")).map(|v| v as i32).unwrap_or(-1),
+            sclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_sclk")),
+            mclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_mclk")),
+            vram_used_b: read_u64(dev.join("mem_info_vram_used")).unwrap_or(0),
+            vram_total_b: read_u64(dev.join("mem_info_vram_total")).unwrap_or(0),
+            gtt_used_b: read_u64(dev.join("mem_info_gtt_used")).unwrap_or(0),
+            dpm_level: read_trim(dev.join("power_dpm_force_performance_level")).unwrap_or_default(),
+            power_profile: parse_active_power_profile(&dev.join("pp_power_profile_mode")),
+            ..GpuInfo::default()
+        };
+        if let Some(hwmon) = find_hwmon_dir(&dev) {
+            g.temp_edge_c = read_u64(hwmon.join("temp1_input")).unwrap_or(0) as f64 / 1000.0;
+            g.temp_junc_c = read_u64(hwmon.join("temp2_input")).unwrap_or(0) as f64 / 1000.0;
+            g.fan_rpm = read_u64(hwmon.join("fan1_input")).unwrap_or(0) as u32;
+            g.power_w = read_u64(hwmon.join("power1_average")).unwrap_or(0) as f64 / 1_000_000.0;
+            g.power_cap_w = read_u64(hwmon.join("power1_cap")).unwrap_or(0) as f64 / 1_000_000.0;
+        }
+        out.push(g);
+    }
+    out
+}
+
+fn collect_nvmes() -> Vec<NvmeInfo> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/sys/block") else { return out; };
+    let diskstats = fs::read_to_string("/proc/diskstats").unwrap_or_default();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("nvme") {
+            continue;
+        }
+        let base = entry.path();
+        let model = read_trim(base.join("device/model")).unwrap_or_default();
+        let scheduler = read_trim(base.join("queue/scheduler"))
+            .map(|s| parse_bracketed(&s))
+            .unwrap_or_default();
+        let temp_c = find_hwmon_dir(&base.join("device"))
+            .and_then(|hw| read_u64(hw.join("temp1_input")))
+            .map(|mc| mc as f64 / 1000.0);
+        let mut read_bytes = 0;
+        let mut write_bytes = 0;
+        let mut io_ticks_ms = 0;
+        for line in diskstats.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 13 && cols[2] == name {
+                read_bytes = cols[5].parse::<u64>().unwrap_or(0) * 512;
+                write_bytes = cols[9].parse::<u64>().unwrap_or(0) * 512;
+                io_ticks_ms = cols[12].parse::<u64>().unwrap_or(0);
+                break;
+            }
+        }
+        out.push(NvmeInfo {
+            name,
+            model,
+            scheduler,
+            io_ticks_ms,
+            read_bytes,
+            write_bytes,
+            temp_c,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn collect_sched() -> SchedInfo {
+    let mut s = SchedInfo {
+        sched_ext_state: read_trim("/sys/kernel/sched_ext/state").unwrap_or_else(|| "unavailable".into()),
+        sched_ext_ops: read_trim("/sys/kernel/sched_ext/root/ops").unwrap_or_default(),
+        cpufreq_driver: read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver").unwrap_or_default(),
+        cpufreq_governor: read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").unwrap_or_default(),
+        epp: read_trim("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference").unwrap_or_default(),
+        mglru_enabled: read_u64("/sys/kernel/mm/lru_gen/enabled"),
+        mglru_min_ttl_ms: read_u64("/sys/kernel/mm/lru_gen/min_ttl_ms"),
+        thp_enabled: read_trim("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map(|t| parse_bracketed(&t))
+            .unwrap_or_default(),
+        watermark_scale_factor: read_u64("/proc/sys/vm/watermark_scale_factor"),
+        c3_latency_us: None,
+    };
+    for st in 0..8 {
+        let p = format!("/sys/devices/system/cpu/cpu0/cpuidle/state{st}");
+        if read_trim(format!("{p}/name")).as_deref() == Some("C3") {
+            s.c3_latency_us = read_u64(format!("{p}/latency"));
+            break;
+        }
+    }
+    s
+}
+
+pub fn collect_metrics() -> SystemMetrics {
+    let (cpu_model, k10temp_c) = collect_cpu_info();
+    SystemMetrics {
+        cpu_model,
+        k10temp_c,
+        psi_cpu: fs::read_to_string("/proc/pressure/cpu")
+            .map(|s| parse_psi_str(&s))
+            .unwrap_or_default(),
+        psi_mem: fs::read_to_string("/proc/pressure/memory")
+            .map(|s| parse_psi_str(&s))
+            .unwrap_or_default(),
+        psi_io: fs::read_to_string("/proc/pressure/io")
+            .map(|s| parse_psi_str(&s))
+            .unwrap_or_default(),
+        psi_irq: fs::read_to_string("/proc/pressure/irq")
+            .map(|s| parse_psi_str(&s))
+            .unwrap_or_default(),
+        mem: collect_meminfo(),
+        vmstat: collect_vmstat(),
+        zram: collect_zram(),
+        swaps: collect_swaps(),
+        gpus: collect_gpus(),
+        nvmes: collect_nvmes(),
+        sched: collect_sched(),
+    }
+}
+
+pub fn read_cpu_totals() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let mut vals = line.split_whitespace().skip(1).filter_map(|t| t.parse::<u64>().ok());
+    let user = vals.next()?;
+    let nice = vals.next()?;
+    let sys = vals.next()?;
+    let idle = vals.next()?;
+    let iowait = vals.next().unwrap_or(0);
+    let irq = vals.next().unwrap_or(0);
+    let softirq = vals.next().unwrap_or(0);
+    let steal = vals.next().unwrap_or(0);
+    let total = user + nice + sys + idle + iowait + irq + softirq + steal;
+    Some((total, idle + iowait))
+}
+
+pub fn has_mount_opt(mountpoint: &str, opt: &str) -> bool {
+    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else { return false; };
+    for line in text.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue; };
+        let lcols: Vec<&str> = left.split_whitespace().collect();
+        if lcols.len() < 6 {
+            continue;
+        }
+        if lcols[4] == mountpoint {
+            if lcols[5].split(',').any(|o| o == opt) {
+                return true;
+            }
+            if let Some(super_opts) = right.split_whitespace().nth(2) {
+                if super_opts.split(',').any(|o| o == opt) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psi_parser_works() {
+        let raw = "some avg10=1.25 avg60=0.50 avg300=0.10 total=123456\nfull avg10=0.10 avg60=0.05 avg300=0.00 total=9876\n";
+        let p = parse_psi_str(raw);
+        assert!(p.present);
+        assert!((p.some10 - 1.25).abs() < 1e-6);
+        assert_eq!(p.some_total_us, 123456);
+        assert!((p.full10 - 0.10).abs() < 1e-6);
+        assert_eq!(p.full_total_us, 9876);
+    }
+
+    #[test]
+    fn bracket_parser_works() {
+        assert_eq!(parse_bracketed("none mq-deadline [kyber] adios bfq"), "kyber");
+        assert_eq!(parse_bracketed("always [madvise] never"), "madvise");
+    }
+}

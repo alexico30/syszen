@@ -1,0 +1,42 @@
+[Unit]
+Description=syszen privileged helper
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/syszen-helper
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_NICE CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_NICE CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/devices /sys/block /sys/class/drm /proc/sys/vm /dev/cpu_dma_latency
+PrivateTmp=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/cpu_dma_latency rw
+SystemCallArchitectures=native
+SystemCallFilter=@system-service pidfd_open process_madvise
+SystemCallErrorNumber=EPERM
+MemoryMax=32M
+TasksMax=8
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=syszen-helper
+
+[Install]
+WantedBy=multi-user.target
