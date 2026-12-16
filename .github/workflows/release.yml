@@ -98,7 +98,8 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart('v')
-          if (-not (Select-String -Path Cargo.toml -Pattern "^version = `\"$version`\"$" -Quiet)) {
+          $pattern = '^version = "' + [regex]::Escape($version) + '"$'
+          if (-not (Select-String -Path Cargo.toml -Pattern $pattern -Quiet)) {
             throw "Cargo.toml version does not match tag ${{ github.ref_name }}"
           }
       - run: cargo fmt --all -- --check
