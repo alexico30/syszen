@@ -1,17 +1,14 @@
-use super::clean::{clean_dir_safe, candidate_roots};
+use super::clean::{candidate_roots, clean_dir_safe};
 use super::ffi::*;
 use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
     collect_metrics, collect_procs, compute_cpu_pct, is_game_process, is_game_process_cfg,
-    is_indexer_process, is_protected_process, is_protected_process_cfg, WinProc,
-    WinSystemMetrics,
+    is_indexer_process, is_protected_process, is_protected_process_cfg, WinProc, WinSystemMetrics,
 };
 use crate::config::Config;
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::state::{state_path, ScopeSnapshot, StateSnapshot};
-use crate::stutter::{
-    StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES,
-};
+use crate::stutter::{StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES};
 use crate::telemetry::{
     compute_responsiveness_risk, telemetry_live_json, FrameTimeMetrics, Phase2Telemetry,
     ResponsivenessInput,
@@ -65,7 +62,7 @@ fn now_mono_ms() -> u64 {
 
 fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
     let mut sorted: Vec<&WinProc> = procs.iter().collect();
-    sorted.sort_by(|a, b| b.working_set_kb.cmp(&a.working_set_kb));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
     let avail_kb = m.mem.avail_phys_bytes / 1024;
     let mut line = format!(
         r#"{{"ts":{},"mode":"{}","reason":"{}","psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":{},"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0,"procs":["#,
@@ -227,13 +224,25 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 }
             }
             if p.working_set_kb >= 64 * 1024 {
-                profiles.observe(&normalize_app_key(&p.name), p.private_kb.max(p.working_set_kb), now_unix_secs());
+                profiles.observe(
+                    &normalize_app_key(&p.name),
+                    p.private_kb.max(p.working_set_kb),
+                    now_unix_secs(),
+                );
             }
             if !cfg.dry_run {
                 if gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist) {
-                    let _ = tweaks.set_priority_saved(p.pid, p.creation_100ns, ABOVE_NORMAL_PRIORITY_CLASS);
+                    let _ = tweaks.set_priority_saved(
+                        p.pid,
+                        p.creation_100ns,
+                        ABOVE_NORMAL_PRIORITY_CLASS,
+                    );
                 } else if is_indexer_process(p) {
-                    let _ = tweaks.set_priority_saved(p.pid, p.creation_100ns, BELOW_NORMAL_PRIORITY_CLASS);
+                    let _ = tweaks.set_priority_saved(
+                        p.pid,
+                        p.creation_100ns,
+                        BELOW_NORMAL_PRIORITY_CLASS,
+                    );
                     let _ = tweaks.set_eco_qos(p.pid, p.creation_100ns, true);
                 }
             }
@@ -309,7 +318,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         snap.helper.pp_profile = m.power_scheme_name.clone();
 
         let mut top_procs: Vec<&WinProc> = procs.iter().collect();
-        top_procs.sort_by(|a, b| b.working_set_kb.cmp(&a.working_set_kb));
+        top_procs.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
         for p in top_procs.iter().take(6) {
             snap.scopes.push(ScopeSnapshot {
                 unit: p.name.clone(),
@@ -354,10 +363,15 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             .iter()
             .find(|p| is_game_process_cfg(p, &cfg.game_whitelist))
             .or_else(|| procs.iter().find(|p| p.is_foreground));
-        let (tpid, tname) = fg_target.map_or((0i32, String::new()), |p| (p.pid as i32, p.name.clone()));
+        let (tpid, tname) =
+            fg_target.map_or((0i32, String::new()), |p| (p.pid as i32, p.name.clone()));
         let fg_app_key = {
             let k = normalize_app_key(&tname);
-            if k.is_empty() { "system".to_string() } else { k }
+            if k.is_empty() {
+                "system".to_string()
+            } else {
+                k
+            }
         };
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
@@ -375,7 +389,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let shares = stutter.observe(sample, now_ms);
         let now_u = now_unix_secs();
         if let Some(out) = stutter.take_outcome() {
-            let key = if out.app_key.is_empty() { "system" } else { out.app_key.as_str() };
+            let key = if out.app_key.is_empty() {
+                "system"
+            } else {
+                out.app_key.as_str()
+            };
             profiles.record_policy_outcome(
                 key,
                 &out.cause,
@@ -414,14 +432,22 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                         match cause_idx {
                             0 => {
                                 let act = StutterActionKind::CpuClamp;
-                                let dec = profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_u);
+                                let dec = profiles.policy_decision(
+                                    &fg_app_key,
+                                    cause,
+                                    act.as_str(),
+                                    now_u,
+                                );
                                 if dec.allow {
                                     let prio = if dec.escalation_level >= 1 {
                                         IDLE_PRIORITY_CLASS
                                     } else {
                                         BELOW_NORMAL_PRIORITY_CLASS
                                     };
-                                    if tweaks.set_priority_saved(bg.pid, bg.creation_100ns, prio).is_ok() {
+                                    if tweaks
+                                        .set_priority_saved(bg.pid, bg.creation_100ns, prio)
+                                        .is_ok()
+                                    {
                                         stutter.record_action_with_verify(
                                             &fg_app_key,
                                             &scope,
@@ -434,7 +460,12 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                             }
                             1 => {
                                 let act = StutterActionKind::DirectReclaim;
-                                let dec = profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_u);
+                                let dec = profiles.policy_decision(
+                                    &fg_app_key,
+                                    cause,
+                                    act.as_str(),
+                                    now_u,
+                                );
                                 if dec.allow && ProcessTweaks::trim_working_set(bg.pid).is_ok() {
                                     stutter.record_action_with_verify(
                                         &fg_app_key,
@@ -477,11 +508,22 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let tel_body = telemetry_live_json(
             &compute_responsiveness_risk(&ResponsivenessInput {
                 cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
-                mem_psi_some10: if avail_mb < eff.low_mem_cold_mb { 6.0 } else { 0.0 },
-                cpu_psi_some10: if cpu_pct > 85.0 { (cpu_pct - 80.0) * 0.5 } else { 0.0 },
+                mem_psi_some10: if avail_mb < eff.low_mem_cold_mb {
+                    6.0
+                } else {
+                    0.0
+                },
+                cpu_psi_some10: if cpu_pct > 85.0 {
+                    (cpu_pct - 80.0) * 0.5
+                } else {
+                    0.0
+                },
                 ..Default::default()
             }),
-            &FrameTimeMetrics { source: "unavailable", ..Default::default() },
+            &FrameTimeMetrics {
+                source: "unavailable",
+                ..Default::default()
+            },
             None,
             None,
             0.0,

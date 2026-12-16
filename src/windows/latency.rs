@@ -53,7 +53,8 @@ pub fn run_latency(cfg: &Config) -> io::Result<LatencyResult> {
         h
     } else {
         high_res = false;
-        let fallback = unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS) };
+        let fallback =
+            unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS) };
         OwnedHandle::from_raw(fallback).ok_or_else(last_os_error)?
     };
 

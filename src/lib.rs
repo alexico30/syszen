@@ -9,8 +9,6 @@ pub mod webui;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 #[cfg(target_os = "linux")]
-pub mod topology;
-#[cfg(target_os = "linux")]
 pub mod clean;
 #[cfg(target_os = "linux")]
 pub mod cli;
@@ -26,6 +24,8 @@ pub mod procfs;
 pub mod proto;
 #[cfg(target_os = "linux")]
 pub mod sys;
+#[cfg(target_os = "linux")]
+pub mod topology;
 
 #[cfg(target_os = "windows")]
 pub mod windows;

@@ -81,9 +81,8 @@ impl ProcessTweaks {
         creation_100ns: u64,
         priority_class: u32,
     ) -> io::Result<()> {
-        let raw = unsafe {
-            OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, 0, pid)
-        };
+        let raw =
+            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, 0, pid) };
         let Some(handle) = OwnedHandle::from_raw(raw) else {
             return Err(last_os_error());
         };

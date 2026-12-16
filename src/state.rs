@@ -1,7 +1,7 @@
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,10 @@ fn os_monotonic_ms() -> u64 {
 #[cfg(not(target_os = "linux"))]
 fn os_monotonic_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,13 +211,15 @@ pub fn state_path() -> PathBuf {
         if run_dir.is_dir() {
             return run_dir.join("syszen-state.json");
         }
-        return std::env::temp_dir().join(format!("syszen-{uid}-state.json"));
+        std::env::temp_dir().join(format!("syszen-{uid}-state.json"))
     }
     #[cfg(not(target_os = "linux"))]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             if !local.is_empty() {
-                return PathBuf::from(local).join("syszen").join("syszen-state.json");
+                return PathBuf::from(local)
+                    .join("syszen")
+                    .join("syszen-state.json");
             }
         }
         std::env::temp_dir().join("syszen-state.json")

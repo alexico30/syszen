@@ -1,10 +1,10 @@
 use std::env;
 use syszen::config::Config;
 use syszen::render::{paint, UiStyle};
-#[cfg(target_os = "linux")]
-use syszen::{cli, daemon};
 #[cfg(target_os = "windows")]
 use syszen::windows::{cli, daemon};
+#[cfg(target_os = "linux")]
+use syszen::{cli, daemon};
 
 fn print_help() {
     let ui = UiStyle::detect();

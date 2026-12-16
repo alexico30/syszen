@@ -226,13 +226,8 @@ pub fn collect_procs() -> Vec<WinProc> {
                     proc_item.session_id = sid;
                 }
             }
-            let h_raw = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                    0,
-                    pid,
-                )
-            };
+            let h_raw =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
             let h_opt = OwnedHandle::from_raw(h_raw).or_else(|| {
                 OwnedHandle::from_raw(unsafe {
                     OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
@@ -241,9 +236,8 @@ pub fn collect_procs() -> Vec<WinProc> {
             if let Some(h) = h_opt {
                 let mut buf = [0u16; 512];
                 let mut len = buf.len() as u32;
-                if unsafe {
-                    QueryFullProcessImageNameW(h.as_raw(), 0, buf.as_mut_ptr(), &mut len)
-                } != 0
+                if unsafe { QueryFullProcessImageNameW(h.as_raw(), 0, buf.as_mut_ptr(), &mut len) }
+                    != 0
                 {
                     proc_item.exe_path = utf16_slice_to_string(&buf[..len as usize]);
                 }
@@ -259,8 +253,9 @@ pub fn collect_procs() -> Vec<WinProc> {
                 let mut exit = FILETIME::default();
                 let mut kern = FILETIME::default();
                 let mut user = FILETIME::default();
-                if unsafe { GetProcessTimes(h.as_raw(), &mut create, &mut exit, &mut kern, &mut user) }
-                    != 0
+                if unsafe {
+                    GetProcessTimes(h.as_raw(), &mut create, &mut exit, &mut kern, &mut user)
+                } != 0
                 {
                     proc_item.creation_100ns = create.as_u64();
                     proc_item.cpu_100ns = kern.as_u64().saturating_add(user.as_u64());
@@ -282,7 +277,9 @@ pub fn is_protected_process(p: &WinProc, self_pid: u32) -> bool {
 
 pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) -> bool {
     let lower = p.name.to_ascii_lowercase();
-    if extra.iter().any(|w| w == &lower || (!w.is_empty() && p.exe_path.to_ascii_lowercase().contains(w.as_str()))) {
+    if extra.iter().any(|w| {
+        w == &lower || (!w.is_empty() && p.exe_path.to_ascii_lowercase().contains(w.as_str()))
+    }) {
         return true;
     }
     if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || p.is_foreground || p.visible_window {
@@ -342,7 +339,10 @@ pub fn is_game_process_cfg(p: &WinProc, whitelist: &[String]) -> bool {
     }
     let lower_path = p.exe_path.to_ascii_lowercase();
     let lower_name = p.name.to_ascii_lowercase();
-    if whitelist.iter().any(|w| !w.is_empty() && (lower_name == *w || lower_path.contains(w.as_str()))) {
+    if whitelist
+        .iter()
+        .any(|w| !w.is_empty() && (lower_name == *w || lower_path.contains(w.as_str())))
+    {
         return true;
     }
     if matches!(

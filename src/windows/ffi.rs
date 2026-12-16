@@ -37,7 +37,7 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_CLASS: u32 = 20;
 
-pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;  // -10
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 pub const KEY_EVENT: u16 = 0x0001;
@@ -281,11 +281,7 @@ pub struct TOKEN_ELEVATION {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GlobalMemoryStatusEx(buffer: *mut MEMORYSTATUSEX) -> BOOL;
-    pub fn GetSystemTimes(
-        idle: *mut FILETIME,
-        kernel: *mut FILETIME,
-        user: *mut FILETIME,
-    ) -> BOOL;
+    pub fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> BOOL;
     pub fn GetNativeSystemInfo(info: *mut SYSTEM_INFO);
     pub fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
     pub fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
@@ -313,12 +309,7 @@ extern "system" {
     pub fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> BOOL;
     pub fn SetPriorityClass(process: HANDLE, priority_class: u32) -> BOOL;
     pub fn GetPriorityClass(process: HANDLE) -> u32;
-    pub fn SetProcessWorkingSetSizeEx(
-        process: HANDLE,
-        min: isize,
-        max: isize,
-        flags: u32,
-    ) -> BOOL;
+    pub fn SetProcessWorkingSetSizeEx(process: HANDLE, min: isize, max: isize, flags: u32) -> BOOL;
     pub fn SetProcessInformation(
         process: HANDLE,
         class: i32,
