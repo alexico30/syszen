@@ -21,6 +21,8 @@ struct SavedScope {
     memory_low: Option<String>,
     memory_high: Option<String>,
     cgroup_freeze: Option<String>,
+    cpuset_saved: Option<Option<String>>,
+    cpuset_written: Option<String>,
     memory_high_dynamic: bool,
 }
 
@@ -28,6 +30,7 @@ pub struct CgroupManager {
     root: PathBuf,
     total_ram: u64,
     saved: HashMap<PathBuf, SavedScope>,
+    cpuset_disabled: bool,
 }
 
 impl Default for CgroupManager {
@@ -43,7 +46,7 @@ impl CgroupManager {
     }
 
     pub fn with_root_and_ram(root: PathBuf, total_ram: u64) -> Self {
-        Self { root, total_ram, saved: HashMap::new() }
+        Self { root, total_ram, saved: HashMap::new(), cpuset_disabled: false }
     }
 
     pub fn cgroup_dir(&self, rel_cgroup: &str) -> Option<PathBuf> {
@@ -212,6 +215,60 @@ impl CgroupManager {
         }
     }
 
+    pub fn effective_cpuset_str(&self, rel_cgroup: &str) -> Option<String> {
+        if self.cpuset_disabled {
+            return None;
+        }
+        let dir = self.dir_or_err(rel_cgroup).ok()?;
+        read_trim(&dir, "cpuset.cpus.effective")
+    }
+
+    pub fn set_cpuset_cpus(&mut self, rel_cgroup: &str, list: Option<&str>) -> io::Result<()> {
+        if self.cpuset_disabled {
+            return Ok(());
+        }
+        let dir = self.dir_or_err(rel_cgroup)?;
+        if !dir.join("cpuset.cpus").exists() {
+            self.cpuset_disabled = true;
+            return Ok(());
+        }
+        let _ = self.ensure_saved(&dir);
+        match list {
+            Some(val) => {
+                let trimmed = val.trim();
+                if let Some(entry) = self.saved.get_mut(&dir) {
+                    if entry.cpuset_saved.is_none() {
+                        let prev = read_trim(&dir, "cpuset.cpus");
+                        // Respect non-empty foreign/admin cpusets we did not write
+                        if prev.is_some() && prev.as_deref() != entry.cpuset_written.as_deref() {
+                            return Ok(());
+                        }
+                        entry.cpuset_saved = Some(prev);
+                    }
+                    if entry.cpuset_written.as_deref() == Some(trimmed) {
+                        return Ok(());
+                    }
+                }
+                if let Err(e) = fs::write(dir.join("cpuset.cpus"), trimmed) {
+                    self.cpuset_disabled = true;
+                    return Err(e);
+                }
+                if let Some(entry) = self.saved.get_mut(&dir) {
+                    entry.cpuset_written = Some(trimmed.to_string());
+                }
+                Ok(())
+            }
+            None => {
+                if let Some(entry) = self.saved.get_mut(&dir) {
+                    restore_cpuset_field(&dir, entry);
+                    entry.cpuset_saved = None;
+                    entry.cpuset_written = None;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn read_memory_current_bytes(&self, rel_cgroup: &str) -> Option<u64> {
         let dir = self.dir_or_err(rel_cgroup).ok()?;
         read_trim(&dir, "memory.current")?.parse::<u64>().ok()
@@ -304,6 +361,8 @@ impl CgroupManager {
             memory_low: read_trim(dir, "memory.low"),
             memory_high: read_trim(dir, "memory.high"),
             cgroup_freeze: read_trim(dir, "cgroup.freeze"),
+            cpuset_saved: None,
+            cpuset_written: None,
             memory_high_dynamic: false,
         };
         self.saved.insert(dir.to_path_buf(), saved.clone());
@@ -373,6 +432,19 @@ fn write_many(dir: &Path, writes: &[(&str, String)]) -> io::Result<()> {
     }
 }
 
+fn restore_cpuset_field(dir: &Path, saved: &SavedScope) {
+    let Some(ref orig_opt) = saved.cpuset_saved else {
+        return;
+    };
+    let Some(ref written) = saved.cpuset_written else {
+        return;
+    };
+    if read_trim(dir, "cpuset.cpus").as_deref() == Some(written.as_str()) {
+        let val = orig_opt.as_deref().unwrap_or("\n");
+        let _ = fs::write(dir.join("cpuset.cpus"), val);
+    }
+}
+
 fn restore_saved(dir: &Path, saved: &SavedScope) {
     let writes: Vec<(&str, String)> = vec![
         ("cgroup.freeze", saved_or(&saved.cgroup_freeze, "0")),
@@ -385,6 +457,7 @@ fn restore_saved(dir: &Path, saved: &SavedScope) {
         ("memory.high", saved_or(&saved.memory_high, "max")),
     ];
     let _ = write_many(dir, &writes);
+    restore_cpuset_field(dir, saved);
 }
 
 fn total_ram_bytes() -> u64 {
@@ -454,6 +527,28 @@ mod tests {
         assert!(manager.restore_dir("app.slice").is_ok());
         assert_eq!(fs::read_to_string(scope.join("cpu.uclamp.min")).unwrap_or_default(), "0.00");
         assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default(), "100");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cpuset_raii_restore_and_respect_foreign() {
+        let root = temp_root();
+        let scope = root.join("bg.scope");
+        let foreign = root.join("pinned.scope");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(scope.join("cpuset.cpus"), "").unwrap();
+        fs::write(foreign.join("cpuset.cpus"), "0-3\n").unwrap();
+
+        let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        mgr.set_cpuset_cpus("bg.scope", Some("4-7")).unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpuset.cpus")).unwrap(), "4-7");
+        // Foreign non-empty cpuset must not be overwritten
+        mgr.set_cpuset_cpus("pinned.scope", Some("4-7")).unwrap();
+        assert_eq!(fs::read_to_string(foreign.join("cpuset.cpus")).unwrap(), "0-3\n");
+        // Restoring previously empty cpuset writes newline so kernel inherits parent
+        mgr.set_cpuset_cpus("bg.scope", None).unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpuset.cpus")).unwrap(), "\n");
         let _ = fs::remove_dir_all(root);
     }
 }

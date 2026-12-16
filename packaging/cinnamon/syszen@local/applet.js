@@ -41,6 +41,8 @@ SyszenApplet.prototype = {
             return true;
         }
         let mode = state.mode || "desktop";
+        let phase = (tel && tel.phase) ? tel.phase : mode;
+        let cpuset = (tel && tel.bg_cpuset && tel.bg_cpuset !== "auto") ? ("\nBG cpuset: " + tel.bg_cpuset) : "";
         let tag = mode.startsWith("gaming") ? "GAME" : mode === "build" ? "BUILD" : "ZEN";
         let risk = tel ? (tel.risk || 0) : 0;
         let dom = tel ? (tel.dominant || "clean") : "clean";
@@ -50,9 +52,9 @@ SyszenApplet.prototype = {
             : "";
         this.set_applet_label(tag + " r:" + risk);
         this.set_applet_tooltip(
-            "syszen [" + mode + "]\n" +
+            "syszen [" + mode + " / " + phase + "]\n" +
             "Responsiveness Risk: " + risk + "/100 (" + dom + ")\n" +
-            "Stutter DNA Peak: " + stall + " ms" + fpsTxt + "\n" +
+            "Stutter DNA Peak: " + stall + " ms" + cpuset + fpsTxt + "\n" +
             "Click to launch syszen Cockpit"
         );
         return true;

@@ -6,7 +6,7 @@ use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::state::state_path;
 use crate::telemetry::{
     compute_responsiveness_risk, read_drm_fdinfo_engine_ns, telemetry_live_json, MangoHudTailer,
-    ResponsivenessInput,
+    Phase2Telemetry, ResponsivenessInput,
 };
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use crate::sys::{
@@ -373,6 +373,13 @@ fn tick_once(
             drm_busy_pct,
             policy.thermal_time_to_limit_s(),
             wake_jitter_ms,
+            &Phase2Telemetry {
+                phase: policy.workload_phase_str(),
+                pred_psi: policy.last_predictive_psi(),
+                refault_halt: policy.refault_halt_active(),
+                thermal_tier: policy.thermal_horizon_tier(),
+                bg_cpuset: policy.active_bg_cpuset(),
+            },
         );
         write_runtime_json(&telemetry_state_path(), &tel_json);
     }

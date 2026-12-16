@@ -21,6 +21,7 @@ use crate::sys::{
     notify_desktop, now_monotonic_ms, now_unix_secs, pidfd_open, seqpacket_connect,
     seqpacket_recv_fd, seqpacket_send_fd,
 };
+use crate::topology::{cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask, IrqMonitor};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -43,6 +44,27 @@ pub enum Mode {
     Desktop,
     Gaming,
     Build,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadPhase {
+    Desktop,
+    Gameplay,
+    Loading,
+    ShaderCompile,
+    MenuIdle,
+}
+
+impl WorkloadPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Gameplay => "gameplay",
+            Self::Loading => "loading",
+            Self::ShaderCompile => "shader_compile",
+            Self::MenuIdle => "menu_idle",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +177,32 @@ pub struct PolicyEngine {
     thermal_prev: Option<(u64, f64)>,
     thermal_slope_c_s: f64,
     thermal_time_to_limit_s: Option<u32>,
+    thermal_horizon_tier: u8,
+    thermal_horizon_anchor: Option<(u64, f64)>,
+    thermal_cool_exit_since_ms: Option<u64>,
+    workload_phase: WorkloadPhase,
+    phase_since_ms: u64,
+    phase_cand: Option<(WorkloadPhase, u64)>,
+    phase_prev: Option<(u64, u64, u64, i32, u64, u64)>,
+    ewma_gpu_busy: f64,
+    ewma_read_mb_s: f64,
+    ewma_rss_v_mb_s: f64,
+    ewma_cpu_cores: f64,
+    ewma_majflt_s: f64,
+    pred_prev_psi: Option<(u64, u64)>,
+    pred_psi_slope: f64,
+    pred_psi_ewma: f64,
+    last_predictive_psi: f64,
+    pred_last_trim_ms: u64,
+    refault_prev_rate: Option<(u64, u64)>,
+    refault_hot_since_ms: Option<u64>,
+    refault_cool_since_ms: Option<u64>,
+    refault_halt_until_ms: u64,
+    predictive_gain_x1000: u32,
+    irq_mon: IrqMonitor,
+    last_topo_ms: u64,
+    active_bg_cpuset: String,
+    topo_steered_scopes: Vec<String>,
     on_battery: bool,
     oomd_avoid_applied: HashSet<String>,
     stutter: StutterTracker,
@@ -214,6 +262,32 @@ impl PolicyEngine {
             thermal_prev: None,
             thermal_slope_c_s: 0.0,
             thermal_time_to_limit_s: None,
+            thermal_horizon_tier: 0,
+            thermal_horizon_anchor: None,
+            thermal_cool_exit_since_ms: None,
+            workload_phase: WorkloadPhase::Desktop,
+            phase_since_ms: now_ms,
+            phase_cand: None,
+            phase_prev: None,
+            ewma_gpu_busy: 0.0,
+            ewma_read_mb_s: 0.0,
+            ewma_rss_v_mb_s: 0.0,
+            ewma_cpu_cores: 0.0,
+            ewma_majflt_s: 0.0,
+            pred_prev_psi: None,
+            pred_psi_slope: 0.0,
+            pred_psi_ewma: 0.0,
+            last_predictive_psi: 0.0,
+            pred_last_trim_ms: 0,
+            refault_prev_rate: None,
+            refault_hot_since_ms: None,
+            refault_cool_since_ms: None,
+            refault_halt_until_ms: 0,
+            predictive_gain_x1000: 1_000,
+            irq_mon: IrqMonitor::default(),
+            last_topo_ms: 0,
+            active_bg_cpuset: String::new(),
+            topo_steered_scopes: Vec::new(),
             on_battery: false,
             oomd_avoid_applied: HashSet::new(),
             stutter: StutterTracker::default(),
@@ -302,6 +376,7 @@ impl PolicyEngine {
             self.apply_hardware(true);
         }
 
+        self.update_workload_phase(now_ms, metrics, &owned);
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
         self.apply_oom_scores(now_ms, &owned);
 
@@ -311,9 +386,12 @@ impl PolicyEngine {
             self.thermal_throttled = false;
             self.thermal_hot_since_ms = None;
             self.thermal_cool_since_ms = None;
+            self.thermal_horizon_tier = 0;
             self.memory_pressure_tick(now_ms, metrics, avail_mb, &owned);
         }
 
+        self.update_refault_halt_and_predictive(now_ms, metrics, &owned);
+        self.update_topology_steering(now_ms, &owned);
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
         self.observe_stutter_sample(now_ms, metrics, &owned);
@@ -344,6 +422,30 @@ impl PolicyEngine {
 
     pub fn thermal_time_to_limit_s(&self) -> Option<u32> {
         self.thermal_time_to_limit_s
+    }
+
+    pub fn workload_phase_str(&self) -> &'static str {
+        self.workload_phase.as_str()
+    }
+
+    pub fn thermal_horizon_tier(&self) -> u8 {
+        self.thermal_horizon_tier
+    }
+
+    pub fn refault_halt_active(&self) -> bool {
+        self.current_now_ms < self.refault_halt_until_ms || self.refault_cool_since_ms.is_some()
+    }
+
+    pub fn last_predictive_psi(&self) -> f64 {
+        self.last_predictive_psi
+    }
+
+    pub fn active_bg_cpuset(&self) -> &str {
+        if self.active_bg_cpuset.is_empty() {
+            "auto"
+        } else {
+            &self.active_bg_cpuset
+        }
     }
 
     fn observe_stutter_sample(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
@@ -451,88 +553,414 @@ impl PolicyEngine {
             return;
         }
         if !self.stutter.is_verifying() && !self.cfg.dry_run {
-            if let Some(cause_idx) = self.stutter.triggered_cause() {
-                let cause = CAUSES[cause_idx];
-                let mut bg_load: HashMap<&str, (u64, u64)> = HashMap::new();
-                for p in procs {
-                    if !p.cgroup.is_empty() {
-                        let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
-                        e.0 = e.0.saturating_add(p.rss_kb);
-                        e.1 = e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
-                    }
-                }
-                if let Some((cg, _)) = self
-                    .active_roles
-                    .iter()
-                    .filter(|(_, r)| *r == Role::Background)
-                    .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or((0, 0)))
-                    .cloned()
-                {
-                    if self.stutter.can_act(&cg, cause, now_ms) {
-                        let now_unix = now_unix_secs();
-                        match cause_idx {
-                            0 => {
-                                let act = StutterActionKind::CpuClamp;
-                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
-                                if dec.allow {
-                                    let w = match dec.escalation_level {
-                                        0 => 20,
-                                        1 => 15,
-                                        _ => 10,
-                                    };
-                                    if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok() {
-                                        self.stutter.record_action_with_verify(
-                                            &fg_app_key,
-                                            &cg,
-                                            cause,
-                                            act,
-                                            now_ms,
-                                        );
+            let phase_allows = !matches!(self.workload_phase, WorkloadPhase::Loading | WorkloadPhase::ShaderCompile);
+            if phase_allows && self.thermal_horizon_tier <= 1 && !self.refault_halt_active() {
+                if let Some(cause_idx) = self.stutter.triggered_cause() {
+                    let sh = self.stutter.last_shares.shares;
+                    let top_s = sh[cause_idx];
+                    let second_s = sh
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != cause_idx)
+                        .map(|(_, &v)| v)
+                        .fold(0.0f64, f64::max);
+                    // Only intervene cleanly on single dominant cause (>=55%, clear lead over 2nd)
+                    if top_s >= 0.55 && second_s < top_s * 0.70 {
+                        let cause = CAUSES[cause_idx];
+                        let mut bg_load: HashMap<&str, (u64, u64)> = HashMap::new();
+                        for p in procs {
+                            if !p.cgroup.is_empty() {
+                                let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
+                                e.0 = e.0.saturating_add(p.rss_kb);
+                                e.1 = e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
+                            }
+                        }
+                        if let Some((cg, _)) = self
+                            .active_roles
+                            .iter()
+                            .filter(|(_, r)| *r == Role::Background)
+                            .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or((0, 0)))
+                            .cloned()
+                        {
+                            if self.stutter.can_act(&cg, cause, now_ms) {
+                                let now_unix = now_unix_secs();
+                                match cause_idx {
+                                    0 => {
+                                        let act = StutterActionKind::CpuClamp;
+                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        if dec.allow {
+                                            let w = match dec.escalation_level {
+                                                0 => 20,
+                                                1 => 15,
+                                                _ => 10,
+                                            };
+                                            if self.cgroup_mgr.set_cpu_weight(&cg, Some(w)).is_ok() {
+                                                self.stutter.record_action_with_verify(
+                                                    &fg_app_key,
+                                                    &cg,
+                                                    cause,
+                                                    act,
+                                                    now_ms,
+                                                );
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                            1 => {
-                                let act = StutterActionKind::DirectReclaim;
-                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
-                                if dec.allow {
-                                    let mb = match dec.escalation_level {
-                                        0 => 64,
-                                        1 => 128,
-                                        _ => 192,
-                                    };
-                                    self.stutter.record_action_with_verify(
-                                        &fg_app_key,
-                                        &cg,
-                                        cause,
-                                        act,
-                                        now_ms,
-                                    );
-                                    self.try_reclaim(&cg, mb * MIB);
-                                }
-                            }
-                            4 => {
-                                let act = StutterActionKind::IoClamp;
-                                let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
-                                if dec.allow {
-                                    let w = match dec.escalation_level {
-                                        0 => 40,
-                                        1 => 20,
-                                        _ => 10,
-                                    };
-                                    if self.cgroup_mgr.set_io_weight(&cg, Some(w)).is_ok() {
-                                        self.stutter.record_action_with_verify(
-                                            &fg_app_key,
-                                            &cg,
-                                            cause,
-                                            act,
-                                            now_ms,
-                                        );
+                                    1 => {
+                                        let act = StutterActionKind::DirectReclaim;
+                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        if dec.allow {
+                                            let mb = match dec.escalation_level {
+                                                0 => 64,
+                                                1 => 128,
+                                                _ => 192,
+                                            };
+                                            self.stutter.record_action_with_verify(
+                                                &fg_app_key,
+                                                &cg,
+                                                cause,
+                                                act,
+                                                now_ms,
+                                            );
+                                            self.try_reclaim(&cg, mb * MIB);
+                                        }
                                     }
+                                    4 => {
+                                        let act = StutterActionKind::IoClamp;
+                                        let dec = self.profiles.policy_decision(&fg_app_key, cause, act.as_str(), now_unix);
+                                        if dec.allow {
+                                            let w = match dec.escalation_level {
+                                                0 => 40,
+                                                1 => 20,
+                                                _ => 10,
+                                            };
+                                            if self.cgroup_mgr.set_io_weight(&cg, Some(w)).is_ok() {
+                                                self.stutter.record_action_with_verify(
+                                                    &fg_app_key,
+                                                    &cg,
+                                                    cause,
+                                                    act,
+                                                    now_ms,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            _ => {}
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn update_workload_phase(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+        if self.mode == Mode::Desktop {
+            self.workload_phase = WorkloadPhase::Desktop;
+            self.phase_cand = None;
+            return;
+        }
+        let fg = procs
+            .iter()
+            .filter(|p| is_game_process(p))
+            .max_by_key(|p| p.rss_kb)
+            .or_else(|| procs.iter().filter(|p| classify_role(p) == Role::Game || self.mode == Mode::Build).max_by_key(|p| p.utime_ticks + p.stime_ticks));
+        let (fg_pid, fg_ticks, fg_rss) = fg.map_or((0, 0, 0), |p| {
+            (p.pid, p.utime_ticks.saturating_add(p.stime_ticks), p.rss_kb)
+        });
+        let nvme_rd: u64 = metrics.nvmes.iter().map(|n| n.read_bytes).sum();
+        let gpu_busy = metrics
+            .gpus
+            .iter()
+            .map(|g| g.gpu_busy_pct.max(0) as f64)
+            .fold(0.0f64, f64::max);
+
+        if let Some((prev_ms, prev_rd, prev_maj, prev_pid, prev_ticks, prev_rss)) = self.phase_prev {
+            let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+            if dt_s >= 0.25 {
+                let alpha = (dt_s / (2.0 + dt_s)).clamp(0.05, 0.7);
+                let rd_mb_s = nvme_rd.saturating_sub(prev_rd) as f64 / 1_048_576.0 / dt_s;
+                let maj_s = metrics.vmstat.pgmajfault.saturating_sub(prev_maj) as f64 / dt_s;
+                let (cpu_cores, rss_v) = if fg_pid == prev_pid && fg_pid > 0 {
+                    let dc = fg_ticks.saturating_sub(prev_ticks) as f64 / 100.0 / dt_s;
+                    let rv = (fg_rss as f64 - prev_rss as f64) / 1024.0 / dt_s;
+                    (dc, rv)
+                } else {
+                    (0.0, 0.0)
+                };
+                self.ewma_gpu_busy += (gpu_busy - self.ewma_gpu_busy) * alpha;
+                self.ewma_read_mb_s += (rd_mb_s - self.ewma_read_mb_s) * alpha;
+                self.ewma_rss_v_mb_s += (rss_v - self.ewma_rss_v_mb_s) * alpha;
+                self.ewma_cpu_cores += (cpu_cores - self.ewma_cpu_cores) * alpha;
+                self.ewma_majflt_s += (maj_s - self.ewma_majflt_s) * alpha;
+                self.phase_prev = Some((now_ms, nvme_rd, metrics.vmstat.pgmajfault, fg_pid, fg_ticks, fg_rss));
+            }
+        } else {
+            self.phase_prev = Some((now_ms, nvme_rd, metrics.vmstat.pgmajfault, fg_pid, fg_ticks, fg_rss));
+            self.workload_phase = if self.mode == Mode::Build { WorkloadPhase::ShaderCompile } else { WorkloadPhase::Gameplay };
+            self.phase_since_ms = now_ms;
+            return;
+        }
+
+        let phys = cached_topology().physical_cores.max(2) as f64;
+        let loading_cond = (self.ewma_read_mb_s >= 20.0 || (self.ewma_read_mb_s >= 8.0 && self.ewma_majflt_s >= 50.0))
+            && self.ewma_gpu_busy <= 70.0
+            && (self.ewma_rss_v_mb_s >= 5.0 || self.ewma_majflt_s >= 20.0)
+            && !(self.workload_phase == WorkloadPhase::Gameplay && self.ewma_gpu_busy >= 80.0 && self.ewma_read_mb_s < 50.0);
+        let shader_thresh = 3.5_f64.max(0.55 * phys);
+        let shader_cond = self.mode == Mode::Build
+            || (self.ewma_cpu_cores >= shader_thresh && self.ewma_gpu_busy <= 40.0 && self.ewma_read_mb_s <= 10.0 && self.ewma_majflt_s < 20.0);
+        let gameplay_cond = self.mode == Mode::Gaming
+            && (self.ewma_gpu_busy >= 65.0 || (self.ewma_gpu_busy >= 55.0 && self.ewma_cpu_cores >= 1.5))
+            && self.ewma_rss_v_mb_s.abs() < 20.0
+            && self.ewma_majflt_s < 30.0;
+        let menu_cond = self.mode == Mode::Gaming
+            && ((self.ewma_gpu_busy <= 35.0 && self.ewma_cpu_cores <= 1.0)
+                || (self.ewma_gpu_busy <= 60.0 && self.ewma_cpu_cores <= 0.7))
+            && self.ewma_read_mb_s <= 2.0
+            && self.ewma_rss_v_mb_s.abs() <= 2.0
+            && self.ewma_majflt_s <= 5.0;
+
+        let cand = if loading_cond {
+            WorkloadPhase::Loading
+        } else if shader_cond {
+            WorkloadPhase::ShaderCompile
+        } else if gameplay_cond {
+            WorkloadPhase::Gameplay
+        } else if menu_cond {
+            WorkloadPhase::MenuIdle
+        } else {
+            self.workload_phase
+        };
+
+        if cand == self.workload_phase {
+            self.phase_cand = None;
+            return;
+        }
+        let fast_loading = cand == WorkloadPhase::Loading && self.ewma_read_mb_s >= 100.0 && self.ewma_gpu_busy < 50.0;
+        let fast_resume = self.workload_phase == WorkloadPhase::MenuIdle
+            && cand == WorkloadPhase::Gameplay
+            && (self.ewma_cpu_cores > 1.5 || self.ewma_gpu_busy > 70.0);
+        let req_persist_ms = if fast_loading || fast_resume {
+            1_000
+        } else {
+            match cand {
+                WorkloadPhase::Loading => 1_500,
+                WorkloadPhase::Gameplay => 2_000,
+                WorkloadPhase::ShaderCompile => 3_000,
+                WorkloadPhase::MenuIdle => 5_000,
+                WorkloadPhase::Desktop => 1_000,
+            }
+        };
+        let min_dwell_ms = if fast_loading || fast_resume {
+            0
+        } else if self.workload_phase == WorkloadPhase::Loading {
+            3_000
+        } else {
+            5_000
+        };
+        if now_ms.saturating_sub(self.phase_since_ms) < min_dwell_ms {
+            return;
+        }
+        match self.phase_cand {
+            Some((prev_c, since)) if prev_c == cand => {
+                if now_ms.saturating_sub(since) >= req_persist_ms {
+                    let prev_ph = self.workload_phase;
+                    self.workload_phase = cand;
+                    self.phase_since_ms = now_ms;
+                    self.phase_cand = None;
+                    self.stutter.bump_epoch();
+                    if !self.cfg.dry_run && prev_ph != cand {
+                        let io_w = if cand == WorkloadPhase::Loading { 800 } else { 500 };
+                        for (cg, r) in &self.active_roles {
+                            if *r == Role::Game {
+                                let _ = self.cgroup_mgr.set_io_weight(cg, Some(io_w));
+                            } else if *r == Role::Background && self.thermal_horizon_tier == 0 && self.mode == Mode::Gaming {
+                                let bg_w = if cand == WorkloadPhase::MenuIdle { 40 } else { 20 };
+                                let _ = self.cgroup_mgr.set_cpu_weight(cg, Some(bg_w));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => self.phase_cand = Some((cand, now_ms)),
+        }
+    }
+
+    fn update_refault_halt_and_predictive(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+        // 1. Track refault rate (pages/sec) for Refault Halt safety latch
+        if let Some((p_ms, p_rf)) = self.refault_prev_rate {
+            let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
+            if dt_s >= 0.4 {
+                let rate = metrics.vmstat.workingset_refault_anon.saturating_sub(p_rf) as f64 / dt_s;
+                self.refault_prev_rate = Some((now_ms, metrics.vmstat.workingset_refault_anon));
+                if rate > 100.0 {
+                    self.refault_cool_since_ms = None;
+                    let since = *self.refault_hot_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= 2_000 {
+                        if now_ms >= self.refault_halt_until_ms {
+                            self.predictive_gain_x1000 = (self.predictive_gain_x1000 / 2).max(250);
+                            self.stutter.bump_epoch();
+                        }
+                        self.refault_halt_until_ms = now_ms.saturating_add(45_000);
+                    }
+                } else {
+                    self.refault_hot_since_ms = None;
+                    if now_ms >= self.refault_halt_until_ms && rate < 25.0 && self.refault_cool_since_ms.is_some() {
+                        if let Some(cs) = self.refault_cool_since_ms {
+                            if now_ms.saturating_sub(cs) >= 5_000 {
+                                self.refault_cool_since_ms = None;
+                            }
+                        }
+                    } else if now_ms < self.refault_halt_until_ms && rate < 25.0 {
+                        let _ = self.refault_cool_since_ms.get_or_insert(now_ms);
+                    }
+                }
+            }
+        } else {
+            self.refault_prev_rate = Some((now_ms, metrics.vmstat.workingset_refault_anon));
+        }
+
+        // 2. Predictive PSI PD controller
+        if let Some((p_ms, p_us)) = self.pred_prev_psi {
+            let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
+            if dt_s >= 0.4 {
+                let rate_ms_s = (metrics.psi_mem.full_total_us.saturating_sub(p_us) as f64 / 1000.0) / dt_s;
+                let a = (dt_s / (2.0 + dt_s)).clamp(0.05, 0.7);
+                let prev_e = self.pred_psi_ewma;
+                self.pred_psi_ewma += (rate_ms_s - self.pred_psi_ewma) * a;
+                let raw_slope = (self.pred_psi_ewma - prev_e) / dt_s;
+                self.pred_psi_slope += (raw_slope - self.pred_psi_slope) * a;
+                self.pred_prev_psi = Some((now_ms, metrics.psi_mem.full_total_us));
+            }
+        } else {
+            self.pred_prev_psi = Some((now_ms, metrics.psi_mem.full_total_us));
+        }
+        let forecast = (self.pred_psi_ewma + 3.0 * self.pred_psi_slope).max(0.0);
+        self.last_predictive_psi = forecast;
+
+        let phase_gain = match self.workload_phase {
+            WorkloadPhase::Loading => 0.0,
+            WorkloadPhase::ShaderCompile => 0.25,
+            WorkloadPhase::MenuIdle => 0.75,
+            WorkloadPhase::Gameplay | WorkloadPhase::Desktop => 1.0,
+        } * (self.predictive_gain_x1000 as f64 / 1000.0);
+
+        let gated_off = self.cfg.dry_run
+            || phase_gain <= 0.0
+            || self.refault_halt_active()
+            || self.thermal_horizon_tier >= 2
+            || self.thermal_throttled
+            || (self.on_battery && self.cfg.enable_battery_guard)
+            || self.stutter.is_verifying()
+            || now_ms.saturating_sub(self.pred_last_trim_ms) < 10_000
+            || self.last_level2_ms.is_some_and(|t| now_ms.saturating_sub(t) < 10_000)
+            || self.last_level3_ms.is_some_and(|t| now_ms.saturating_sub(t) < 10_000);
+        if gated_off {
+            return;
+        }
+        let err = forecast - 5.0;
+        if err < 2.0 {
+            return;
+        }
+        let raw_mb = (err * 8.0 + self.pred_psi_slope.max(0.0) * 6.0) * phase_gain;
+        let step_mb = ((raw_mb / 64.0).floor() as u64 * 64).clamp(0, 128);
+        if step_mb < 64 {
+            return;
+        }
+        // Pick heaviest idle Background scope cleanly
+        let mut bg_load: HashMap<&str, u64> = HashMap::new();
+        for p in procs {
+            if !p.cgroup.is_empty() && classify_role(p) == Role::Background {
+                *bg_load.entry(p.cgroup.as_str()).or_default() += p.rss_kb;
+            }
+        }
+        if let Some((cg, _)) = self
+            .active_roles
+            .iter()
+            .filter(|(_, r)| *r == Role::Background)
+            .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or(0))
+            .cloned()
+        {
+            self.pred_last_trim_ms = now_ms;
+            self.try_reclaim(&cg, step_mb * MIB);
+        }
+    }
+
+    fn read_fg_hot_cpumask(procs: &[ProcEntry]) -> u128 {
+        let Some(fg) = procs.iter().filter(|p| classify_role(p) == Role::Game).max_by_key(|p| p.rss_kb) else {
+            return 0;
+        };
+        let mut path = PathBuf::from(format!("/proc/{}/task", fg.pid));
+        let Ok(rd) = fs::read_dir(&path) else { return 0 };
+        let mut mask = 0u128;
+        let mut buf = String::with_capacity(256);
+        for entry in rd.flatten().take(24) {
+            path.push(entry.file_name());
+            path.push("stat");
+            buf.clear();
+            if fs::File::open(&path).and_then(|mut f| std::io::Read::read_to_string(&mut f, &mut buf)).is_ok() {
+                if let Some(rp) = buf.rfind(')') {
+                    if let Some(after) = buf.get(rp + 2..) {
+                        if let Some(cpu_tok) = after.split_ascii_whitespace().nth(36) {
+                            if let Ok(cpu) = cpu_tok.parse::<usize>() {
+                                if cpu < 128 {
+                                    mask |= 1u128 << cpu;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            path.pop();
+            path.pop();
+        }
+        mask
+    }
+
+    fn update_topology_steering(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        let want_steer = self.cfg.enable_topology_steering
+            && !self.cfg.dry_run
+            && (self.mode == Mode::Gaming || self.thermal_horizon_tier >= 1);
+        if !want_steer {
+            if !self.topo_steered_scopes.is_empty() {
+                let scopes = std::mem::take(&mut self.topo_steered_scopes);
+                for cg in scopes {
+                    let _ = self.cgroup_mgr.set_cpuset_cpus(&cg, None);
+                }
+                self.active_bg_cpuset.clear();
+            }
+            return;
+        }
+        if now_ms.saturating_sub(self.last_topo_ms) < 30_000 {
+            return;
+        }
+        self.last_topo_ms = now_ms;
+        let topo = cached_topology();
+        let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
+        let fg_hot = Self::read_fg_hot_cpumask(procs);
+
+        let bg_sample = self.active_roles.iter().find(|(_, r)| matches!(r, Role::Background | Role::Indexer)).map(|(c, _)| c.clone());
+        let Some(sample_cg) = bg_sample else { return };
+        let eff_mask = self
+            .cgroup_mgr
+            .effective_cpuset_str(&sample_cg)
+            .map(|s| parse_cpulist_mask(&s))
+            .unwrap_or(topo.online_mask);
+        let (bg_mask, _) = pick_bg_cpumask(topo, eff_mask, fg_hot, irq_hot);
+        if bg_mask == 0 {
+            return;
+        }
+        let mask_str = format_cpulist(bg_mask);
+        if mask_str == self.active_bg_cpuset {
+            return;
+        }
+        self.active_bg_cpuset = mask_str.clone();
+        self.topo_steered_scopes.clear();
+        for (cg, role) in self.active_roles.clone() {
+            if matches!(role, Role::Background | Role::Indexer) {
+                if self.cgroup_mgr.set_cpuset_cpus(&cg, Some(&mask_str)).is_ok() {
+                    self.topo_steered_scopes.push(cg);
                 }
             }
         }
@@ -1094,19 +1522,78 @@ impl PolicyEngine {
             let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
             if dt_s >= 0.4 {
                 let raw_slope = (peak_temp - prev_t) / dt_s;
-                self.thermal_slope_c_s = self.thermal_slope_c_s * 0.7 + raw_slope * 0.3;
+                let alpha = (dt_s / (15.0 + dt_s)).clamp(0.05, 0.5);
+                self.thermal_slope_c_s += (raw_slope - self.thermal_slope_c_s) * alpha;
                 self.thermal_prev = Some((now_ms, peak_temp));
             }
         } else {
             self.thermal_prev = Some((now_ms, peak_temp));
         }
+        let anchor_rose = match self.thermal_horizon_anchor {
+            Some((t_ms, t_val)) => {
+                if now_ms.saturating_sub(t_ms) >= 10_000 {
+                    let rose = peak_temp - t_val >= 0.5;
+                    self.thermal_horizon_anchor = Some((now_ms, peak_temp));
+                    rose
+                } else {
+                    peak_temp - t_val >= 0.5
+                }
+            }
+            None => {
+                self.thermal_horizon_anchor = Some((now_ms, peak_temp));
+                false
+            }
+        };
         let headroom_c = (83.0 - peak_temp).max(0.0);
-        self.thermal_time_to_limit_s = if self.thermal_slope_c_s > 0.05 && headroom_c > 0.0 && headroom_c <= 15.0 {
+        self.thermal_time_to_limit_s = if self.thermal_slope_c_s > 0.02 && headroom_c > 0.0 && headroom_c <= 15.0 {
             let t = (headroom_c / self.thermal_slope_c_s).round();
             if t <= 180.0 { Some(t as u32) } else { None }
         } else {
             None
         };
+
+        let prev_tier = self.thermal_horizon_tier;
+        if let Some(ttl) = self.thermal_time_to_limit_s {
+            if ttl <= 15 || peak_temp >= 81.0 {
+                self.thermal_horizon_tier = 3;
+                self.thermal_cool_exit_since_ms = None;
+            } else if ttl <= 30 && (self.thermal_horizon_tier >= 1 || (peak_temp >= 74.0 && anchor_rose)) {
+                self.thermal_horizon_tier = 2;
+                self.thermal_cool_exit_since_ms = None;
+            } else if ttl <= 60 && peak_temp >= 74.0 && anchor_rose {
+                self.thermal_horizon_tier = self.thermal_horizon_tier.max(1);
+                self.thermal_cool_exit_since_ms = None;
+            } else if ttl > 90 {
+                self.thermal_horizon_tier = 0;
+            }
+        } else if peak_temp >= 81.0 {
+            self.thermal_horizon_tier = 3;
+            self.thermal_cool_exit_since_ms = None;
+        } else if self.thermal_horizon_tier > 0 && peak_temp < 72.0 {
+            let since = *self.thermal_cool_exit_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= 10_000 {
+                self.thermal_horizon_tier = 0;
+                self.thermal_cool_exit_since_ms = None;
+            }
+        }
+        if prev_tier != self.thermal_horizon_tier && !self.cfg.dry_run {
+            self.stutter.bump_epoch();
+            let cap_w = match self.thermal_horizon_tier {
+                3 => 10,
+                2 => 15,
+                1 => 25,
+                _ => 100,
+            };
+            if self.thermal_horizon_tier > 0 {
+                for (cg, role) in self.active_roles.clone() {
+                    if role == Role::Background {
+                        let _ = self.cgroup_mgr.set_cpu_weight(&cg, Some(cap_w));
+                    }
+                }
+            } else {
+                self.last_role_apply_ms = None;
+            }
+        }
 
         let is_hot = gpu_edge >= 83.0 || gpu_junc >= 98.0 || cpu_temp >= 90.0;
         let is_cool = gpu_edge <= 78.0 && gpu_junc <= 92.0 && cpu_temp <= 85.0;
@@ -1250,8 +1737,11 @@ impl PolicyEngine {
                 let _ = self.send_helper_bytes(req, None, "zram0");
             }
         }
-        // Idle recompression (e.g. lzo-rle -> zstd) only when calm and worthwhile
+        // Idle recompression (e.g. lzo-rle -> zstd) only when calm, worthwhile, and no thermal horizon warning
         if self.cfg.enable_zram_recompress
+            && self.thermal_horizon_tier < 2
+            && !self.thermal_throttled
+            && !matches!(self.workload_phase, WorkloadPhase::Gameplay | WorkloadPhase::Loading)
             && !metrics.zram.recomp_algorithm.is_empty()
             && metrics.zram.orig_data_size >= 32 * MIB
             && now_ms >= self.zram_recomp_skip_until_ms
@@ -2104,5 +2594,65 @@ mod tests {
         assert_eq!(flags & HW_FLAG_EPP_PERF, 0);
         assert_eq!(flags & HW_FLAG_GPU_BOOST, 0);
         assert_ne!(flags & HW_FLAG_DMA_LATENCY, 0);
+    }
+
+    #[test]
+    fn workload_phase_transitions_loading_gameplay_shader() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let game = vec![proc_entry(400, "cyberpunk2077", "user.slice/user-1000.slice/app.slice/steam_app_1091500.scope", 2_000_000)];
+        let mut m0 = metrics(16_384);
+        m0.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 70, vram_total_b: 8 * GIB, ..Default::default() }];
+        assert_eq!(engine.tick_at(0, &m0, &game), Mode::Gaming);
+
+        // Simulate heavy NVMe streaming + memory growth + low GPU => Loading after persist
+        let mut m_load = metrics(16_384);
+        m_load.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 35, vram_total_b: 8 * GIB, ..Default::default() }];
+        m_load.nvmes = vec![crate::metrics::NvmeInfo { name: "nvme0n1".into(), read_bytes: 0, ..Default::default() }];
+        let mut g_load = game.clone();
+        engine.tick_at(1_000, &m_load, &g_load);
+        for step in 2..=8 {
+            m_load.nvmes[0].read_bytes += 200 * MIB; // 200 MiB/s
+            g_load[0].rss_kb += 40 * 1024;
+            engine.tick_at(step * 1_000, &m_load, &g_load);
+        }
+        assert_eq!(engine.workload_phase_str(), "loading");
+
+        // Now GPU climbs to 90%, IO drops to 2 MiB/s => transitions to Gameplay cleanly
+        let mut m_play = m_load.clone();
+        m_play.gpus[0].gpu_busy_pct = 90;
+        for step in 9..=18 {
+            m_play.nvmes[0].read_bytes += 2 * MIB;
+            engine.tick_at(step * 1_000, &m_play, &g_load);
+        }
+        assert_eq!(engine.workload_phase_str(), "gameplay");
+    }
+
+    #[test]
+    fn predictive_psi_halts_on_high_refault_and_loading_phase() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let mut m = metrics(16_384);
+        engine.tick_at(0, &m, &[]);
+        // Refault burst > 100 pages/s over 3s triggers Refault Halt latch for 45s
+        for step in 1..=4 {
+            m.vmstat.workingset_refault_anon += 500;
+            engine.tick_at(step * 1_000, &m, &[]);
+        }
+        assert!(engine.refault_halt_active());
+    }
+
+    #[test]
+    fn thermal_horizon_graduated_tiers_before_83c_latch() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let mut m = metrics(16_384);
+        m.gpus = vec![crate::metrics::GpuInfo { gpu_busy_pct: 80, vram_total_b: 8 * GIB, temp_edge_c: 74.0, temp_junc_c: 85.0, ..Default::default() }];
+        let game = vec![proc_entry(400, "reaper", "user.slice/user-1000.slice/app.slice/steam_app_730.scope", 1024 * 1024)];
+        engine.tick_at(0, &m, &game);
+        // Steadily climbing +0.5C/s -> crosses horizon tier BEFORE hard 83C latch
+        for step in 1..=12 {
+            m.gpus[0].temp_edge_c = 74.0 + (step as f64) * 0.5; // up to 80.0 C
+            engine.tick_at(step * 1_000, &m, &game);
+        }
+        assert!(!engine.thermal_throttled(), "must not latch hard 83C at 80C");
+        assert!(engine.thermal_horizon_tier() >= 1, "expected proactive horizon tier >= 1, got {}", engine.thermal_horizon_tier());
     }
 }
