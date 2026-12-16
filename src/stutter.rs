@@ -152,6 +152,7 @@ struct StutterActionVerify {
     action: StutterActionKind,
     pre_stalls: Vec<f64>,
     post_stalls: Vec<f64>,
+    triggered_at_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -512,13 +513,21 @@ impl StutterTracker {
             action,
             pre_stalls: pre,
             post_stalls: Vec::with_capacity(3),
+            triggered_at_ms: now_ms,
         });
+    }
+
+    pub fn cancel_pending_verify(&mut self) {
+        self.pending_verify = None;
     }
 
     fn advance_verification(&mut self, stall_ms: f64, now_ms: u64) {
         let Some(mut v) = self.pending_verify.take() else {
             return;
         };
+        if now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+            return;
+        }
         v.post_stalls.push(stall_ms);
         if v.post_stalls.len() < 3 {
             self.pending_verify = Some(v);
