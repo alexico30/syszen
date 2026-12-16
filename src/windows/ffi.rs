@@ -34,6 +34,53 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_CLASS: u32 = 20;
 
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;  // -10
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
+pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+pub const KEY_EVENT: u16 = 0x0001;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_POWER_STATUS {
+    pub ACLineStatus: u8,
+    pub BatteryFlag: u8,
+    pub BatteryLifePercent: u8,
+    pub SystemStatusFlag: u8,
+    pub BatteryLifeTime: u32,
+    pub BatteryFullLifeTime: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KEY_EVENT_RECORD {
+    pub bKeyDown: BOOL,
+    pub wRepeatCount: u16,
+    pub wVirtualKeyCode: u16,
+    pub wVirtualScanCode: u16,
+    pub UnicodeChar: u16,
+    pub dwControlKeyState: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union INPUT_EVENT_UNION {
+    pub KeyEvent: KEY_EVENT_RECORD,
+    pub _pad: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct INPUT_RECORD {
+    pub EventType: u16,
+    pub _pad: u16,
+    pub Event: INPUT_EVENT_UNION,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SYSTEM_POWER_STATUS>() == 12);
+    assert!(core::mem::size_of::<INPUT_RECORD>() == 20);
+};
+
 pub struct OwnedHandle(pub HANDLE);
 
 impl OwnedHandle {
@@ -302,6 +349,22 @@ extern "system" {
     ) -> BOOL;
     pub fn GetTickCount64() -> u64;
     pub fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    pub fn GetSystemPowerStatus(status: *mut SYSTEM_POWER_STATUS) -> BOOL;
+    pub fn GetStdHandle(std_handle: u32) -> HANDLE;
+    pub fn GetConsoleMode(console: HANDLE, mode: *mut u32) -> BOOL;
+    pub fn SetConsoleMode(console: HANDLE, mode: u32) -> BOOL;
+    pub fn PeekConsoleInputW(
+        console: HANDLE,
+        buffer: *mut INPUT_RECORD,
+        length: u32,
+        read: *mut u32,
+    ) -> BOOL;
+    pub fn ReadConsoleInputW(
+        console: HANDLE,
+        buffer: *mut INPUT_RECORD,
+        length: u32,
+        read: *mut u32,
+    ) -> BOOL;
 }
 
 #[link(name = "psapi")]

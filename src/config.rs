@@ -32,6 +32,8 @@ pub struct Config {
     pub enable_notify: bool,
     pub dry_run: bool,
     pub doctor_require: Vec<String>,
+    pub game_whitelist: Vec<String>,
+    pub protect_whitelist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,8 @@ impl Default for Config {
             enable_notify: true,
             dry_run: false,
             doctor_require: Vec::new(),
+            game_whitelist: Vec::new(),
+            protect_whitelist: Vec::new(),
         }
     }
 }
@@ -242,6 +246,20 @@ impl Config {
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
+                "game_whitelist" => {
+                    self.game_whitelist = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "protect_whitelist" => {
+                    self.protect_whitelist = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
                 _ => warnings.push(format!("{source}:{line_no}: unknown key '{key}'")),
             }
             if bad {
@@ -359,6 +377,8 @@ impl Config {
                 "enable_notify = {}\n",
                 "dry_run = {}\n",
                 "doctor_require = {}\n",
+                "game_whitelist = {}\n",
+                "protect_whitelist = {}\n",
             ),
             self.active_poll_ms,
             self.idle_poll_ms,
@@ -389,6 +409,8 @@ impl Config {
             self.enable_notify,
             self.dry_run,
             self.doctor_require.join(", "),
+            self.game_whitelist.join(", "),
+            self.protect_whitelist.join(", "),
         )
     }
 

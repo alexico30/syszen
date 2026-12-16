@@ -1,16 +1,92 @@
 use super::clean::{candidate_roots, clean_dir_safe, dir_usage_bytes};
 use super::daemon;
-use super::ffi::{GetCurrentProcessId, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
+use super::ffi::{
+    GetConsoleMode, GetCurrentProcessId, GetStdHandle, PeekConsoleInputW, ReadConsoleInputW,
+    SetConsoleMode, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    INPUT_EVENT_UNION, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, TIMER_ALL_ACCESS,
+};
 use super::latency;
-use super::probe::{collect_metrics, collect_procs, compute_cpu_pct, is_protected_process};
+use super::probe::{
+    collect_metrics, collect_procs, compute_cpu_pct, is_protected_process_cfg,
+};
 use crate::config::{user_config_path, Config};
 use crate::profile::{profiles_path, ProfileStore};
-use crate::state::{find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot};
+use crate::state::{
+    find_array, find_i64, find_str, find_u64, split_objects, state_path, StateSnapshot,
+};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::ptr;
 use std::time::Duration;
+
+fn enable_vt_output() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() || std::env::var("CLICOLOR").as_deref() == Ok("0") {
+        return false;
+    }
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle as isize == -1 {
+        return false;
+    }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return false;
+    }
+    if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+        let _ = unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
+    }
+    true
+}
+
+fn paint(color: bool, code: &str, s: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn meter_bar(used: u64, total: u64, width: usize) -> String {
+    if total == 0 || width == 0 {
+        return String::new();
+    }
+    let ratio = (used.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+    let fill = (ratio * width as f64).round() as usize;
+    let empty = width.saturating_sub(fill);
+    format!("[{}{}] {:.0}%", "#".repeat(fill), "-".repeat(empty), ratio * 100.0)
+}
+
+fn poll_console_key() -> Option<u8> {
+    let hin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if hin.is_null() || hin as isize == -1 {
+        return None;
+    }
+    let dummy = INPUT_RECORD {
+        EventType: 0,
+        _pad: 0,
+        Event: INPUT_EVENT_UNION {
+            KeyEvent: KEY_EVENT_RECORD::default(),
+        },
+    };
+    let mut rec = [dummy; 4];
+    let mut count = 0u32;
+    if unsafe { PeekConsoleInputW(hin, rec.as_mut_ptr(), 4, &mut count) } == 0 || count == 0 {
+        return None;
+    }
+    if unsafe { ReadConsoleInputW(hin, rec.as_mut_ptr(), count.min(4), &mut count) } == 0 {
+        return None;
+    }
+    for r in rec.iter().take(count as usize) {
+        if r.EventType == KEY_EVENT {
+            let ke = unsafe { r.Event.KeyEvent };
+            if ke.bKeyDown != 0 && ke.UnicodeChar != 0 && ke.UnicodeChar < 128 {
+                return Some(ke.UnicodeChar as u8);
+            }
+        }
+    }
+    None
+}
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -75,11 +151,23 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         return 0;
     }
 
-    println!("syszen status (Windows)");
+    let color = enable_vt_output();
+    println!(
+        "{} {} {}",
+        paint(color, "1;36", "syszen"),
+        paint(color, "1", env!("CARGO_PKG_VERSION")),
+        paint(color, "36", "(Windows)")
+    );
     if let Some(ref s) = snap {
+        let mode_c = if s.mode == "gaming" {
+            paint(color, "1;35", &s.mode)
+        } else {
+            paint(color, "1;32", &s.mode)
+        };
         println!(
-            "Daemon: active mode={} profiles={} trimmed={:.1} MiB",
-            s.mode,
+            "Daemon: {} mode={} profiles={} trimmed={:.1} MiB",
+            paint(color, "32", "active"),
+            mode_c,
             s.learned_profiles,
             s.advised.cold_bytes_total as f64 / 1_048_576.0
         );
@@ -90,14 +178,22 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         "CPU: {} logical cores  {:.1}%  power_scheme=\"{}\"  elevated={}",
         m2.cpu_count, cpu_pct, m2.power_scheme_name, m2.elevated
     );
+    let used_phys = m2.mem.total_phys_bytes.saturating_sub(m2.mem.avail_phys_bytes);
     println!(
-        "Mem: {:.1}/{:.1} GiB available (load {}%)  Commit: {:.1}/{:.1} GiB",
+        "Mem: {:.1}/{:.1} GiB avail {}  Commit: {:.1}/{:.1} GiB",
         m2.mem.avail_phys_bytes as f64 / 1_073_741_824.0,
         m2.mem.total_phys_bytes as f64 / 1_073_741_824.0,
-        m2.mem.memory_load_pct,
+        meter_bar(used_phys, m2.mem.total_phys_bytes, 14),
         m2.mem.avail_page_bytes as f64 / 1_073_741_824.0,
         m2.mem.total_page_bytes as f64 / 1_073_741_824.0,
     );
+    if m2.has_battery {
+        println!(
+            "Power: {} ({}%)",
+            if m2.on_battery { "Battery" } else { "AC" },
+            m2.battery_pct.map_or_else(|| "?".into(), |p| p.to_string())
+        );
+    }
     let eff = cfg.effective_thresholds((m2.mem.total_phys_bytes / (1024 * 1024)).max(512));
     println!(
         "Config: cold={}M pageout={}M pregame={}M dry_run={}",
@@ -111,7 +207,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     for p in p2.iter().take(15) {
         let tag = if p.is_foreground {
             "FG"
-        } else if is_protected_process(p, self_pid) {
+        } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
             "SYS"
         } else {
             "-"
@@ -129,15 +225,108 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     0
 }
 
-pub fn cmd_watch(cfg: &Config) -> i32 {
-    eprintln!("syszen watch (Ctrl+C to exit)");
-    for _ in 0..1000 {
-        let code = cmd_status(cfg, false);
-        if code != 0 {
-            return code;
+struct WinAltScreenGuard(bool);
+impl Drop for WinAltScreenGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            print!("\x1b[?1049l\x1b[?25h");
+            let _ = io::stdout().flush();
         }
-        std::thread::sleep(Duration::from_secs(1));
-        println!("---");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WinSort { Ws, Priv, Cpu }
+
+pub fn cmd_watch(cfg: &Config) -> i32 {
+    let vt = enable_vt_output();
+    let _alt = WinAltScreenGuard(vt);
+    if vt {
+        print!("\x1b[?1049h\x1b[?25l");
+        let _ = io::stdout().flush();
+    }
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut sort = WinSort::Ws;
+    let mut prev_m = collect_metrics();
+    let mut prev_cpu: HashMap<(u32, u64), u64> = collect_procs()
+        .into_iter()
+        .map(|p| ((p.pid, p.creation_100ns), p.cpu_100ns))
+        .collect();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        match poll_console_key() {
+            Some(b'q') | Some(b'Q') | Some(3) => break,
+            Some(b'w') | Some(b'W') => sort = WinSort::Ws,
+            Some(b'p') | Some(b'P') => sort = WinSort::Priv,
+            Some(b'c') | Some(b'C') => sort = WinSort::Cpu,
+            _ => {}
+        }
+        let m = collect_metrics();
+        let procs = collect_procs();
+        let cpu_pct = compute_cpu_pct(prev_m.cpu_times, m.cpu_times);
+        let mut rows: Vec<(usize, f64)> = procs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let dcpu = p.cpu_100ns.saturating_sub(
+                    prev_cpu.get(&(p.pid, p.creation_100ns)).copied().unwrap_or(p.cpu_100ns),
+                );
+                (i, dcpu as f64 / 10_000.0)
+            })
+            .collect();
+        match sort {
+            WinSort::Ws => rows.sort_by_key(|(i, _)| std::cmp::Reverse(procs[*i].working_set_kb)),
+            WinSort::Priv => rows.sort_by_key(|(i, _)| std::cmp::Reverse(procs[*i].private_kb)),
+            WinSort::Cpu => rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)),
+        }
+        let sort_name = match sort { WinSort::Ws => "ws", WinSort::Priv => "priv", WinSort::Cpu => "cpu" };
+        let snap_mode = StateSnapshot::read_from(&state_path())
+            .map(|s| s.mode)
+            .unwrap_or_else(|| "offline".into());
+        let mut frame = String::new();
+        frame.push_str(&format!(
+            "syszen watch (Windows)  mode={}  cpu={:.1}%  mem {:.1}/{:.1}G  sort={}\x1b[K\n",
+            snap_mode,
+            cpu_pct,
+            m.mem.avail_phys_bytes as f64 / 1_073_741_824.0,
+            m.mem.total_phys_bytes as f64 / 1_073_741_824.0,
+            sort_name
+        ));
+        frame.push_str(&format!(
+            "{:>7} {:<26} {:>9} {:>9} {:>9} {:>5}\x1b[K\n",
+            "PID", "NAME", "WS MiB", "PRIV MiB", "CPU ms", "TAG"
+        ));
+        for (idx, dcpu_ms) in rows.iter().take(20) {
+            let p = &procs[*idx];
+            let tag = if p.is_foreground {
+                "FG"
+            } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
+                "SYS"
+            } else {
+                "-"
+            };
+            frame.push_str(&format!(
+                "{:>7} {:<26.26} {:>9.1} {:>9.1} {:>9.1} {:>5}\x1b[K\n",
+                p.pid,
+                p.name,
+                p.working_set_kb as f64 / 1024.0,
+                p.private_kb as f64 / 1024.0,
+                dcpu_ms,
+                tag
+            ));
+        }
+        frame.push_str("[w] WS MiB  [p] Private MiB  [c] CPU ms  [q] quit\x1b[K\n");
+        if vt {
+            print!("\x1b[H{frame}\x1b[J");
+        } else {
+            println!("{frame}");
+        }
+        let _ = io::stdout().flush();
+        prev_m = m;
+        prev_cpu = procs
+            .into_iter()
+            .map(|p| ((p.pid, p.creation_100ns), p.cpu_100ns))
+            .collect();
     }
     0
 }
@@ -418,5 +607,48 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
         "total: {files} files, {bytes} bytes, {skipped} skipped{}",
         if effective_dry { " (nothing deleted)" } else { "" }
     );
+    0
+}
+
+pub fn cmd_completions(shell: &str) -> i32 {
+    match shell {
+        "powershell" | "pwsh" => {
+            println!(
+r#"Register-ArgumentCompleter -Native -CommandName syszen,syszen.exe -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $cmds = 'status','watch','doctor','latency','history','explain','config','completions','report','clean','daemon','help'
+    $cmds | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }}
+}}"#);
+            0
+        }
+        "bash" | "zsh" | "fish" => {
+            println!("# Use `powershell` on Windows or run `syszen completions {shell}` on Linux");
+            0
+        }
+        other => {
+            eprintln!("syszen completions: unsupported shell '{other}' (expected powershell|bash|zsh|fish)");
+            2
+        }
+    }
+}
+
+pub fn cmd_report(cfg: &Config) -> i32 {
+    let m = collect_metrics();
+    let eff = cfg.effective_thresholds((m.mem.total_phys_bytes / (1024 * 1024)).max(512));
+    println!("## syszen Diagnostic Report (Windows)");
+    println!("- **syszen:** `{}`", env!("CARGO_PKG_VERSION"));
+    println!("- **Logical CPUs:** `{}`", m.cpu_count);
+    println!(
+        "- **Memory:** `{:.1} GiB` phys (`{:.1} GiB` avail) | effective thresholds: cold=`{}M`, pageout=`{}M`, pregame=`{}M`",
+        m.mem.total_phys_bytes as f64 / 1_073_741_824.0,
+        m.mem.avail_phys_bytes as f64 / 1_073_741_824.0,
+        eff.low_mem_cold_mb,
+        eff.low_mem_pageout_mb,
+        eff.pregame_flush_avail_mb
+    );
+    println!("- **Power Scheme:** `{}` | on_battery=`{}`", m.power_scheme_name, m.on_battery);
+    println!("- **Config invariants:** `{}`", if cfg.validate().is_empty() { "OK" } else { "INVALID" });
     0
 }

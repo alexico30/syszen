@@ -36,6 +36,9 @@ pub struct WinSystemMetrics {
     pub cpu_times: (u64, u64, u64), // idle, kernel, user (100ns)
     pub power_scheme_name: String,
     pub power_scheme_guid: Option<GUID>,
+    pub has_battery: bool,
+    pub on_battery: bool,
+    pub battery_pct: Option<u8>,
     pub elevated: bool,
     pub foreground_pid: u32,
 }
@@ -160,12 +163,28 @@ pub fn collect_metrics() -> WinSystemMetrics {
         .map(scheme_label)
         .unwrap_or_else(|| "unknown".to_string());
     let (foreground_pid, _) = visible_window_pids();
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    let (has_battery, on_battery, battery_pct) = if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
+        let has = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255;
+        let on_bat = has && sps.ACLineStatus == 0;
+        let pct = if sps.BatteryLifePercent <= 100 {
+            Some(sps.BatteryLifePercent)
+        } else {
+            None
+        };
+        (has, on_bat, pct)
+    } else {
+        (false, false, None)
+    };
     WinSystemMetrics {
         mem,
         cpu_count: sys_info.dwNumberOfProcessors.max(1),
         cpu_times,
         power_scheme_name,
         power_scheme_guid,
+        has_battery,
+        on_battery,
+        battery_pct,
         elevated: is_elevated(),
         foreground_pid,
     }
@@ -258,10 +277,17 @@ pub fn collect_procs() -> Vec<WinProc> {
 }
 
 pub fn is_protected_process(p: &WinProc, self_pid: u32) -> bool {
+    is_protected_process_cfg(p, self_pid, &[])
+}
+
+pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) -> bool {
+    let lower = p.name.to_ascii_lowercase();
+    if extra.iter().any(|w| w == &lower || (!w.is_empty() && p.exe_path.to_ascii_lowercase().contains(w.as_str()))) {
+        return true;
+    }
     if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || p.is_foreground || p.visible_window {
         return true;
     }
-    let lower = p.name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "system"
@@ -307,11 +333,18 @@ pub fn is_indexer_process(p: &WinProc) -> bool {
 }
 
 pub fn is_game_process(p: &WinProc) -> bool {
+    is_game_process_cfg(p, &[])
+}
+
+pub fn is_game_process_cfg(p: &WinProc, whitelist: &[String]) -> bool {
     if p.session_id == 0 || is_protected_only_name(&p.name) {
         return false;
     }
     let lower_path = p.exe_path.to_ascii_lowercase();
     let lower_name = p.name.to_ascii_lowercase();
+    if whitelist.iter().any(|w| !w.is_empty() && (lower_name == *w || lower_path.contains(w.as_str()))) {
+        return true;
+    }
     if matches!(
         lower_name.as_str(),
         "steam.exe"

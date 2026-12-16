@@ -2,8 +2,8 @@ use super::clean::{clean_dir_safe, candidate_roots};
 use super::ffi::*;
 use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
-    collect_metrics, collect_procs, is_game_process, is_indexer_process, is_protected_process,
-    WinProc, WinSystemMetrics,
+    collect_metrics, collect_procs, is_game_process, is_game_process_cfg, is_indexer_process,
+    is_protected_process, is_protected_process_cfg, WinProc, WinSystemMetrics,
 };
 use crate::config::Config;
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
@@ -124,7 +124,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let avail_mb = m.mem.avail_phys_bytes / (1024 * 1024);
         let eff = cfg.effective_thresholds(total_mb);
 
-        let game_active = procs.iter().any(is_game_process);
+        let game_active = procs
+            .iter()
+            .any(|p| is_game_process_cfg(p, &cfg.game_whitelist));
+        let battery_guard = cfg.enable_battery_guard && m.on_battery;
         if game_active != gaming_mode {
             gaming_mode = game_active;
             mode_since_ms = now_ms;
@@ -133,7 +136,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     if cfg.enable_dma_latency {
                         timer_guard = TimerResolutionGuard::one_ms().ok();
                     }
-                    if cfg.enable_gpu_boost && cfg.gpu_profile > 0 {
+                    if cfg.enable_gpu_boost && cfg.gpu_profile > 0 && !battery_guard {
                         power_guard = PowerSchemeGuard::activate_high_performance().ok();
                     }
                 }
@@ -165,7 +168,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 profiles.observe(&normalize_app_key(&p.name), p.private_kb.max(p.working_set_kb), now_unix_secs());
             }
             if !cfg.dry_run {
-                if gaming_mode && is_game_process(p) {
+                if gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist) {
                     let _ = tweaks.set_priority_saved(p.pid, p.creation_100ns, ABOVE_NORMAL_PRIORITY_CLASS);
                 } else if is_indexer_process(p) {
                     let _ = tweaks.set_priority_saved(p.pid, p.creation_100ns, BELOW_NORMAL_PRIORITY_CLASS);
@@ -177,7 +180,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         // Conservative working set trim ONLY when RAM is genuinely under pressure
         if avail_mb < eff.low_mem_cold_mb && !gaming_mode && cfg.enable_madv_cold && !cfg.dry_run {
             for p in &procs {
-                if is_protected_process(p, self_pid) || p.working_set_kb < 256 * 1024 {
+                if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
+                    || is_game_process_cfg(p, &cfg.game_whitelist)
+                    || p.working_set_kb < 256 * 1024
+                {
                     continue;
                 }
                 let key = (p.pid, p.creation_100ns);
