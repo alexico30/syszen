@@ -1,3 +1,4 @@
+use crate::state::{find_f64, find_i64, find_str, find_u64, parse_shares_7};
 use crate::stutter::StutterShares;
 
 #[derive(Debug, Clone, Copy)]
@@ -212,6 +213,147 @@ pub fn stutter_breakdown_lines(
         out.push(format!("  {lbl} {mini}"));
     }
     out
+}
+
+pub fn print_live_stutter_explain(raw: &str, json: bool) -> i32 {
+    if json {
+        println!("{}", raw.trim());
+        return 0;
+    }
+    let style = UiStyle::detect();
+    let shares = parse_shares_7(raw).unwrap_or([0.0; 7]);
+    let unknown = find_f64(raw, "unknown").unwrap_or(1.0);
+    let conf = find_f64(raw, "confidence").unwrap_or(0.0);
+    let stall = find_f64(raw, "stall_ms").unwrap_or(0.0);
+    let dom = find_str(raw, "dominant").unwrap_or_else(|| "clean".to_string());
+    let mut lines = vec![format!(
+        "Dominant : {}  (stall={:.2} ms)",
+        paint(style.color, "1", &dom),
+        stall
+    )];
+    lines.extend(stutter_breakdown_lines(
+        &shares,
+        unknown,
+        conf,
+        28,
+        style.color,
+        style.unicode,
+    ));
+    for row in panel(
+        "syszen explain [live]",
+        &lines,
+        style.width.clamp(68, 96),
+        style.color,
+        style.unicode,
+    ) {
+        println!("{row}");
+    }
+    0
+}
+
+pub fn try_print_stutter_dna_incident(raw: &str, style: UiStyle) -> bool {
+    if find_str(raw, "type").as_deref() != Some("stutter_dna") && parse_shares_7(raw).is_none() {
+        return false;
+    }
+    let box_w = style.width.clamp(68, 96);
+    let ts = find_u64(raw, "ts").unwrap_or(0);
+    let mode = find_str(raw, "mode").unwrap_or_else(|| "unknown".into());
+    let top = find_str(raw, "top_cause").unwrap_or_else(|| "unattributed".into());
+    let dur_ms = find_u64(raw, "dur_ms").unwrap_or(0);
+    let peak = find_f64(raw, "peak_stall_ms").unwrap_or(0.0);
+    let conf = find_f64(raw, "confidence").unwrap_or(0.0);
+    let tname = find_str(raw, "target_name").unwrap_or_default();
+    let tpid = find_i64(raw, "target_pid").unwrap_or(0);
+    let action = find_str(raw, "action");
+    let outcome = find_f64(raw, "outcome_pct");
+    let shares = parse_shares_7(raw).unwrap_or([0.0; 7]);
+    let unk = find_f64(raw, "unknown").unwrap_or(0.0);
+
+    let mut panel_lines = vec![
+        format!(
+            "Timestamp: {ts}   Mode: {mode}   Target: {} (pid={tpid})",
+            if tname.is_empty() { "-" } else { &tname }
+        ),
+        format!(
+            "Top Cause: {}   Duration: {dur_ms} ms   Peak Stall: {peak:.2} ms",
+            paint(style.color, "1;33", &top)
+        ),
+    ];
+    if let Some(act) = action {
+        let outcome_str = match outcome {
+            Some(pct) if pct >= 0.0 => paint(style.color, "32", &format!("improved -{pct:.1}% stall")),
+            Some(pct) => paint(style.color, "31", &format!("worsened +{:.1}% (rolled back)", -pct)),
+            None => "verifying".to_string(),
+        };
+        panel_lines.push(format!("Action   : {act}  [{outcome_str}]"));
+    }
+    panel_lines.extend(stutter_breakdown_lines(
+        &shares,
+        unk,
+        conf,
+        28,
+        style.color,
+        style.unicode,
+    ));
+    for row in panel("Stutter DNA Incident", &panel_lines, box_w, style.color, style.unicode) {
+        println!("{row}");
+    }
+    true
+}
+
+pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle) {
+    let filter_q = match target {
+        None | Some("last") | Some("summary") => None,
+        Some(q) => Some(q),
+    };
+    let mut agg = [0.0f64; 7];
+    let mut agg_unk = 0.0f64;
+    let mut agg_conf = 0.0f64;
+    let mut total_w = 0.0f64;
+    let mut dna_count = 0usize;
+    for l in lines {
+        if let Some(q) = filter_q {
+            if !l.contains(q) {
+                continue;
+            }
+        }
+        if let Some(sh) = parse_shares_7(l) {
+            let dur = find_u64(l, "dur_ms").unwrap_or(100).max(1) as f64;
+            let peak = find_f64(l, "peak_stall_ms").unwrap_or(1.0).max(1.0);
+            let w = dur * peak;
+            for i in 0..7 {
+                agg[i] += sh[i] * w;
+            }
+            agg_unk += find_f64(l, "unknown").unwrap_or(0.0) * w;
+            agg_conf += find_f64(l, "confidence").unwrap_or(0.5) * w;
+            total_w += w;
+            dna_count += 1;
+        }
+    }
+    if dna_count >= 2 && total_w > 0.0 {
+        for i in 0..7 {
+            agg[i] /= total_w;
+        }
+        let mut rollup = stutter_breakdown_lines(
+            &agg,
+            agg_unk / total_w,
+            agg_conf / total_w,
+            28,
+            style.color,
+            style.unicode,
+        );
+        rollup.insert(0, format!("Time-weighted across {dna_count} Stutter DNA incidents"));
+        println!();
+        for row in panel(
+            "Session Stutter DNA Rollup",
+            &rollup,
+            style.width.clamp(68, 96),
+            style.color,
+            style.unicode,
+        ) {
+            println!("{row}");
+        }
+    }
 }
 
 pub fn panel(title: &str, lines: &[String], width: usize, color: bool, unicode: bool) -> Vec<String> {

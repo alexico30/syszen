@@ -1,7 +1,7 @@
 use crate::state::state_path;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -243,9 +243,19 @@ fn escape_script_json(json: &str) -> String {
 
 fn read_recent_incidents_json(limit: usize) -> String {
     let path = default_incidents_path();
-    let Ok(txt) = fs::read_to_string(path) else {
+    let Ok(mut f) = fs::File::open(path) else {
         return "[]".to_string();
     };
+    const MAX_TAIL: u64 = 512 * 1024;
+    if let Ok(meta) = f.metadata() {
+        if meta.len() > MAX_TAIL {
+            let _ = f.seek(SeekFrom::End(-(MAX_TAIL as i64)));
+        }
+    }
+    let mut txt = String::new();
+    if f.read_to_string(&mut txt).is_err() {
+        return "[]".to_string();
+    }
     let lines: Vec<&str> = txt
         .lines()
         .map(str::trim)

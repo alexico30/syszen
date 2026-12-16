@@ -290,6 +290,7 @@ impl PolicyEngine {
         self.apply_roles(now_ms, metrics, &owned, old_mode != new_mode);
 
         if old_mode != new_mode {
+            self.stutter.cancel_pending_verify();
             self.on_mode_transition(old_mode, new_mode, avail_mb, &owned);
         } else if new_mode == Mode::Gaming && prev_battery != self.on_battery {
             self.apply_hardware(true);
@@ -324,30 +325,7 @@ impl PolicyEngine {
     }
 
     pub fn stutter_live_json(&self) -> String {
-        let sh = &self.stutter.last_shares;
-        let shares_arr = format!(
-            "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
-            sh.shares[0], sh.shares[1], sh.shares[2], sh.shares[3],
-            sh.shares[4], sh.shares[5], sh.shares[6]
-        );
-        let mut series = String::from("[");
-        for (i, pt) in self.stutter.ring.iter().enumerate() {
-            if i > 0 {
-                series.push(',');
-            }
-            series.push_str(&format!(
-                r#"{{"t_ms":{},"stall_ms":{:.2},"runq_ms":{:.2},"mem_full_ms":{:.2},"io_full_ms":{:.2},"vram_pct":{:.1},"conf":{:.2}}}"#,
-                pt.t_mono_ms, pt.stall_ms, pt.runq_ms, pt.mem_full_ms, pt.io_full_ms, pt.vram_pct, pt.confidence
-            ));
-        }
-        series.push(']');
-        format!(
-            r#"{{"stall_ms":{:.2},"dominant":"{}","confidence":{:.3},"shares":{shares_arr},"unknown":{:.4},"series":{series}}}"#,
-            sh.stall_ms,
-            sh.dominant_label(),
-            sh.confidence,
-            sh.unknown
-        )
+        self.stutter.to_live_json()
     }
 
     fn observe_stutter_sample(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
@@ -433,10 +411,19 @@ impl PolicyEngine {
         if !self.stutter.is_verifying() && !self.cfg.dry_run {
             if let Some(cause_idx) = self.stutter.triggered_cause() {
                 let cause = CAUSES[cause_idx];
+                let mut bg_load: HashMap<&str, (u64, u64)> = HashMap::new();
+                for p in procs {
+                    if !p.cgroup.is_empty() {
+                        let e = bg_load.entry(p.cgroup.as_str()).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(p.rss_kb);
+                        e.1 = e.1.saturating_add(p.utime_ticks.saturating_add(p.stime_ticks));
+                    }
+                }
                 if let Some((cg, _)) = self
                     .active_roles
                     .iter()
-                    .find(|(_, r)| *r == Role::Background)
+                    .filter(|(_, r)| *r == Role::Background)
+                    .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or((0, 0)))
                     .cloned()
                 {
                     if self.stutter.can_act(&cg, cause, now_ms) {
