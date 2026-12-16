@@ -128,15 +128,17 @@ fn extract_cmdline_from_bytes(buf: &[u8]) -> String {
         return String::new();
     }
     let slice = &buf[..buf.len().min(256)];
-    let mut s = String::with_capacity(slice.len());
-    for &b in slice {
+    let mut start = 0;
+    while start < slice.len() && matches!(slice[start], 0 | b' ') {
+        start += 1;
+    }
+    let mut end = slice.len();
+    while end > start && matches!(slice[end - 1], 0 | b' ') {
+        end -= 1;
+    }
+    let mut s = String::with_capacity(end - start);
+    for &b in &slice[start..end] {
         s.push(if b == 0 { ' ' } else { b as char });
-    }
-    while s.ends_with(' ') {
-        s.pop();
-    }
-    while s.starts_with(' ') {
-        s.remove(0);
     }
     s
 }

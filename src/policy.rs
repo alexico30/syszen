@@ -2403,29 +2403,60 @@ fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool)
     }
 }
 
-fn lower(value: &str) -> String {
-    value.to_ascii_lowercase()
+fn eq_ascii(value: &str, expected: &str) -> bool {
+    value.eq_ignore_ascii_case(expected)
+}
+
+fn contains_ascii(value: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || value
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn starts_ascii(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_ascii(value: &str, suffix: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn eq_any_ascii(value: &str, expected: &[&str]) -> bool {
+    expected.iter().any(|item| eq_ascii(value, item))
+}
+
+fn contains_any_ascii(value: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| contains_ascii(value, needle))
 }
 
 fn is_game_process(proc_entry: &ProcEntry) -> bool {
-    let comm = lower(&proc_entry.comm);
-    let exe = lower(&proc_entry.exe);
-    let cmdline = lower(&proc_entry.cmdline);
-    let cgroup = lower(&proc_entry.cgroup);
-    if comm.contains("steamwebhelper") || exe.contains("steamwebhelper") || comm == "gamemoded" {
+    let comm = &proc_entry.comm;
+    let exe = &proc_entry.exe;
+    let cmdline = &proc_entry.cmdline;
+    let cgroup = &proc_entry.cgroup;
+    if contains_ascii(comm, "steamwebhelper")
+        || contains_ascii(exe, "steamwebhelper")
+        || eq_ascii(comm, "gamemoded")
+    {
         return false;
     }
-    let steam_wrapper = comm == "steam"
-        || exe.ends_with("/steam")
-        || comm.starts_with("srt-")
-        || comm == "pv-adverb"
-        || (comm == "bash" && cmdline.contains("steam.sh"));
-    let game_payload = cmdline.contains("wine")
-        || cmdline.contains("proton")
-        || cmdline.contains(".exe")
-        || exe.contains("wine")
-        || exe.contains("proton")
-        || exe.ends_with(".exe");
+    let steam_wrapper = eq_ascii(comm, "steam")
+        || ends_ascii(exe, "/steam")
+        || starts_ascii(comm, "srt-")
+        || eq_ascii(comm, "pv-adverb")
+        || (eq_ascii(comm, "bash") && contains_ascii(cmdline, "steam.sh"));
+    let game_payload = contains_ascii(cmdline, "wine")
+        || contains_ascii(cmdline, "proton")
+        || contains_ascii(cmdline, ".exe")
+        || contains_ascii(exe, "wine")
+        || contains_ascii(exe, "proton")
+        || ends_ascii(exe, ".exe");
     if steam_wrapper && !game_payload {
         return false;
     }
@@ -2437,13 +2468,10 @@ fn is_game_process(proc_entry: &ProcEntry) -> bool {
         "heroic",
         "retroarch",
     ];
-    if GAME_COMMS
-        .iter()
-        .any(|name| comm == *name || comm.contains(name))
-    {
+    if GAME_COMMS.iter().any(|name| contains_ascii(comm, name)) {
         return true;
     }
-    if comm == "sober" || exe.contains("sober") {
+    if eq_ascii(comm, "sober") || contains_ascii(exe, "sober") {
         return true;
     }
     if game_payload {
@@ -2455,7 +2483,7 @@ fn is_game_process(proc_entry: &ProcEntry) -> bool {
         "net.lutris",
         "com.heroicgameslauncher",
     ];
-    GAME_CGROUPS.iter().any(|name| cgroup.contains(name))
+    GAME_CGROUPS.iter().any(|name| contains_ascii(cgroup, name))
 }
 
 fn is_gpu_gaming_load(metrics: &SystemMetrics) -> bool {
@@ -2466,7 +2494,7 @@ fn is_gpu_gaming_load(metrics: &SystemMetrics) -> bool {
 }
 
 fn is_protected_process(proc_entry: &ProcEntry) -> bool {
-    let comm = lower(&proc_entry.comm);
+    let comm = &proc_entry.comm;
     const PROTECTED: [&str; 32] = [
         "cinnamon",
         "muffin",
@@ -2501,19 +2529,17 @@ fn is_protected_process(proc_entry: &ProcEntry) -> bool {
         "cinnamon-session",
         "kwin_x11",
     ];
-    PROTECTED.iter().any(|name| comm == *name)
-        || comm.starts_with("systemd-")
-        || comm.starts_with("xdg-")
+    eq_any_ascii(comm, &PROTECTED) || starts_ascii(comm, "systemd-") || starts_ascii(comm, "xdg-")
 }
 
 fn is_indexer_process(proc_entry: &ProcEntry) -> bool {
-    let comm = lower(&proc_entry.comm);
-    comm.starts_with("tracker-miner")
-        || comm.starts_with("tracker-extract")
-        || comm.starts_with("localsearch")
-        || comm == "baloo_file"
-        || comm.starts_with("gvfsd-")
-        || comm == "gvfsd"
+    let comm = &proc_entry.comm;
+    starts_ascii(comm, "tracker-miner")
+        || starts_ascii(comm, "tracker-extract")
+        || starts_ascii(comm, "localsearch")
+        || eq_ascii(comm, "baloo_file")
+        || starts_ascii(comm, "gvfsd-")
+        || eq_ascii(comm, "gvfsd")
 }
 
 #[cfg(test)]
@@ -2534,14 +2560,17 @@ fn whitelist_matches(proc_entry: &ProcEntry, list: &[String]) -> bool {
         return false;
     }
     let haystacks = [
-        lower(&proc_entry.comm),
-        lower(&proc_entry.exe),
-        lower(&proc_entry.cmdline),
-        lower(&proc_entry.cgroup),
+        proc_entry.comm.as_str(),
+        proc_entry.exe.as_str(),
+        proc_entry.cmdline.as_str(),
+        proc_entry.cgroup.as_str(),
     ];
     list.iter().any(|entry| {
-        let needle = lower(entry.trim());
-        needle.len() >= 2 && haystacks.iter().any(|haystack| haystack.contains(&needle))
+        let needle = entry.trim();
+        needle.len() >= 2
+            && haystacks
+                .iter()
+                .any(|haystack| contains_ascii(haystack, needle))
     })
 }
 
@@ -2582,49 +2611,47 @@ fn is_build_load(procs: &[ProcEntry]) -> bool {
     ];
     let count = procs
         .iter()
-        .filter(|proc_entry| {
-            let comm = lower(&proc_entry.comm);
-            BUILD_COMMS.iter().any(|name| comm == *name)
-        })
+        .filter(|proc_entry| eq_any_ascii(&proc_entry.comm, &BUILD_COMMS))
         .count();
     count >= 2
 }
 
 fn is_browser(comm: &str) -> bool {
-    let comm = lower(comm);
-    [
-        "helium", "waterfox", "firefox", "chromium", "chrome", "brave", "vivaldi", "opera", "zen",
-    ]
-    .iter()
-    .any(|name| comm.contains(name))
+    contains_any_ascii(
+        comm,
+        &[
+            "helium", "waterfox", "firefox", "chromium", "chrome", "brave", "vivaldi", "opera",
+            "zen",
+        ],
+    )
 }
 
 fn is_electron_or_chat(comm: &str) -> bool {
-    let comm = lower(comm);
-    [
-        "discord",
-        "steamwebhelper",
-        "antigravity",
-        "slack",
-        "telegram",
-        "signal",
-        "electron",
-    ]
-    .iter()
-    .any(|name| comm.contains(name))
+    contains_any_ascii(
+        comm,
+        &[
+            "discord",
+            "steamwebhelper",
+            "antigravity",
+            "slack",
+            "telegram",
+            "signal",
+            "electron",
+        ],
+    )
 }
 
 fn is_bloated_background(comm: &str) -> bool {
-    let comm = lower(comm);
-    [
-        "helium",
-        "waterfox",
-        "discord",
-        "steamwebhelper",
-        "antigravity",
-    ]
-    .iter()
-    .any(|name| comm.contains(name))
+    contains_any_ascii(
+        comm,
+        &[
+            "helium",
+            "waterfox",
+            "discord",
+            "steamwebhelper",
+            "antigravity",
+        ],
+    )
 }
 
 fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {

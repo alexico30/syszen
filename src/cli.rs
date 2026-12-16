@@ -1609,7 +1609,7 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
 }
 
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cmds = "status watch ui export-html doctor latency history explain bench config clean completions report daemon help";
+    let cmds = "status watch ui export-html doctor latency history explain why bench config clean completions report daemon help";
     match shell {
         "bash" => {
             println!(
@@ -1646,6 +1646,7 @@ _syszen() {{
     'latency:1ms timer overshoot percentiles'
     'history:Recent PSI and mode incidents'
     'explain:Diagnose an incident, live state, or policy memory'
+    'why:Explain the latest freeze from the black box'
     'bench:Reproducible ABBA contention benchmark'
     'config:Check, show, or init config'
     'clean:Safe cache cleanup (dry-run default)'
@@ -1677,6 +1678,7 @@ _syszen "$@""#
                 ("latency", "1ms timer overshoot percentiles"),
                 ("history", "Recent PSI and mode incidents"),
                 ("explain", "Diagnose incident, live state, or policy memory"),
+                ("why", "Explain the latest freeze from the black box"),
                 ("bench", "Reproducible ABBA contention benchmark"),
                 ("config", "Check, show, or init config"),
                 ("clean", "Safe cache cleanup"),
