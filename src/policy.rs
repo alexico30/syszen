@@ -1378,7 +1378,7 @@ impl PolicyEngine {
         let mut heavy: Vec<usize> = owned
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.rss_kb >= self.cfg.min_rss_kb && !p.enriched)
+            .filter(|(_, p)| p.rss_kb >= self.cfg.effective_min_rss_kb() && !p.enriched)
             .map(|(idx, _)| idx)
             .collect();
         heavy.sort_by(|a, b| owned[*b].rss_kb.cmp(&owned[*a].rss_kb));
@@ -1524,7 +1524,7 @@ impl PolicyEngine {
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
         if new_mode == Mode::Gaming {
             if avail_mb < eff.pregame_flush_avail_mb {
-                let batch = self.cfg.madv_pregame_mb.saturating_mul(MIB);
+                let batch = self.cfg.effective_madv_pregame_mb().saturating_mul(MIB);
                 self.run_pageout(procs, batch, 30_000);
                 self.last_level3_ms = Some(self.current_now_ms);
             }
@@ -1671,6 +1671,7 @@ impl PolicyEngine {
                 total_ram_bytes,
                 game_low,
                 self.thermal_throttled,
+                self.cfg.aggressiveness,
             );
             if applied.is_ok() {
                 if all_deferrable && matches!(role, Role::Background | Role::Indexer) {
@@ -2096,8 +2097,8 @@ impl PolicyEngine {
         avail_mb: u64,
         procs: &[ProcEntry],
     ) {
-        let psi_some = self.cfg.psi_memory_some10_threshold > 0.0
-            && metrics.psi_mem.some10 >= self.cfg.psi_memory_some10_threshold;
+        let psi_threshold = self.cfg.effective_psi_memory_some10_threshold();
+        let psi_some = psi_threshold > 0.0 && metrics.psi_mem.some10 >= psi_threshold;
         let psi_full = metrics.psi_mem.full10 >= 1.0;
         let swap_growth = self.swapfile_growth_bytes(metrics) > 128 * MIB;
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
@@ -2105,7 +2106,7 @@ impl PolicyEngine {
         if avail_mb < eff.low_mem_pageout_mb || psi_full || swap_growth {
             if due(self.last_level3_ms, now_ms, LEVEL3_MS) {
                 self.last_level3_ms = Some(now_ms);
-                let batch = self.scaled_batch_bytes(self.cfg.madv_batch_mb);
+                let batch = self.scaled_batch_bytes(self.cfg.effective_madv_batch_mb());
                 self.run_pageout(procs, batch, 60_000);
             }
         } else if avail_mb < eff.low_mem_cold_mb || psi_some {
@@ -2131,7 +2132,7 @@ impl PolicyEngine {
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.private_pss_kb));
-        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
         let mut reclaimed: HashSet<String> = HashSet::new();
         for candidate in candidates {
             if budget == 0 {
@@ -2168,8 +2169,8 @@ impl PolicyEngine {
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
-        let per_proc = self.scaled_batch_bytes(self.cfg.madv_batch_mb);
-        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        let per_proc = self.scaled_batch_bytes(self.cfg.effective_madv_batch_mb());
+        let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
         let mut reclaimed: HashSet<String> = HashSet::new();
         for candidate in candidates {
             if budget == 0 {
@@ -2223,7 +2224,7 @@ impl PolicyEngine {
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
-        let mut budget = self.cfg.madv_max_mb.saturating_mul(MIB);
+        let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
         for candidate in candidates {
             if budget == 0 {
                 break;
@@ -2700,7 +2701,10 @@ impl PolicyEngine {
             return stats;
         }
         let dry_run = self.cfg.dry_run;
-        let max_age_sec = self.cfg.clean_max_age_days.saturating_mul(86_400);
+        let max_age_sec = self
+            .cfg
+            .effective_clean_max_age_days()
+            .saturating_mul(86_400);
         stats.absorb(clean_user_tmp_top(
             current_uid(),
             max_age_sec.max(3 * 86_400),
@@ -3343,9 +3347,20 @@ fn is_indexer_process(proc_entry: &ProcEntry) -> bool {
     starts_ascii(comm, "tracker-miner")
         || starts_ascii(comm, "tracker-extract")
         || starts_ascii(comm, "localsearch")
-        || eq_ascii(comm, "baloo_file")
         || starts_ascii(comm, "gvfsd-")
         || eq_ascii(comm, "gvfsd")
+        || eq_any_ascii(
+            comm,
+            &[
+                "baloo_file",
+                "baloo_file_extr",
+                "recollindex",
+                "packagekitd",
+                "fwupd",
+                "snapd",
+                "gnome-software",
+            ],
+        )
 }
 
 fn is_deferrable_process(proc_entry: &ProcEntry, cfg: &Config) -> bool {
@@ -3374,21 +3389,32 @@ fn is_deferrable_process(proc_entry: &ProcEntry, cfg: &Config) -> bool {
                 "borgmatic",
                 "duplicacy",
                 "duplicati",
+                "drivefs",
+                "filen",
                 "insync",
                 "kopia",
+                "mega-sync",
                 "megasync",
                 "nextcloud",
+                "onedrive",
+                "onedrive-d",
                 "owncloud",
+                "proton-drive",
                 "qbittorrent",
                 "rclone",
                 "restic",
                 "rsync",
                 "seafile-daemon",
                 "syncthing",
+                "transmission-da",
                 "transmission-daemon",
+                "tresorit",
+                "youtube-dl",
+                "yt-dlp",
             ],
         )
         || starts_ascii(comm, "dropbox")
+        || starts_ascii(comm, "google-drive")
         || starts_ascii(comm, "pcloud")
 }
 

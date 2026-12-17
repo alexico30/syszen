@@ -1,8 +1,39 @@
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Aggressiveness {
+    Balanced,
+    #[default]
+    Aggressive,
+    Extreme,
+}
+
+impl Aggressiveness {
+    pub fn parse(val: &str) -> Option<Self> {
+        if val.eq_ignore_ascii_case("balanced") {
+            Some(Self::Balanced)
+        } else if val.eq_ignore_ascii_case("aggressive") {
+            Some(Self::Aggressive)
+        } else if val.eq_ignore_ascii_case("extreme") {
+            Some(Self::Extreme)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Aggressive => "aggressive",
+            Self::Extreme => "extreme",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub aggressiveness: Aggressiveness,
     pub active_poll_ms: u64,
     pub idle_poll_ms: u64,
     pub helper_timeout_ms: u64,
@@ -51,6 +82,7 @@ pub struct EffectiveThresholds {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            aggressiveness: Aggressiveness::Aggressive,
             active_poll_ms: 1000,
             idle_poll_ms: 15000,
             helper_timeout_ms: 1500,
@@ -146,6 +178,10 @@ impl Config {
             }
             let mut bad = false;
             match key {
+                "aggressiveness" => match Aggressiveness::parse(val) {
+                    Some(profile) => self.aggressiveness = profile,
+                    None => bad = true,
+                },
                 "active_poll_ms" => match val.parse::<u64>() {
                     Ok(n) if (250..=10000).contains(&n) => self.active_poll_ms = n,
                     _ => bad = true,
@@ -327,9 +363,27 @@ impl Config {
                     .clamp(min, max)
             }
         }
-        let cold = auto(self.low_mem_cold_mb, 34, 768, 12_288, total);
-        let mut pageout = auto(self.low_mem_pageout_mb, 22, 512, 8_192, total);
-        let mut pregame = auto(self.pregame_flush_avail_mb, 44, 1_024, 16_384, total);
+        let (cold_pct, pageout_pct, pregame_pct, cold_max, pageout_max, pregame_max) =
+            match self.aggressiveness {
+                Aggressiveness::Balanced => (34, 22, 44, 12_288, 8_192, 16_384),
+                Aggressiveness::Aggressive => (40, 28, 50, 16_384, 12_288, 24_576),
+                Aggressiveness::Extreme => (46, 34, 56, 24_576, 16_384, 32_768),
+            };
+        let cold = auto(self.low_mem_cold_mb, cold_pct, 768, cold_max, total);
+        let mut pageout = auto(
+            self.low_mem_pageout_mb,
+            pageout_pct,
+            512,
+            pageout_max,
+            total,
+        );
+        let mut pregame = auto(
+            self.pregame_flush_avail_mb,
+            pregame_pct,
+            1_024,
+            pregame_max,
+            total,
+        );
         if self.low_mem_pageout_mb == 0 {
             pageout = pageout.min(cold.saturating_mul(3) / 4).max(256);
         }
@@ -340,6 +394,54 @@ impl Config {
             low_mem_cold_mb: cold,
             low_mem_pageout_mb: pageout,
             pregame_flush_avail_mb: pregame,
+        }
+    }
+
+    pub fn effective_madv_batch_mb(&self) -> u64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.madv_batch_mb,
+            Aggressiveness::Aggressive => self.madv_batch_mb.saturating_mul(2).min(512),
+            Aggressiveness::Extreme => self.madv_batch_mb.saturating_mul(4).min(1_024),
+        }
+    }
+
+    pub fn effective_madv_pregame_mb(&self) -> u64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.madv_pregame_mb,
+            Aggressiveness::Aggressive => self.madv_pregame_mb.saturating_mul(2).min(768),
+            Aggressiveness::Extreme => self.madv_pregame_mb.saturating_mul(3).min(1_024),
+        }
+    }
+
+    pub fn effective_madv_max_mb(&self) -> u64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.madv_max_mb,
+            Aggressiveness::Aggressive => self.madv_max_mb.saturating_mul(2).min(1_024),
+            Aggressiveness::Extreme => self.madv_max_mb.saturating_mul(3).min(1_536),
+        }
+    }
+
+    pub fn effective_min_rss_kb(&self) -> u64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.min_rss_kb,
+            Aggressiveness::Aggressive => (self.min_rss_kb.saturating_mul(5) / 8).max(16_384),
+            Aggressiveness::Extreme => (self.min_rss_kb.saturating_mul(3) / 10).max(16_384),
+        }
+    }
+
+    pub fn effective_psi_memory_some10_threshold(&self) -> f64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.psi_memory_some10_threshold,
+            Aggressiveness::Aggressive => (self.psi_memory_some10_threshold * 0.6).max(0.5),
+            Aggressiveness::Extreme => (self.psi_memory_some10_threshold * 0.3).max(0.5),
+        }
+    }
+
+    pub fn effective_clean_max_age_days(&self) -> u64 {
+        match self.aggressiveness {
+            Aggressiveness::Balanced => self.clean_max_age_days,
+            Aggressiveness::Aggressive => self.clean_max_age_days.min(7),
+            Aggressiveness::Extreme => self.clean_max_age_days.min(3),
         }
     }
 
@@ -398,6 +500,7 @@ impl Config {
     pub fn dump(&self) -> String {
         format!(
             concat!(
+                "aggressiveness = {}\n",
                 "active_poll_ms = {}\n",
                 "idle_poll_ms = {}\n",
                 "helper_timeout_ms = {}\n",
@@ -435,6 +538,7 @@ impl Config {
                 "protect_whitelist = {}\n",
                 "deferrable_whitelist = {}\n",
             ),
+            self.aggressiveness.as_str(),
             self.active_poll_ms,
             self.idle_poll_ms,
             self.helper_timeout_ms,
@@ -509,6 +613,7 @@ mod tests {
         cfg.apply_str(
             "
             # comment
+            aggressiveness = extreme
             active_poll_ms = 500
             gpu_profile = 4
             dma_latency_us = 18
@@ -524,6 +629,7 @@ mod tests {
             "test.conf",
             &mut warn,
         );
+        assert_eq!(cfg.aggressiveness, Aggressiveness::Extreme);
         assert_eq!(cfg.active_poll_ms, 500);
         assert_eq!(cfg.gpu_profile, 4);
         assert_eq!(cfg.dma_latency_us, 18);
@@ -535,6 +641,27 @@ mod tests {
         assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
         assert_eq!(cfg.protect_whitelist, ["helium", "discord"]);
         assert_eq!(warn.len(), 2);
+    }
+
+    #[test]
+    fn aggressiveness_profiles_scale_doses() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.aggressiveness, Aggressiveness::Aggressive);
+        let aggressive = cfg.effective_thresholds(16_384);
+        cfg.aggressiveness = Aggressiveness::Balanced;
+        let balanced = cfg.effective_thresholds(16_384);
+        cfg.aggressiveness = Aggressiveness::Extreme;
+        let extreme = cfg.effective_thresholds(16_384);
+        assert!(balanced.low_mem_cold_mb < aggressive.low_mem_cold_mb);
+        assert!(aggressive.low_mem_cold_mb < extreme.low_mem_cold_mb);
+        assert!(balanced.low_mem_pageout_mb < aggressive.low_mem_pageout_mb);
+        assert!(aggressive.low_mem_pageout_mb < extreme.low_mem_pageout_mb);
+        assert_eq!(cfg.effective_madv_batch_mb(), 512);
+        assert_eq!(cfg.effective_clean_max_age_days(), 3);
+        let mut warn = Vec::new();
+        cfg.apply_str("aggressiveness = reckless", "test.conf", &mut warn);
+        assert_eq!(cfg.aggressiveness, Aggressiveness::Extreme);
+        assert_eq!(warn.len(), 1);
     }
 
     #[test]
@@ -559,7 +686,8 @@ mod tests {
         let e64 = cfg.effective_thresholds(65_536);
         assert!(e8.low_mem_pageout_mb < e8.low_mem_cold_mb);
         assert!(e8.low_mem_cold_mb <= e8.pregame_flush_avail_mb);
-        assert!(e16.low_mem_cold_mb > 5000 && e16.low_mem_cold_mb < 6000);
-        assert_eq!(e64.low_mem_cold_mb, 12_288);
+        // Default profile is aggressive: earlier reclaim than balanced.
+        assert!(e16.low_mem_cold_mb > 6000 && e16.low_mem_cold_mb < 7000);
+        assert_eq!(e64.low_mem_cold_mb, 16_384);
     }
 }

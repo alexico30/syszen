@@ -1,5 +1,10 @@
 # syszen workstation overlay (Ryzen 7 7800X3D + RX 6700 + CachyOS, 16 GiB RAM)
 
+# Policy dose: balanced keeps the conservative behavior, aggressive is the
+# default visible background squeeze, extreme is explicit opt-in only.
+aggressiveness = aggressive
+
+# Polling intervals (milliseconds)
 active_poll_ms = 1000
 idle_poll_ms = 15000
 helper_timeout_ms = 1500
@@ -9,9 +14,11 @@ madv_pregame_mb = 256
 madv_max_mb = 512
 min_rss_kb = 204800
 
-low_mem_cold_mb = 5632
-low_mem_pageout_mb = 3584
-pregame_flush_avail_mb = 7168
+# 0 = scale from MemTotal and aggressiveness, so the selected profile
+# controls reclaim/pageout/pregame timing instead of stale fixed values.
+low_mem_cold_mb = 0
+low_mem_pageout_mb = 0
+pregame_flush_avail_mb = 0
 psi_memory_some10_threshold = 5.0
 
 zram_min_waste_mb = 128
