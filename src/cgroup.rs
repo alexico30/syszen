@@ -392,7 +392,7 @@ impl CgroupManager {
                 Ok(())
             }
             Err(error) => {
-                if error.kind() == io::ErrorKind::PermissionDenied {
+                if self.field_foreign(&dir, index) {
                     if let Some(entry) = self.saved.get_mut(&dir) {
                         entry.overlay[index][source.index()] = None;
                         entry.memory_high_dynamic =
@@ -496,7 +496,7 @@ impl CgroupManager {
                 Ok(())
             }
             Err(error) => {
-                if error.kind() == io::ErrorKind::PermissionDenied {
+                if self.field_foreign(&dir, index) {
                     if let Some(scope) = self.saved.get_mut(&dir) {
                         scope.overlay[index][source.index()] = None;
                     }
@@ -584,7 +584,7 @@ impl CgroupManager {
                 Ok(())
             }
             Err(error) => {
-                if error.kind() == io::ErrorKind::PermissionDenied {
+                if self.field_foreign(&dir, index) {
                     if let Some(entry) = self.saved.get_mut(&dir) {
                         entry.overlay[index][source.index()] = None;
                     }
@@ -663,30 +663,58 @@ impl CgroupManager {
         read_trim(&dir, "cpuset.cpus.effective")
     }
 
-    pub fn set_cpuset_cpus(&mut self, rel_cgroup: &str, list: Option<&str>) -> io::Result<()> {
-        if self.cpuset_disabled {
-            return Ok(());
-        }
-        let dir = self.dir_or_err(rel_cgroup)?;
+    /// Apply or release a topology cpuset. `Ok(true)` means the requested
+    /// state is ours or already restored; `Ok(false)` means foreign,
+    /// unsupported or vanished state was respected and nothing was written.
+    pub fn set_cpuset_cpus(&mut self, rel_cgroup: &str, list: Option<&str>) -> io::Result<bool> {
+        let dir = match self.dir_or_err(rel_cgroup) {
+            Ok(dir) => dir,
+            Err(error) if list.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         if !dir.join("cpuset.cpus").exists() {
-            return Ok(());
+            if list.is_none() {
+                if let Some(entry) = self.saved.get_mut(&dir) {
+                    entry.cpuset_saved = None;
+                    entry.cpuset_written = None;
+                }
+            }
+            return Ok(false);
         }
         let _ = self.ensure_saved(&dir);
         match list {
             Some(val) => {
+                if self.cpuset_disabled {
+                    return Ok(false);
+                }
                 let trimmed = val.trim();
+                let current = read_trim(&dir, "cpuset.cpus");
+                let mut foreign = false;
+                let mut already = false;
                 if let Some(entry) = self.saved.get_mut(&dir) {
                     if entry.cpuset_saved.is_none() {
-                        let prev = read_trim(&dir, "cpuset.cpus");
-                        // Respect non-empty foreign/admin cpusets we did not write
-                        if prev.is_some() && prev.as_deref() != entry.cpuset_written.as_deref() {
-                            return Ok(());
+                        if current.is_some() {
+                            foreign = true;
+                        } else {
+                            entry.cpuset_saved = Some(None);
                         }
-                        entry.cpuset_saved = Some(prev);
+                    } else if entry.cpuset_written.as_deref() != current.as_deref() {
+                        foreign = !(entry.cpuset_written.is_none() && current.is_none());
+                        if foreign {
+                            entry.cpuset_saved = None;
+                            entry.cpuset_written = None;
+                        }
                     }
-                    if entry.cpuset_written.as_deref() == Some(trimmed) {
-                        return Ok(());
-                    }
+                    already = entry.cpuset_written.as_deref() == Some(trimmed)
+                        && current.as_deref() == Some(trimmed);
+                }
+                if foreign {
+                    return Ok(false);
+                }
+                if already {
+                    return Ok(true);
                 }
                 if let Err(e) = fs::write(dir.join("cpuset.cpus"), trimmed) {
                     if matches!(
@@ -700,15 +728,20 @@ impl CgroupManager {
                 if let Some(entry) = self.saved.get_mut(&dir) {
                     entry.cpuset_written = Some(trimmed.to_string());
                 }
-                Ok(())
+                Ok(true)
             }
             None => {
-                if let Some(entry) = self.saved.get_mut(&dir) {
-                    restore_cpuset_field(&dir, entry);
-                    entry.cpuset_saved = None;
-                    entry.cpuset_written = None;
+                let Some(entry) = self.saved.get_mut(&dir) else {
+                    return Ok(true);
+                };
+                match restore_cpuset_field(&dir, entry) {
+                    Ok(restored) => {
+                        entry.cpuset_saved = None;
+                        entry.cpuset_written = None;
+                        Ok(restored)
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(())
             }
         }
     }
@@ -810,6 +843,67 @@ impl CgroupManager {
         }
     }
 
+    fn field_foreign(&self, dir: &Path, index: usize) -> bool {
+        self.saved
+            .get(dir)
+            .is_some_and(|scope| scope.foreign_mask & (1 << index) != 0)
+    }
+
+    pub fn has_source_overlay(&self, source: ClampSource) -> bool {
+        self.saved.values().any(|scope| {
+            scope
+                .overlay
+                .iter()
+                .any(|fields| fields[source.index()].is_some())
+                || scope.io_devices.values().any(|device| {
+                    device.latency_overlay[source.index()].is_some()
+                        || device.max_overlay[source.index()].is_some()
+                })
+        })
+    }
+
+    pub fn has_io_latency_overlay(&self, source: ClampSource) -> bool {
+        self.saved.values().any(|scope| {
+            scope
+                .io_devices
+                .values()
+                .any(|device| device.latency_overlay[source.index()].is_some())
+        })
+    }
+
+    pub fn has_source_overlay_field(
+        &self,
+        rel_cgroup: &str,
+        source: ClampSource,
+        cpu: bool,
+    ) -> bool {
+        let Some(dir) = self.cgroup_dir(rel_cgroup) else {
+            return false;
+        };
+        self.saved
+            .get(&dir)
+            .is_some_and(|scope| scope.overlay[if cpu { 0 } else { 1 }][source.index()].is_some())
+    }
+
+    /// Scopes where a CPU/IO weight overlay from `source` is still tracked
+    /// after a blanket clear, as `[cpu_remaining, io_remaining]`.
+    pub fn source_weight_overlay_scopes(&self, source: ClampSource) -> Vec<(String, [bool; 2])> {
+        self.saved
+            .iter()
+            .filter_map(|(dir, scope)| {
+                let remaining = [
+                    scope.overlay[0][source.index()].is_some(),
+                    scope.overlay[1][source.index()].is_some(),
+                ];
+                if !remaining[0] && !remaining[1] {
+                    return None;
+                }
+                let rel = dir.strip_prefix(&self.root).ok()?;
+                Some((rel.to_string_lossy().into_owned(), remaining))
+            })
+            .collect()
+    }
+
     /// Clear one owner's overlays everywhere. Other owners stay active.
     /// Foreign or vanished fields are forgotten rather than fought over;
     /// a real write error keeps that overlay for a later retry.
@@ -828,22 +922,22 @@ impl CgroupManager {
                     let base = base_value(scope, index);
                     effective_value(scope, index, Some(source), None, &base)
                 };
-                let should_clear =
-                    match self.apply_fields(&dir, &[(FIELD_NAMES[index], desired)], false) {
-                        Ok(()) => true,
-                        Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
-                    };
+                let should_clear = self
+                    .apply_fields(&dir, &[(FIELD_NAMES[index], desired)], false)
+                    .is_ok();
                 if should_clear {
                     if let Some(scope) = self.saved.get_mut(&dir) {
                         scope.overlay[index][source.index()] = None;
-                        if source == ClampSource::DynamicMemory {
+                        if index == 6 && source == ClampSource::DynamicMemory {
                             scope.memory_high_dynamic = false;
                         }
                         cleared += 1;
                     }
                 }
             }
-            cleared += self.clear_io_source_dir(&dir, source);
+            if let Ok(count) = self.clear_io_source_dir(&dir, source) {
+                cleared += count;
+            }
         }
         cleared
     }
@@ -895,11 +989,10 @@ impl CgroupManager {
                 match self.apply_fields(&dir, &[(FIELD_NAMES[index], desired)], false) {
                     Ok(()) => true,
                     Err(error) => {
-                        let denied = error.kind() == io::ErrorKind::PermissionDenied;
-                        if !denied && first_error.is_none() {
+                        if first_error.is_none() {
                             first_error = Some(error);
                         }
-                        denied
+                        false
                     }
                 };
             if should_clear {
@@ -911,7 +1004,11 @@ impl CgroupManager {
                 }
             }
         }
-        self.clear_io_source_dir(&dir, source);
+        if let Err(error) = self.clear_io_source_dir(&dir, source) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
         first_error.map_or(Ok(()), Err)
     }
 
@@ -936,11 +1033,10 @@ impl CgroupManager {
                 match self.apply_fields(&dir, &[(FIELD_NAMES[index], desired)], false) {
                     Ok(()) => true,
                     Err(error) => {
-                        let denied = error.kind() == io::ErrorKind::PermissionDenied;
-                        if !denied && first_error.is_none() {
+                        if first_error.is_none() {
                             first_error = Some(error);
                         }
-                        denied
+                        false
                     }
                 };
             if should_clear {
@@ -960,28 +1056,33 @@ impl CgroupManager {
         first_error.map_or(Ok(()), Err)
     }
 
-    fn clear_io_source_dir(&mut self, dir: &Path, source: ClampSource) -> usize {
+    fn clear_io_source_dir(&mut self, dir: &Path, source: ClampSource) -> io::Result<usize> {
         let devices: Vec<String> = self
             .saved
             .get(dir)
             .map(|scope| scope.io_devices.keys().cloned().collect())
             .unwrap_or_default();
         let mut cleared = 0;
+        let mut first_error = None;
         for device in devices {
-            if self
-                .apply_io_latency_dir(dir, source, None, std::slice::from_ref(&device))
-                .is_ok()
-            {
-                cleared += 1;
+            match self.apply_io_latency_dir(dir, source, None, std::slice::from_ref(&device)) {
+                Ok(_) => cleared += 1,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
-            if self
-                .apply_io_max_dir(dir, source, None, std::slice::from_ref(&device))
-                .is_ok()
-            {
-                cleared += 1;
+            match self.apply_io_max_dir(dir, source, None, std::slice::from_ref(&device)) {
+                Ok(_) => cleared += 1,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
-        cleared
+        first_error.map_or(Ok(cleared), Err)
     }
 
     fn clear_io_overlays_dir(&mut self, dir: &Path) -> io::Result<()> {
@@ -1784,17 +1885,19 @@ fn restore_io_saved(dir: &Path, saved: &SavedScope) {
     }
 }
 
-fn restore_cpuset_field(dir: &Path, saved: &SavedScope) {
+fn restore_cpuset_field(dir: &Path, saved: &SavedScope) -> io::Result<bool> {
     let Some(ref orig_opt) = saved.cpuset_saved else {
-        return;
+        return Ok(true);
     };
     let Some(ref written) = saved.cpuset_written else {
-        return;
+        return Ok(true);
     };
-    if read_trim(dir, "cpuset.cpus").as_deref() == Some(written.as_str()) {
-        let val = orig_opt.as_deref().unwrap_or("\n");
-        let _ = fs::write(dir.join("cpuset.cpus"), val);
+    if read_trim(dir, "cpuset.cpus").as_deref() != Some(written.as_str()) {
+        return Ok(false);
     }
+    let val = orig_opt.as_deref().unwrap_or("\n");
+    fs::write(dir.join("cpuset.cpus"), val)?;
+    Ok(true)
 }
 
 fn restore_saved(dir: &Path, saved: &SavedScope) {
@@ -1821,7 +1924,7 @@ fn restore_saved(dir: &Path, saved: &SavedScope) {
             );
         }
     }
-    restore_cpuset_field(dir, saved);
+    let _ = restore_cpuset_field(dir, saved);
 }
 
 fn total_ram_bytes() -> u64 {
@@ -2136,26 +2239,74 @@ mod tests {
         let root = temp_root();
         let scope = root.join("bg.scope");
         let foreign = root.join("pinned.scope");
+        let nofile = root.join("nofile.scope");
         fs::create_dir_all(&scope).unwrap();
         fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&nofile).unwrap();
         fs::write(scope.join("cpuset.cpus"), "").unwrap();
         fs::write(foreign.join("cpuset.cpus"), "0-3\n").unwrap();
 
         let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
-        mgr.set_cpuset_cpus("bg.scope", Some("4-7")).unwrap();
+        assert!(mgr.set_cpuset_cpus("bg.scope", Some("4-7")).unwrap());
         assert_eq!(
             fs::read_to_string(scope.join("cpuset.cpus")).unwrap(),
             "4-7"
         );
         // Foreign non-empty cpuset must not be overwritten
-        mgr.set_cpuset_cpus("pinned.scope", Some("4-7")).unwrap();
+        assert!(!mgr.set_cpuset_cpus("pinned.scope", Some("4-7")).unwrap());
         assert_eq!(
             fs::read_to_string(foreign.join("cpuset.cpus")).unwrap(),
             "0-3\n"
         );
+        // A scope without cpuset.cpus is unsupported, not steered.
+        assert!(!mgr.set_cpuset_cpus("nofile.scope", Some("4-7")).unwrap());
         // Restoring previously empty cpuset writes newline so kernel inherits parent
-        mgr.set_cpuset_cpus("bg.scope", None).unwrap();
+        assert!(mgr.set_cpuset_cpus("bg.scope", None).unwrap());
         assert_eq!(fs::read_to_string(scope.join("cpuset.cpus")).unwrap(), "\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_overlays_partial_failure_keeps_failed_overlay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root();
+        let scope = root.join("bg.scope");
+        write_scope_files(&scope);
+        let mut manager = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        manager
+            .apply_role_tuned(
+                "bg.scope",
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+        manager
+            .set_cpu_weight("bg.scope", ClampSource::Stutter, Some(2))
+            .unwrap();
+        fs::set_permissions(scope.join("cpu.weight"), fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manager.clear_overlays("bg.scope").is_err());
+        // The failed field stays tracked for retry; other fields cleared.
+        assert!(manager.has_source_overlay(ClampSource::Stutter));
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "2");
+        // io.weight has no overlay: its Background role base remains until
+        // the promoted role is applied.
+        assert_eq!(fs::read_to_string(scope.join("io.weight")).unwrap(), "5");
+        fs::set_permissions(scope.join("cpu.weight"), fs::Permissions::from_mode(0o644)).unwrap();
+        manager.clear_overlays("bg.scope").unwrap();
+        assert!(!manager.has_source_overlay(ClampSource::Stutter));
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        manager
+            .apply_role("bg.scope", ScopeRole::Protected, false, false, 0)
+            .unwrap();
+        // apply_role uses the balanced profile: Protected base is 400/300.
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "400");
+        assert_eq!(fs::read_to_string(scope.join("io.weight")).unwrap(), "300");
         let _ = fs::remove_dir_all(root);
     }
 
