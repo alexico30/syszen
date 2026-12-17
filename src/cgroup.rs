@@ -299,7 +299,14 @@ impl CgroupManager {
                         Aggressiveness::Extreme => ("1", "1", "1", "10.00", 8),
                     };
                 writes.push(("cpu.uclamp.min", saved_or(&saved.cpu_uclamp_min, "0.00")));
-                writes.push(("cpu.idle", cpu_idle.to_string()));
+                // Linux has no reliable visible-window signal here, so an
+                // ordinary Background scope may be the app in front of the
+                // user. cpu.idle for that role is therefore gaming-only;
+                // indexers keep it in every mode.
+                writes.push((
+                    "cpu.idle",
+                    if gaming_active { cpu_idle } else { "0" }.to_string(),
+                ));
                 writes.push(("cgroup.freeze", "0".to_string()));
                 if gaming_active {
                     writes.push(("cpu.weight", cpu_weight.to_string()));
@@ -1842,6 +1849,134 @@ mod tests {
         assert!(manager.cgroup_dir("../etc").is_none());
         assert!(manager.cgroup_dir("a/../../b").is_none());
         assert!(manager.cgroup_dir("a/b c").is_none());
+    }
+
+    #[test]
+    fn aggressiveness_scales_cgroup_doses_and_restores() {
+        let root = temp_root();
+        let aggressive = root.join("bg-aggressive.scope");
+        let extreme = root.join("bg-extreme.scope");
+        let game = root.join("game.scope");
+        for scope in [&aggressive, &extreme, &game] {
+            write_scope_files(scope);
+        }
+        let mut manager = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+
+        manager
+            .apply_role_tuned(
+                "bg-aggressive.scope",
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(aggressive.join("cpu.weight")).unwrap(),
+            "5"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("io.weight")).unwrap(),
+            "5"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("cpu.uclamp.max")).unwrap(),
+            "25.00"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("cpu.idle")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("memory.high")).unwrap(),
+            "1431655765"
+        );
+
+        manager
+            .apply_role_tuned(
+                "bg-extreme.scope",
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Extreme,
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(extreme.join("cpu.weight")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(extreme.join("io.weight")).unwrap(), "1");
+        assert_eq!(
+            fs::read_to_string(extreme.join("cpu.uclamp.max")).unwrap(),
+            "10.00"
+        );
+        assert_eq!(fs::read_to_string(extreme.join("cpu.idle")).unwrap(), "1");
+        assert_eq!(
+            fs::read_to_string(extreme.join("memory.high")).unwrap(),
+            "1073741824"
+        );
+
+        manager
+            .apply_role_tuned(
+                "game.scope",
+                ScopeRole::Game,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(game.join("cpu.weight")).unwrap(), "900");
+        assert_eq!(fs::read_to_string(game.join("io.weight")).unwrap(), "800");
+        assert_eq!(
+            fs::read_to_string(game.join("cpu.uclamp.min")).unwrap(),
+            "40.00"
+        );
+        assert_eq!(fs::read_to_string(game.join("cpu.idle")).unwrap(), "0");
+
+        // Leaving Gaming must release the Extreme squeeze even before a
+        // full restore, because this scope may be the foreground app.
+        manager
+            .apply_role_tuned(
+                "bg-extreme.scope",
+                ScopeRole::Background,
+                false,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Extreme,
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(extreme.join("cpu.idle")).unwrap(), "0");
+        assert_eq!(
+            fs::read_to_string(extreme.join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert_eq!(
+            fs::read_to_string(extreme.join("memory.high")).unwrap(),
+            "max"
+        );
+
+        manager.restore_dir("bg-aggressive.scope").unwrap();
+        assert_eq!(
+            fs::read_to_string(aggressive.join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("io.weight")).unwrap(),
+            "default 100"
+        );
+        assert_eq!(
+            fs::read_to_string(aggressive.join("cpu.uclamp.max")).unwrap(),
+            "max"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
