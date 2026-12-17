@@ -636,6 +636,7 @@ fn tick_once(
                 mem_psi_some10: m.psi_mem.some10,
                 cpu_psi_some10: m.psi_cpu.some10,
                 io_psi_some10: m.psi_io.some10,
+                io_psi_corroborated: st.io_corroborated,
                 majflt_per_sec: majflt_s,
                 gpu_busy_ratio: drm_busy_pct.unwrap_or(0.0) / 100.0,
                 canary_p95_ms: wake_jitter_ms,

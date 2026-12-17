@@ -4,16 +4,9 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn os_pid() -> u32 {
     std::process::id()
-}
-
-fn os_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 const MAX_PROFILES: usize = 128;
@@ -534,7 +527,7 @@ impl ProfileStore {
             entry.peak_pss_kb = pss_kb;
         }
         entry.samples = entry.samples.saturating_add(1);
-        entry.last_seen_unix = now_unix.max(os_unix_secs());
+        entry.last_seen_unix = now_unix;
         self.dirty = true;
         if self.profiles.len() > MAX_PROFILES + 16 {
             self.prune_oldest();
@@ -804,6 +797,7 @@ mod tests {
             .recommended_game_low_bytes("steam_app_100", 16 * 1024 * 1024 * 1024)
             .unwrap();
         assert!(low >= 2 * 1024 * 1024 * 1024);
+        assert_eq!(store.top_profiles(1)[0].last_seen_unix, 1010);
 
         let dir = std::env::temp_dir().join(format!("syszen_prof_test_{}", os_pid()));
         let path = dir.join("profiles.tsv");
