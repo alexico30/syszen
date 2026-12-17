@@ -1,6 +1,6 @@
 use super::clean::{candidate_roots, clean_dir_safe};
 use super::ffi::*;
-use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
+use super::power::{ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
     collect_metrics, collect_procs, compute_cpu_pct, is_deferrable_process_cfg,
     is_game_process_cfg, is_protected_process_cfg, WinProc, WinSystemMetrics,
@@ -231,7 +231,20 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         cfg.dry_run
     );
     let mut last_policy_json = String::new();
-    let mut tweaks = ProcessTweaks::default();
+    // Recovery runs here, after the single-instance mutex and before the
+    // first tick. Dry-run gets no journal, so it cannot restore or rewrite
+    // leftovers from a real run.
+    let mut tweaks = if cfg.dry_run {
+        ProcessTweaks::default()
+    } else {
+        match ProcessTweaks::with_journal(data_dir().join("tweaks.tsv")) {
+            Ok(tweaks) => tweaks,
+            Err(e) => {
+                eprintln!("syszen: tweaks journal recovery failed: {e}");
+                return 1;
+            }
+        }
+    };
     let mut profiles = ProfileStore::load_default();
     let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::new(); // (last_cpu, last_active_ms)
     let mut trim_cooldown: HashMap<(u32, u64), u64> = HashMap::new();
@@ -241,7 +254,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut gaming_mode = false;
     let mut mode_since_ms = now_mono_ms();
     let mut timer_guard: Option<TimerResolutionGuard> = None;
-    let mut power_guard: Option<PowerSchemeGuard> = None;
+    let mut power_active = false;
     let mut last_clean_ms = mode_since_ms;
     let mut last_profile_observe_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_profile_save_ms = mode_since_ms.saturating_sub(60_000);
@@ -280,14 +293,19 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                         timer_guard = TimerResolutionGuard::one_ms().ok();
                     }
                     if cfg.enable_gpu_boost && cfg.gpu_profile > 0 && !battery_guard {
-                        power_guard = PowerSchemeGuard::activate_high_performance().ok();
+                        match tweaks.activate_high_performance() {
+                            Ok(_) => power_active = true,
+                            Err(e) => {
+                                eprintln!("syszen: power scheme boost skipped: {e}")
+                            }
+                        }
                     }
                 }
                 write_incident(&m, &procs, "gaming", "mode_enter_gaming");
                 eprintln!("syszen: entered gaming mode");
             } else {
-                power_guard = None;
                 timer_guard = None;
+                power_active = false;
                 tweaks.restore_all();
                 write_incident(&m, &procs, "desktop", "mode_restore_desktop");
                 eprintln!("syszen: restored desktop mode");
@@ -295,6 +313,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
 
         let profile_observe_due = now_ms.saturating_sub(last_profile_observe_ms) >= 10_000;
+        // One journal write for the whole tick, and none when nothing changed.
+        tweaks.begin_batch();
         for p in &procs {
             let key = (p.pid, p.creation_100ns);
             match proc_activity.get_mut(&key) {
@@ -345,6 +365,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 }
             }
         }
+        let _ = tweaks.end_batch();
         if profile_observe_due {
             last_profile_observe_ms = now_ms;
         }
@@ -457,7 +478,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             };
             snap.advised.cold_bytes_total = cold_bytes_total;
             snap.advised.cold_bytes_5m = cold_5m;
-            snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_guard.is_some());
+            snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_active);
             snap.helper.pp_profile = m.power_scheme_name.clone();
 
             let top_procs = top_procs.get_or_insert_with(|| sorted_top_procs(&procs));
@@ -706,7 +727,6 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     if profiles.is_dirty() {
         let _ = profiles.save_atomic(&profiles_path());
     }
-    drop(power_guard);
     drop(timer_guard);
     tweaks.restore_all();
     let _ = fs::remove_file(state_path());

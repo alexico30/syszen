@@ -29,6 +29,7 @@ pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 pub const PROCESS_POWER_THROTTLING: i32 = 4;
 pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
 pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+pub const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
 
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
@@ -217,12 +218,14 @@ pub struct SYSTEM_INFO {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct PROCESS_POWER_THROTTLING_STATE {
     pub Version: u32,
     pub ControlMask: u32,
     pub StateMask: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() == 12);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -317,6 +320,8 @@ extern "system" {
         info: *const c_void,
         size: u32,
     ) -> BOOL;
+    pub fn GetProcessInformation(process: HANDLE, class: i32, info: *mut c_void, size: u32)
+        -> BOOL;
     pub fn CreateWaitableTimerExW(
         attrs: *const c_void,
         name: *const u16,
