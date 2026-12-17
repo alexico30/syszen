@@ -602,8 +602,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             .iter()
             .find(|p| is_game_process_cfg(p, &cfg.game_whitelist))
             .or_else(|| procs.iter().find(|p| p.is_foreground));
-        let (tpid, tname) =
-            fg_target.map_or((0i32, String::new()), |p| (p.pid as i32, p.name.clone()));
+        let (tpid, tstart, tname) = fg_target.map_or((0i32, 0u64, String::new()), |p| {
+            (p.pid as i32, p.creation_100ns, p.name.clone())
+        });
         let fg_app_key = {
             let k = normalize_app_key(&tname);
             if k.is_empty() {
@@ -615,6 +616,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
             target_pid: tpid,
+            target_starttime: tstart,
             target_name: tname,
             psi_cpu_some_us: win_cpu_cont_us,
             psi_mem_some_us: win_mem_some_us,
