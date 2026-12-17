@@ -8,11 +8,11 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=34d399"></a>
-  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-0284c7?style=flat-square">
-  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-38bdf8?style=flat-square">
-  <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-64748b?style=flat-square">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-a78bfa?style=flat-square"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=60a5fa"></a>
+  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-2563eb?style=flat-square">
+  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-0891b2?style=flat-square">
+  <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-475569?style=flat-square">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7c3aed?style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -274,4 +274,4 @@ cargo test --all-targets --locked
   <a href="LICENSE">MIT License</a>
 </p>
 
-<p align="center"><sub>Observe · Decide · Verify · Roll back</sub></p>
+<p align="center"><sub>Observe · Diagnose · Act · Verify · Learn or roll back</sub></p>
