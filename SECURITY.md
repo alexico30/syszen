@@ -14,6 +14,8 @@ Deferrable-scope freezing is bounded by configuration and policy guardrails, exc
 
 On Windows, `syszen` runs as a limited interactive Scheduled Task rather than as a privileged service. Priority, EcoQoS, timer-resolution, and working-set changes are applied only through documented Win32 APIs to processes the current user can open, with saved state restored on mode exit and shutdown where Windows still permits access. The PowerShell bootstrap is a trust boundary: it can install Git, MSVC Build Tools, and Rust through `winget`/`rustup`, clone or fast-forward the repository, build locally, preserve an existing configuration, and register the Scheduled Task. Review the script and run it only from the official repository source you intend to trust.
 
+The helper socket is mode `0666` deliberately: the daemon is a per-user service and no dedicated `syszen` group is provisioned, so any desktop user must be able to connect, and tightening the mode without group provisioning would break the daemon's access. Connection alone grants nothing. Every request is strictly validated per command (magic, version, flags, field ranges and attached-descriptor rules) before authorization, rate limiting or any side effect; malformed, truncated or oversized packets are rejected without changing state. Expensive work is flood-bounded: `process_madvise` has a per-peer token bucket, ZRAM compact/recompress and a fresh hardware apply have cooldowns returning `EAGAIN` (which the daemon treats as a batch-stopping backoff), while ping, the current owner's heartbeat and restore are exempt so rollback is never delayed.
+
 ## Reporting a Vulnerability
 
 If you discover a privilege escalation, TOCTOU, symlink, DNS-rebinding, or crash vulnerability:

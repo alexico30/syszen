@@ -26,11 +26,23 @@ const TOKEN_SIGNAL: u64 = 2;
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
 const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 
 const MIN_ANON_REGION_BYTES: usize = 1024 * 1024;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Flood limits for the world-connectable helper socket. Ping, the current
+// owner's hardware heartbeat and restore stay exempt so rollback is never
+// delayed; expensive work is bounded per peer (madvise) or by a global
+// cooldown (zram, a fresh hardware apply). Rate-limited requests return
+// EAGAIN, which the daemon already treats as a batch-stopping backoff.
+const MADV_RATE_CAPACITY_MILLI: u64 = 256_000;
+const MADV_RATE_REFILL_MILLI_PER_MS: u64 = 4;
+const MADV_RATE_MAX_PEERS: usize = 16;
+const ZRAM_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const HW_APPLY_COOLDOWN: Duration = Duration::from_secs(1);
 
 const WATERMARK_PATH: &str = "/proc/sys/vm/watermark_scale_factor";
 const THP_DEFRAG_PATH: &str = "/sys/kernel/mm/transparent_hugepage/defrag";
@@ -1493,36 +1505,182 @@ fn authorize_global_action(guard: &mut HwBoostGuard, cred_uid: u32) -> bool {
     true
 }
 
+struct MadvBucket {
+    uid: u32,
+    tokens_milli: u64,
+    updated_at: Instant,
+}
+
+struct HelperRateLimiter {
+    madv_buckets: Vec<MadvBucket>,
+    last_zram_compact: Option<Instant>,
+    last_zram_recompress: Option<Instant>,
+    last_hw_apply: Option<Instant>,
+}
+
+impl HelperRateLimiter {
+    fn new() -> Self {
+        Self {
+            madv_buckets: Vec::new(),
+            last_zram_compact: None,
+            last_zram_recompress: None,
+            last_hw_apply: None,
+        }
+    }
+
+    fn allow(
+        &mut self,
+        req: &HelperRequest,
+        cred_uid: u32,
+        owner_uid: Option<u32>,
+        now: Instant,
+    ) -> bool {
+        match HelperCmd::from_u16(req.cmd) {
+            Some(HelperCmd::Ping) => true,
+            Some(HelperCmd::MadvCold | HelperCmd::MadvPageout) => {
+                self.allow_madv(req, cred_uid, now)
+            }
+            Some(HelperCmd::ZramCompact) => {
+                Self::allow_cooldown(&mut self.last_zram_compact, ZRAM_COOLDOWN, now)
+            }
+            Some(HelperCmd::ZramRecompress) => {
+                Self::allow_cooldown(&mut self.last_zram_recompress, ZRAM_COOLDOWN, now)
+            }
+            Some(HelperCmd::SetGamingHw) => {
+                if req.flags & HW_FLAG_ACTIVE == 0 || owner_uid == Some(cred_uid) {
+                    true
+                } else {
+                    Self::allow_cooldown(&mut self.last_hw_apply, HW_APPLY_COOLDOWN, now)
+                }
+            }
+            None => false,
+        }
+    }
+
+    fn allow_cooldown(slot: &mut Option<Instant>, cooldown: Duration, now: Instant) -> bool {
+        if slot.is_some_and(|last| {
+            now.checked_duration_since(last)
+                .is_some_and(|elapsed| elapsed < cooldown)
+        }) {
+            return false;
+        }
+        *slot = Some(now);
+        true
+    }
+
+    fn allow_madv(&mut self, req: &HelperRequest, cred_uid: u32, now: Instant) -> bool {
+        // One token per request plus roughly one per 64 MiB advised. The
+        // burst capacity covers a full aggressive batch; the refill bounds
+        // sustained process_madvise work from any single peer without
+        // letting one peer starve the daemon's own bucket.
+        let cost_milli = 1_000_u64.saturating_add(req.max_bytes / (64 * 1024));
+        let index = match self
+            .madv_buckets
+            .iter()
+            .position(|bucket| bucket.uid == cred_uid)
+        {
+            Some(index) => index,
+            None => {
+                if self.madv_buckets.len() >= MADV_RATE_MAX_PEERS {
+                    if let Some((oldest, _)) = self
+                        .madv_buckets
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, bucket)| bucket.updated_at)
+                    {
+                        self.madv_buckets.remove(oldest);
+                    }
+                }
+                self.madv_buckets.push(MadvBucket {
+                    uid: cred_uid,
+                    tokens_milli: MADV_RATE_CAPACITY_MILLI,
+                    updated_at: now,
+                });
+                self.madv_buckets.len() - 1
+            }
+        };
+        let bucket = &mut self.madv_buckets[index];
+        let elapsed_ms = now
+            .checked_duration_since(bucket.updated_at)
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+            });
+        bucket.tokens_milli = bucket
+            .tokens_milli
+            .saturating_add(elapsed_ms.saturating_mul(MADV_RATE_REFILL_MILLI_PER_MS))
+            .min(MADV_RATE_CAPACITY_MILLI);
+        bucket.updated_at = now;
+        if bucket.tokens_milli < cost_milli {
+            return false;
+        }
+        bucket.tokens_milli -= cost_milli;
+        true
+    }
+}
+
 fn handle_request(
     req: &HelperRequest,
     cred_uid: u32,
     attached_fd: Option<OwnedFd>,
     guard: &mut HwBoostGuard,
+    limiter: &mut HelperRateLimiter,
 ) -> HelperResponse {
-    if req.cmd == HelperCmd::Ping as u16 {
-        let mut response = HelperResponse::ok(HelperCmd::Ping);
-        response.value = 1;
-        response
-    } else if req.cmd == HelperCmd::MadvCold as u16 {
-        handle_madv(req, cred_uid, attached_fd, MADV_COLD)
-    } else if req.cmd == HelperCmd::MadvPageout as u16 {
-        handle_madv(req, cred_uid, attached_fd, MADV_PAGEOUT)
-    } else if req.cmd == HelperCmd::ZramCompact as u16 {
-        if authorize_global_action(guard, cred_uid) {
-            handle_zram_compact(req)
-        } else {
-            HelperResponse::err(req.cmd, EPERM)
+    // Strict per-command validation runs before authorization, rate
+    // limiting and every side effect: a malformed request must not change
+    // hardware state, consume a cooldown or reach process_madvise.
+    if !req.validate(attached_fd.is_some()) {
+        return HelperResponse::err(req.cmd, EINVAL);
+    }
+    match HelperCmd::from_u16(req.cmd) {
+        Some(HelperCmd::Ping) => {
+            let mut response = HelperResponse::ok(HelperCmd::Ping);
+            response.value = 1;
+            response
         }
-    } else if req.cmd == HelperCmd::ZramRecompress as u16 {
-        if authorize_global_action(guard, cred_uid) {
-            handle_zram_recompress(req)
-        } else {
-            HelperResponse::err(req.cmd, EPERM)
+        Some(HelperCmd::MadvCold) => {
+            if limiter.allow(req, cred_uid, guard.active_owner_uid, Instant::now()) {
+                handle_madv(req, cred_uid, attached_fd, MADV_COLD)
+            } else {
+                HelperResponse::err(req.cmd, EAGAIN)
+            }
         }
-    } else if req.cmd == HelperCmd::SetGamingHw as u16 {
-        handle_set_gaming_hw(req, cred_uid, guard)
-    } else {
-        HelperResponse::err(req.cmd, EINVAL)
+        Some(HelperCmd::MadvPageout) => {
+            if limiter.allow(req, cred_uid, guard.active_owner_uid, Instant::now()) {
+                handle_madv(req, cred_uid, attached_fd, MADV_PAGEOUT)
+            } else {
+                HelperResponse::err(req.cmd, EAGAIN)
+            }
+        }
+        Some(HelperCmd::ZramCompact) => {
+            if !authorize_global_action(guard, cred_uid) {
+                HelperResponse::err(req.cmd, EPERM)
+            } else if limiter.allow(req, cred_uid, guard.active_owner_uid, Instant::now()) {
+                handle_zram_compact(req)
+            } else {
+                HelperResponse::err(req.cmd, EAGAIN)
+            }
+        }
+        Some(HelperCmd::ZramRecompress) => {
+            if !authorize_global_action(guard, cred_uid) {
+                HelperResponse::err(req.cmd, EPERM)
+            } else if limiter.allow(req, cred_uid, guard.active_owner_uid, Instant::now()) {
+                handle_zram_recompress(req)
+            } else {
+                HelperResponse::err(req.cmd, EAGAIN)
+            }
+        }
+        Some(HelperCmd::SetGamingHw) => {
+            // Unauthorized callers get EPERM without consuming the apply
+            // cooldown; the owner heartbeat and restore are exempt inside
+            // the limiter.
+            let authorized = (cred_uid == 0 || cred_uid >= 1000) && !guard.owner_conflict(cred_uid);
+            if authorized && !limiter.allow(req, cred_uid, guard.active_owner_uid, Instant::now()) {
+                HelperResponse::err(req.cmd, EAGAIN)
+            } else {
+                handle_set_gaming_hw(req, cred_uid, guard)
+            }
+        }
+        None => HelperResponse::err(req.cmd, EINVAL),
     }
 }
 
@@ -1531,11 +1689,18 @@ fn send_response(client: &OwnedFd, response: &HelperResponse) {
     let _ = seqpacket_send_fd(client.as_raw_fd(), payload, None);
 }
 
-fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard) {
+fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard, limiter: &mut HelperRateLimiter) {
     let mut buffer = [0u8; 4096];
     let (received, attached_fd) = match seqpacket_recv_fd(client.as_raw_fd(), &mut buffer) {
         Ok(result) => result,
-        Err(_) => return,
+        Err(_) => {
+            // Truncated, oversized or malformed-control packets are
+            // rejected by seqpacket_recv_fd without interpreting them;
+            // answer EINVAL so a waiting client backs off instead of
+            // timing out. Sending to a vanished peer simply fails.
+            send_response(&client, &HelperResponse::err(0, EINVAL));
+            return;
+        }
     };
     if received == 0 {
         return;
@@ -1551,7 +1716,7 @@ fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard) {
             return;
         }
     };
-    let response = handle_request(&req, cred.uid, attached_fd, guard);
+    let response = handle_request(&req, cred.uid, attached_fd, guard, limiter);
     send_response(&client, &response);
 }
 
@@ -1564,6 +1729,7 @@ fn run() -> io::Result<()> {
 
     let mut guard = HwBoostGuard::new();
     guard.recover_journal();
+    let mut limiter = HelperRateLimiter::new();
     let mut events = [(); 16].map(|_| EpollEvent { events: 0, data: 0 });
 
     loop {
@@ -1595,7 +1761,7 @@ fn run() -> io::Result<()> {
                 continue;
             }
             match seqpacket_accept(listen_fd.as_raw_fd(), Duration::from_millis(100)) {
-                Ok(Some(client)) => handle_client(client, &mut guard),
+                Ok(Some(client)) => handle_client(client, &mut guard, &mut limiter),
                 Ok(None) => {}
                 Err(error)
                     if error.kind() == io::ErrorKind::Interrupted
@@ -1968,5 +2134,91 @@ mod tests {
         assert!(!journal.exists());
         drop(guard);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn handle_request_rejects_invalid_without_side_effects() {
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::disabled());
+        guard.active_owner_uid = Some(1000);
+        let mut limiter = HelperRateLimiter::new();
+
+        let mut bad_ping = HelperRequest::new(HelperCmd::Ping);
+        bad_ping.max_bytes = 1;
+        let response = handle_request(&bad_ping, 1000, None, &mut guard, &mut limiter);
+        assert_eq!(response.status, -1);
+        assert_eq!(response.err_no, EINVAL);
+        assert_eq!(guard.active_owner_uid, Some(1000));
+
+        let mut bad_hw = HelperRequest::new(HelperCmd::SetGamingHw);
+        bad_hw.flags = 1 << 31;
+        let response = handle_request(&bad_hw, 1000, None, &mut guard, &mut limiter);
+        assert_eq!(response.status, -1);
+        assert_eq!(response.err_no, EINVAL);
+        assert_eq!(guard.active_owner_uid, Some(1000));
+
+        let ping = HelperRequest::new(HelperCmd::Ping);
+        let response = handle_request(&ping, 1000, None, &mut guard, &mut limiter);
+        assert_eq!(response.status, 0);
+        assert_eq!(response.value, 1);
+
+        let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        let response = handle_request(&restore, 1000, None, &mut guard, &mut limiter);
+        assert_eq!(response.status, 0);
+        assert_eq!(guard.active_owner_uid, None);
+    }
+
+    #[test]
+    fn rate_limiter_exempts_ping_heartbeat_and_restore() {
+        let base = Instant::now();
+        let mut limiter = HelperRateLimiter::new();
+
+        let ping = HelperRequest::new(HelperCmd::Ping);
+        for _ in 0..100 {
+            assert!(limiter.allow(&ping, 1000, None, base));
+        }
+
+        let mut hw = HelperRequest::new(HelperCmd::SetGamingHw);
+        hw.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF;
+        hw.watermark_scale = 50;
+        assert!(limiter.allow(&hw, 1000, None, base));
+        assert!(!limiter.allow(&hw, 1000, None, base + Duration::from_millis(100)));
+        // The current owner heartbeat is never throttled.
+        assert!(limiter.allow(&hw, 1000, Some(1000), base + Duration::from_millis(100)));
+        let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        assert!(limiter.allow(
+            &restore,
+            1000,
+            Some(1000),
+            base + Duration::from_millis(100)
+        ));
+
+        let mut compact = HelperRequest::new(HelperCmd::ZramCompact);
+        compact.max_bytes = 128 * 1024 * 1024;
+        assert!(limiter.allow(&compact, 1000, None, base));
+        assert!(!limiter.allow(&compact, 1000, None, base + Duration::from_secs(60)));
+        // Recompress has its own cooldown, so a legitimate same-tick pair
+        // of compact plus recompress is not blocked.
+        let recompress = HelperRequest::new(HelperCmd::ZramRecompress);
+        assert!(limiter.allow(&recompress, 1000, None, base + Duration::from_secs(60)));
+        assert!(limiter.allow(&compact, 1000, None, base + ZRAM_COOLDOWN));
+    }
+
+    #[test]
+    fn rate_limiter_bounds_madvise_per_peer_and_refills() {
+        let base = Instant::now();
+        let mut limiter = HelperRateLimiter::new();
+        let mut madv = HelperRequest::new(HelperCmd::MadvPageout);
+        madv.pid = 4242;
+        madv.starttime = 999_111;
+        madv.max_bytes = HELPER_MAX_MADV_BYTES;
+
+        // A full aggressive burst fits; sustained flooding does not.
+        for _ in 0..27 {
+            assert!(limiter.allow(&madv, 1000, None, base));
+        }
+        assert!(!limiter.allow(&madv, 1000, None, base));
+        // Another peer has its own bucket and cannot starve this one.
+        assert!(limiter.allow(&madv, 1001, None, base));
+        assert!(limiter.allow(&madv, 1000, None, base + Duration::from_secs(10)));
     }
 }

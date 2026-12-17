@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -51,8 +52,14 @@ pub const SCM_RIGHTS: i32 = 1;
 pub const SO_PEERCRED: i32 = 17;
 pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
+pub const SO_TYPE: i32 = 3;
+pub const SO_ACCEPTCONN: i32 = 30;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: i32 = 0x40000000;
+pub const MSG_CTRUNC: i32 = 0x8;
+pub const MSG_TRUNC: i32 = 0x20;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
 
 pub const MADV_COLD: i32 = 20;
 pub const MADV_PAGEOUT: i32 = 21;
@@ -299,6 +306,8 @@ extern "C" {
         optval: *const core::ffi::c_void,
         optlen: u32,
     ) -> i32;
+    fn getsockname(fd: i32, addr: *mut SockAddrUn, len: *mut u32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getpid() -> i32;
@@ -926,23 +935,47 @@ pub fn seqpacket_recv_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut got_fd: Option<OwnedFd> = None;
-    if hdr.msg_controllen >= 20 {
-        unsafe {
-            if cbuf.hdr.cmsg_level == SOL_SOCKET && cbuf.hdr.cmsg_type == SCM_RIGHTS {
+    let mut received_fds: Vec<OwnedFd> = Vec::new();
+    let mut invalid_control = false;
+    if hdr.msg_controllen > 0 {
+        let cmsg_len = unsafe { cbuf.hdr.cmsg_len };
+        let valid_header = hdr.msg_controllen >= 20
+            && cmsg_len >= 20
+            && cmsg_len <= hdr.msg_controllen
+            && (cmsg_len - 16) % 4 == 0
+            && unsafe { cbuf.hdr.cmsg_level } == SOL_SOCKET
+            && unsafe { cbuf.hdr.cmsg_type } == SCM_RIGHTS;
+        if valid_header {
+            let fd_count = (cmsg_len - 16) / 4;
+            if fd_count == 0 || fd_count > 2 {
+                invalid_control = true;
+            }
+            for index in 0..fd_count.min(2) {
                 let mut raw_fd = 0i32;
-                core::ptr::copy_nonoverlapping(
-                    cbuf.raw.as_ptr().add(16),
-                    (&mut raw_fd as *mut i32).cast::<u8>(),
-                    4,
-                );
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        cbuf.raw.as_ptr().add(16 + index * 4),
+                        (&mut raw_fd as *mut i32).cast::<u8>(),
+                        4,
+                    );
+                }
                 if raw_fd >= 0 {
-                    got_fd = Some(OwnedFd::from_raw_fd(raw_fd));
+                    received_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                } else {
+                    invalid_control = true;
                 }
             }
+        } else {
+            invalid_control = true;
         }
     }
-    Ok((n as usize, got_fd))
+    if hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC) != 0 || invalid_control || received_fds.len() > 1 {
+        // Close every descriptor that arrived with the malformed packet;
+        // a truncated request must never be interpreted as a valid one.
+        drop(received_fds);
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok((n as usize, received_fds.pop()))
 }
 
 pub fn seqpacket_connect(path: &str, timeout: Duration) -> io::Result<OwnedFd> {
@@ -960,14 +993,111 @@ pub fn seqpacket_connect(path: &str, timeout: Duration) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
+fn getsockopt_i32(fd: RawFd, option: i32) -> io::Result<i32> {
+    let mut value = 0i32;
+    let mut len = core::mem::size_of::<i32>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            option,
+            (&mut value as *mut i32).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && len == core::mem::size_of::<i32>() as u32 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & O_NONBLOCK != 0 {
+        return Ok(());
+    }
+    if unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_socket_activation_fd(fd: RawFd, path: &str) -> io::Result<()> {
+    if getsockopt_i32(fd, SO_TYPE)? & 0x0f != SOCK_SEQPACKET
+        || getsockopt_i32(fd, SO_ACCEPTCONN)? == 0
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut addr = SockAddrUn {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut len = core::mem::size_of::<SockAddrUn>() as u32;
+    if unsafe { getsockname(fd, &mut addr, &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path_len = addr
+        .sun_path
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if addr.sun_family != AF_UNIX as u16 || &addr.sun_path[..path_len] != path.as_bytes() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    set_nonblocking(fd)
+}
+
 pub fn seqpacket_listen(path: &str) -> io::Result<OwnedFd> {
-    // Support systemd socket activation (LISTEN_FDS >= 1 -> fd 3)
-    if let Ok(lfds) = std::env::var("LISTEN_FDS") {
-        if lfds.trim().parse::<u32>().unwrap_or(0) >= 1 {
-            return Ok(unsafe { OwnedFd::from_raw_fd(3) });
+    // systemd socket activation is accepted only as a complete,
+    // process-bound handoff: exactly one listening AF_UNIX seqpacket
+    // socket bound to the expected path.
+    let listen_fds = std::env::var_os("LISTEN_FDS");
+    let listen_pid = std::env::var_os("LISTEN_PID");
+    if listen_fds.is_some() || listen_pid.is_some() {
+        let fds = listen_fds
+            .as_deref()
+            .and_then(|value| value.to_str())
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        let pid = listen_pid
+            .as_deref()
+            .and_then(|value| value.to_str())
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        if fds != Some(1) || pid != Some(current_pid()) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(3) };
+        validate_socket_activation_fd(owned.as_raw_fd(), path)?;
+        return Ok(owned);
+    }
+
+    // Manual startup must not unlink an arbitrary file or another
+    // process's socket. Only a stale socket owned by this euid, proven
+    // stale by ECONNREFUSED and unchanged by identity, may be replaced.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() || meta.uid() != current_euid() {
+            return Err(io::Error::from(io::ErrorKind::AddrInUse));
+        }
+        match seqpacket_connect(path, Duration::from_millis(100)) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AddrInUse)),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                let current = std::fs::symlink_metadata(path)?;
+                if current.dev() != meta.dev()
+                    || current.ino() != meta.ino()
+                    || !current.file_type().is_socket()
+                    || current.uid() != current_euid()
+                {
+                    return Err(io::Error::from(io::ErrorKind::AddrInUse));
+                }
+                std::fs::remove_file(path)?;
+            }
+            Err(_) => return Err(io::Error::from(io::ErrorKind::AddrInUse)),
         }
     }
-    let _ = std::fs::remove_file(path);
     let fd = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -978,7 +1108,15 @@ pub fn seqpacket_listen(path: &str) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     if unsafe { listen(owned.as_raw_fd(), 16) } != 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    // Match the systemd socket unit. Authorization is by SO_PEERCRED;
+    // the mode only lets the per-user daemon and doctor connect.
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
     }
     Ok(owned)
 }
@@ -1170,5 +1308,47 @@ pub fn notify_desktop(urgency: &str, title: &str, body: &str) {
         unsafe {
             waitpid(pid, &mut st, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+        extern "C" {
+            fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
+        }
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe { socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) }
+    }
+
+    #[test]
+    fn seqpacket_recv_rejects_truncated_packet() {
+        let (sender, receiver) = seqpacket_pair();
+        seqpacket_send_fd(sender.as_raw_fd(), &[7u8; 64], None).unwrap();
+        let mut buffer = [0u8; 48];
+        assert_eq!(
+            seqpacket_recv_fd(receiver.as_raw_fd(), &mut buffer)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn seqpacket_recv_accepts_exact_packet_with_one_fd() {
+        let (sender, receiver) = seqpacket_pair();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        seqpacket_send_fd(sender.as_raw_fd(), &[1, 2, 3], Some(file.as_raw_fd())).unwrap();
+        let mut buffer = [0u8; 48];
+        let (received, attached) = seqpacket_recv_fd(receiver.as_raw_fd(), &mut buffer).unwrap();
+        assert_eq!(received, 3);
+        assert_eq!(&buffer[..received], &[1, 2, 3]);
+        assert!(attached.is_some());
     }
 }

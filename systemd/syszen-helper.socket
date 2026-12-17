@@ -3,6 +3,11 @@ Description=syszen privileged helper socket
 
 [Socket]
 ListenSequentialPacket=/run/syszen-helper.sock
+# 0666 is deliberate: the daemon is a per-user service and no dedicated
+# syszen group is provisioned, so any desktop user must be able to connect.
+# Connection alone grants nothing: the helper authorizes every command via
+# SO_PEERCRED, owner/heartbeat rules, strict per-command validation and
+# rate limits. See SECURITY.md.
 SocketMode=0666
 RemoveOnStop=yes
 
