@@ -517,6 +517,10 @@ impl PolicyEngine {
         self.overhead_poll_floor_ms = floor_ms;
     }
 
+    pub fn janitor_enabled(&self) -> bool {
+        self.cfg.enable_janitor
+    }
+
     pub fn tick(&mut self, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
         self.tick_at(now_monotonic_ms(), metrics, procs)
     }

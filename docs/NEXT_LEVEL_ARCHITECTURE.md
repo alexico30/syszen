@@ -43,3 +43,29 @@ Parse `/sys/devices/system/cpu` cache/SMT/capacity topology (`OnceLock<CpuTopolo
 
 ### Innovation 5: Thermal-Trajectory Horizon Governor ([`src/policy.rs`](../src/policy.rs))
 Track EWMA thermal derivative $dT/dt$ on GPU junction/edge and CPU sensors to estimate `time_to_throttle_s`: when throttling is projected within `TTL <= 60s / 30s / 15s`, apply graduated pre-emptive shedding and defer ZRAM recompression smoothly before hitting the hard `83°C` thermal latch.
+
+---
+
+## Freeze Black Box and Verified Micro-Experiments (v1.1.0)
+
+The daemon keeps a bounded in-memory ring of recent stall evidence rather than writing a continuous trace. `syszen why` and `syszen explain live` expose the dominant recent cause, peak stall, confidence, and the latest micro-experiment without starting another sampler. An experiment records pre/post evidence, uses the existing Diff-in-Diff quality estimate, rolls back harmful changes, and feeds the verified outcome into Policy Memory. The Cockpit renders the same black-box and experiment state from the existing runtime JSON; it does not add a separate polling loop.
+
+---
+
+## Resource Arbitration and Daemon Overhead Control (v1.2.0)
+
+### Resource Arbiter and Culprit Strike
+
+Cgroup limits are owned overlays rather than anonymous writes. Role, phase, stutter, thermal, freeze, deferrable, and dynamic-memory decisions can coexist on the same scope; clearing one owner does not erase another owner's limit, foreign systemd/GameMode/administrator changes are not treated as `syszen` state, and failed multi-field transactions roll back. Culprit Strike uses fresh per-scope counter deltas to select the background scope most plausibly responsible for the dominant stall cause while excluding the foreground application.
+
+### I/O Latency Shield and Deferrable Governor
+
+Under sustained I/O pressure the governor escalates in stages through `io.latency`, per-device `io.max`, weights, `cpu.idle`, and bounded freezing of explicitly deferrable scopes. Existing caps are never weakened to install a shield. Frozen scopes resume with a duty cycle and staggered thaw so recovery does not create a second I/O burst. `deferrable_whitelist` is matched by process identity and only protects scopes whose processes are fully deferrable.
+
+### Anonymous-PSS Attribution and THP Guard
+
+Process memory attribution separates `Pss_Anon`, `Pss_File`, and `Pss_Shmem`. `MADV_COLD` and `MADV_PAGEOUT` budgets are bounded by real anonymous memory; file-heavy scopes are handled through cgroup reclaim instead of pretending file pages are anonymous. In Gaming mode the THP guard changes only synchronous `always`/`defer` defrag modes to `defer+madvise`, leaves explicit `madvise`/`never` policy alone, and restores the saved value only if the current value still matches what `syszen` wrote. `enable_thp_tuning = false` disables this behavior.
+
+### Daemon Overhead Budget, Ready Room, and Janitor
+
+The daemon measures its own tick duration, CPU use, and RSS. Runtime JSON writes are hash-coalesced with a heartbeat, `epoll` sleeps until the next real deadline, and sustained overload gradually defers auxiliary work with hysteresis without delaying I/O-governor thaw/resume decisions. Ready Room warms a bounded set of recent Mesa/RADV/NVIDIA shader-cache files on entry to Gaming, subject to memory budget and cooldown. Janitor cache cleanup is deferrable work: it does not compete with Gaming mode, respects `enable_janitor` and dry-run, and reports aggregate results through the existing last-action state.

@@ -141,10 +141,17 @@ mod linux_impl {
         None
     }
 
+    fn should_restore(current: Option<&str>, written: Option<&str>) -> bool {
+        matches!((current, written), (Some(current), Some(written)) if current == written)
+    }
+
+    type SavedGpu = (PathBuf, String, String, Option<String>, Option<String>);
+
     struct HwBoostGuard {
-        saved_epp: Vec<(PathBuf, String)>,
-        saved_gpu: Vec<(PathBuf, String, String)>,
+        saved_epp: Vec<(PathBuf, String, Option<String>)>,
+        saved_gpu: Vec<SavedGpu>,
         saved_watermark: Option<String>,
+        written_watermark: Option<String>,
         saved_thp_defrag: Option<String>,
         written_thp_defrag: Option<String>,
         dma_latency_fd: Option<OwnedFd>,
@@ -162,6 +169,7 @@ mod linux_impl {
                 saved_epp: Vec::new(),
                 saved_gpu: Vec::new(),
                 saved_watermark: None,
+                written_watermark: None,
                 saved_thp_defrag: None,
                 written_thp_defrag: None,
                 dma_latency_fd: None,
@@ -185,7 +193,7 @@ mod linux_impl {
             self.epp_saved = true;
             for path in epp_paths() {
                 if let Some(value) = read_trim(&path) {
-                    self.saved_epp.push((path, value));
+                    self.saved_epp.push((path, value, None));
                 }
             }
         }
@@ -207,7 +215,8 @@ mod linux_impl {
                 let Some(active_index) = parse_pp_active_index(&profile_text) else {
                     continue;
                 };
-                self.saved_gpu.push((device, level, active_index));
+                self.saved_gpu
+                    .push((device, level, active_index, None, None));
             }
         }
 
@@ -268,28 +277,27 @@ mod linux_impl {
 
             if req.flags & HW_FLAG_EPP_PERF != 0 {
                 self.ensure_epp_saved();
-                for (path, _saved) in &self.saved_epp {
-                    note(write_value(path, "performance"));
+                for (path, _saved, written) in &mut self.saved_epp {
+                    match write_value(path, "performance") {
+                        Ok(()) => *written = Some("performance".to_string()),
+                        Err(error) => note(Err(error)),
+                    }
                 }
             }
 
             if req.flags & HW_FLAG_GPU_BOOST != 0 {
                 self.ensure_gpu_saved();
                 let profile_index = (GpuProfile::from_u64(req.arg0) as u8).to_string();
-                let devices: Vec<PathBuf> = self
-                    .saved_gpu
-                    .iter()
-                    .map(|(device, _level, _index)| device.clone())
-                    .collect();
-                for device in devices {
-                    note(write_value(
-                        &device.join("power_dpm_force_performance_level"),
-                        "manual",
-                    ));
-                    note(write_value(
-                        &device.join("pp_power_profile_mode"),
-                        &profile_index,
-                    ));
+                for (device, _level, _index, written_level, written_profile) in &mut self.saved_gpu
+                {
+                    match write_value(&device.join("power_dpm_force_performance_level"), "manual") {
+                        Ok(()) => *written_level = Some("manual".to_string()),
+                        Err(error) => note(Err(error)),
+                    }
+                    match write_value(&device.join("pp_power_profile_mode"), &profile_index) {
+                        Ok(()) => *written_profile = Some(profile_index.clone()),
+                        Err(error) => note(Err(error)),
+                    }
                 }
             }
 
@@ -297,7 +305,10 @@ mod linux_impl {
                 self.ensure_watermark_saved();
                 if self.saved_watermark.is_some() {
                     let value = req.watermark_scale.clamp(10, 200).to_string();
-                    note(write_value(Path::new(WATERMARK_PATH), &value));
+                    match write_value(Path::new(WATERMARK_PATH), &value) {
+                        Ok(()) => self.written_watermark = Some(value),
+                        Err(error) => note(Err(error)),
+                    }
                 } else {
                     note(Err(io::Error::from(io::ErrorKind::NotFound)));
                 }
@@ -333,19 +344,41 @@ mod linux_impl {
         }
 
         fn restore(&mut self) {
-            for (path, value) in std::mem::take(&mut self.saved_epp) {
-                let _ = write_value(&path, &value);
+            // Restore only values that still carry what syszen wrote. If an
+            // administrator or another tool changed a knob after apply, that
+            // newer value wins instead of being overwritten by our snapshot.
+            for (path, value, written) in std::mem::take(&mut self.saved_epp) {
+                if should_restore(read_trim(&path).as_deref(), written.as_deref()) {
+                    let _ = write_value(&path, &value);
+                }
             }
             self.epp_saved = false;
 
-            for (device, level, active_index) in std::mem::take(&mut self.saved_gpu) {
-                let _ = write_value(&device.join("pp_power_profile_mode"), &active_index);
-                let _ = write_value(&device.join("power_dpm_force_performance_level"), &level);
+            for (device, level, active_index, written_level, written_profile) in
+                std::mem::take(&mut self.saved_gpu)
+            {
+                let profile_path = device.join("pp_power_profile_mode");
+                let current_profile = fs::read_to_string(&profile_path)
+                    .ok()
+                    .and_then(|text| parse_pp_active_index(&text));
+                if should_restore(current_profile.as_deref(), written_profile.as_deref()) {
+                    let _ = write_value(&profile_path, &active_index);
+                }
+                let level_path = device.join("power_dpm_force_performance_level");
+                if should_restore(read_trim(&level_path).as_deref(), written_level.as_deref()) {
+                    let _ = write_value(&level_path, &level);
+                }
             }
             self.gpu_saved = false;
 
+            let written_watermark = self.written_watermark.take();
             if let Some(value) = self.saved_watermark.take() {
-                let _ = write_value(Path::new(WATERMARK_PATH), &value);
+                if should_restore(
+                    read_trim(Path::new(WATERMARK_PATH)).as_deref(),
+                    written_watermark.as_deref(),
+                ) {
+                    let _ = write_value(Path::new(WATERMARK_PATH), &value);
+                }
             }
             self.watermark_saved = false;
 
@@ -797,6 +830,30 @@ mod linux_impl {
             );
             assert_eq!(parse_thp_defrag_mode("never"), Some("never".to_string()));
             assert_eq!(parse_thp_defrag_mode("always defer"), None);
+        }
+
+        #[test]
+        fn restore_guard_preserves_external_changes() {
+            assert!(should_restore(Some("performance"), Some("performance")));
+            assert!(!should_restore(Some("balance_power"), Some("performance")));
+            assert!(!should_restore(Some("performance"), None));
+            assert!(!should_restore(None, Some("performance")));
+        }
+
+        #[test]
+        fn owner_conflict_and_heartbeat_timeout() {
+            let mut guard = HwBoostGuard::new();
+            assert!(!guard.owner_conflict(1000));
+            guard.active_owner_uid = Some(1000);
+            assert!(!guard.owner_conflict(1000));
+            assert!(guard.owner_conflict(1001));
+            assert!(!guard.owner_conflict(0));
+            guard.check_heartbeat_timeout();
+            assert_eq!(guard.active_owner_uid, Some(1000));
+            guard.last_heartbeat =
+                Instant::now() - HEARTBEAT_TIMEOUT - std::time::Duration::from_secs(1);
+            guard.check_heartbeat_timeout();
+            assert_eq!(guard.active_owner_uid, None);
         }
     }
 }

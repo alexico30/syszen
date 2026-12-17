@@ -10,5 +10,5 @@
     <path d="M -12 2 L -4 2 L 1 -7 L 6 9 L 11 0 L 18 0" fill="none" stroke="#0f172a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
   <text x="92" y="48" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.8" fill="#0f172a">sys<tspan fill="url(#zenGradLight)">zen</tspan></text>
-  <text x="94" y="67" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="1.4" fill="#475569">ZERO-DEPS RUST OPTIMIZER</text>
+  <text x="94" y="67" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="1.4" fill="#475569">CAUSAL LATENCY GOVERNOR</text>
 </svg>
