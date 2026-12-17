@@ -5,9 +5,9 @@ use crate::policy::{Mode, PolicyEngine};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::state::state_path;
 use crate::sys::{
-    acquire_flock, current_uid, disk_free_bytes, now_monotonic_ms, now_unix_secs, open_psi_trigger,
-    sd_notify, Epoll, EpollEvent, Inotify, SignalFd, TimerFd, EPOLLERR, EPOLLHUP, EPOLLIN,
-    EPOLLPRI, SIGHUP, SIGINT, SIGTERM,
+    acquire_flock, clock_ticks_per_second, current_uid, disk_free_bytes, now_monotonic_ms,
+    now_unix_secs, open_psi_trigger, page_size_bytes, sd_notify, Epoll, EpollEvent, Inotify,
+    SignalFd, TimerFd, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLPRI, SIGHUP, SIGINT, SIGTERM,
 };
 use crate::telemetry::{
     compute_responsiveness_risk, read_drm_fdinfo_engine_ns, telemetry_live_json, MangoHudTailer,
@@ -297,6 +297,9 @@ struct DaemonTelemetry {
     last_policy_ms: u64,
     last_policy_check_ms: u64,
     last_policy_hash: u64,
+    last_policy_version: Option<u64>,
+    last_policy_built_ms: u64,
+    last_policy_body: String,
     last_telemetry_ms: u64,
     last_telemetry_check_ms: u64,
     last_telemetry_hash: u64,
@@ -322,14 +325,15 @@ impl OverheadBudget {
                 if let Some(prev_ticks) = self.prev_cpu_ticks {
                     let elapsed_ms = now_ms.saturating_sub(self.last_self_sample_ms);
                     if elapsed_ms >= 1_000 {
-                        // USER_HZ is 100 on the supported Linux targets:
-                        // ticks / elapsed_seconds is already percent of one CPU.
-                        self.self_cpu_pct = cpu_ticks.saturating_sub(prev_ticks) as f64 * 1_000.0
-                            / elapsed_ms as f64;
+                        self.self_cpu_pct = cpu_pct_from_ticks(
+                            cpu_ticks.saturating_sub(prev_ticks),
+                            clock_ticks_per_second(),
+                            elapsed_ms,
+                        );
                     }
                 }
                 self.prev_cpu_ticks = Some(cpu_ticks);
-                self.rss_bytes = rss_pages.saturating_mul(4096);
+                self.rss_bytes = rss_pages.saturating_mul(page_size_bytes());
             }
             self.last_self_sample_ms = now_ms;
         }
@@ -407,6 +411,13 @@ impl OverheadBudget {
     fn poll_floor_ms(&self) -> u64 {
         [0, 0, 0, 2_000, 5_000][usize::from(self.level.min(4))]
     }
+}
+
+fn cpu_pct_from_ticks(ticks: u64, ticks_per_second: u64, elapsed_ms: u64) -> f64 {
+    if ticks_per_second == 0 || elapsed_ms == 0 {
+        return 0.0;
+    }
+    ticks as f64 * 100_000.0 / (ticks_per_second as f64 * elapsed_ms as f64)
 }
 
 fn parse_self_stat(text: &str) -> Option<(u64, u64)> {
@@ -584,8 +595,21 @@ fn tick_once(
             || now_ms.saturating_sub(telemetry.last_policy_check_ms)
                 >= telemetry.overhead.policy_interval_ms()
         {
-            let body = policy.policy_live_json();
-            let hash = body_hash(&body);
+            let version = policy.policy_version();
+            // Samples and refault hits do not change Policy Memory cells.
+            // Re-sort and re-render them only when an outcome/prune bumps
+            // the version, plus a 30 s heartbeat so time-dependent state
+            // labels such as an expired cooldown cannot stay frozen.
+            if telemetry.last_policy_body.is_empty()
+                || telemetry.last_policy_version != Some(version)
+                || now_ms.saturating_sub(telemetry.last_policy_built_ms) >= 30_000
+            {
+                telemetry.last_policy_body = policy.policy_live_json();
+                telemetry.last_policy_version = Some(version);
+                telemetry.last_policy_built_ms = now_ms;
+            }
+            let body = &telemetry.last_policy_body;
+            let hash = body_hash(body);
             if body_write_due(
                 force_write,
                 now_ms,
@@ -594,7 +618,7 @@ fn tick_once(
                 hash,
                 telemetry.last_policy_hash,
             ) {
-                write_runtime_json(&policy_state_path(), &body);
+                write_runtime_json(&policy_state_path(), body);
                 telemetry.last_policy_hash = hash;
                 telemetry.last_policy_ms = now_ms;
             }
@@ -1018,6 +1042,9 @@ mod tests {
             "123 (sys zen (daemon)) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 4 0 999 123456 512";
         assert_eq!(parse_self_stat(text), Some((150, 512)));
         assert_eq!(parse_self_stat("broken"), None);
+        assert_eq!(cpu_pct_from_ticks(100, 100, 1_000), 100.0);
+        assert_eq!(cpu_pct_from_ticks(250, 250, 2_000), 50.0);
+        assert_eq!(cpu_pct_from_ticks(10, 0, 1_000), 0.0);
     }
 
     #[test]
