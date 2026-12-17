@@ -228,6 +228,8 @@ systemctl --user reload syszen.service
 | `aggressive` *(по умолчанию)* | `40%` / `28%` / `50%` | `2x` / `2x` / `2x` | `0.6x` | `<= 7` дней |
 | `extreme` *(opt-in)* | `46%` / `34%` / `56%` | `4x` / `3x` / `3x` | `0.3x` | `<= 3` дней |
 
+В Gaming mode устойчиво активный обычный `Background` scope получает дозу на ступень мягче (`aggressive` → `balanced`, `extreme` → `aggressive`), если по уже собираемым cgroup-счётчикам за окно не короче 5 секунд видна умеренная CPU-нагрузка либо CPU вместе с I/O или `memory.high` events. Очень тяжёлый scope, deferrable scope, `Indexer`, `Game` и `Protected` этим смягчением не затрагиваются; новых циклов опроса для этого не добавляется. Stutter-clamp применяется только если он реально снижает текущий effective CPU/IO weight, а отменённая, просроченная или не давшая заметного улучшения verification ставит scope на 5-минутный cooldown вместо повторения шумового эксперимента.
+
 Ключевые опции `v1.2`: `aggressiveness`, `enable_thp_tuning`, `enable_ready_room`, `enable_janitor`, `deferrable_whitelist`. Фиксированные пороги (`low_mem_cold_mb`, `low_mem_pageout_mb`, `pregame_flush_avail_mb` > 0) перекрывают автошкалу профиля.
 
 ## Безопасность
