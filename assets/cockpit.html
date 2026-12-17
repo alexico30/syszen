@@ -434,6 +434,14 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
       }
     } else {
       histStall.push(s.psi_mem_full_stall_ms_s || 0); if (histStall.length > 60) histStall.shift();
+      setText("dna-kpi", "-- ms");
+      setText("dna-sub", "cause: waiting for samples");
+      setText("blackbox-age", "--");
+      setText("blackbox-kpi", "-- ms peak");
+      setText("blackbox-sub", "waiting for samples");
+      setText("experiment-status", "none");
+      setText("experiment-kpi", "no action yet");
+      setText("experiment-sub", "syszen acts only on a distinct background scope");
       renderDna(null, 0, 0);
       drawChart("chart-stalls", [{ color: "#38bdf8", data: histStall }], 0);
     }

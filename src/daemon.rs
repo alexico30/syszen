@@ -1,4 +1,3 @@
-use crate::clean::{clean_dir_max_bytes, clean_user_tmp_top};
 use crate::config::Config;
 use crate::metrics::{collect_metrics, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
@@ -266,25 +265,6 @@ fn notify_issues(
     }
 }
 
-fn run_clean(dry_run: bool) {
-    let tmp = clean_user_tmp_top(current_uid(), 86_400, dry_run);
-    eprintln!(
-        "syszen: clean /tmp top: {} files, {} bytes, {} errors (dry_run={dry_run})",
-        tmp.files_removed, tmp.bytes_freed, tmp.errors
-    );
-    if let Ok(home) = std::env::var("HOME") {
-        let thumbs = PathBuf::from(home).join(".cache/thumbnails");
-        match clean_dir_max_bytes(&thumbs, 128 * 1024 * 1024, 3 * 86_400, dry_run) {
-            Ok(s) => eprintln!(
-                "syszen: clean thumbnails: {} files, {} bytes, {} errors",
-                s.files_removed, s.bytes_freed, s.errors
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("syszen: clean thumbnails failed: {e}"),
-        }
-    }
-}
-
 #[derive(Default)]
 struct DaemonTelemetry {
     mangohud: MangoHudTailer,
@@ -493,20 +473,6 @@ fn io_event_min_interval_ms(poll_interval_ms: u64) -> u64 {
     (poll_interval_ms / 2).clamp(2_000, 10_000)
 }
 
-fn daemon_clean_due(
-    enable_janitor: bool,
-    defer_maintenance: bool,
-    force_doctor: bool,
-    now_ms: u64,
-    last_clean_ms: u64,
-    mode: Mode,
-) -> bool {
-    enable_janitor
-        && !defer_maintenance
-        && !matches!(mode, Mode::Gaming)
-        && (force_doctor || now_ms.saturating_sub(last_clean_ms) >= 30 * 60 * 1000)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn tick_once(
     policy: &mut PolicyEngine,
@@ -517,9 +483,7 @@ fn tick_once(
     children: &mut Vec<Child>,
     notify_last: &mut HashMap<&'static str, u64>,
     enable_notify: bool,
-    dry_run: bool,
     last_doctor_ms: &mut u64,
-    last_clean_ms: &mut u64,
     state_seq: &mut u64,
     last_state_write_ms: &mut u64,
     last_incident_ms: &mut u64,
@@ -718,22 +682,10 @@ fn tick_once(
         }
         notify_issues(&issues, mode, enable_notify, notify_last, children);
     }
-    if daemon_clean_due(
-        policy.janitor_enabled(),
-        defer_maintenance,
-        force_doctor,
-        now_ms,
-        *last_clean_ms,
-        mode,
-    ) {
-        *last_clean_ms = now_ms;
-        run_clean(dry_run);
-    }
     mode
 }
 
 pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
-    let mut dry_run = cfg.dry_run;
     let mut enable_notify = cfg.enable_notify;
     let _lock = match acquire_flock(&lock_path()) {
         Ok(f) => f,
@@ -826,7 +778,6 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut prev_full: Option<(u64, u64)> = None;
     let mut prev_mode: Option<Mode> = None;
     let mut last_doctor_ms = 0u64;
-    let mut last_clean_ms = 0u64;
     let mut state_seq = 0u64;
     let mut last_state_write_ms = 0u64;
     let mut last_incident_ms = 0u64;
@@ -846,9 +797,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         &mut children,
         &mut notify_last,
         enable_notify,
-        dry_run,
         &mut last_doctor_ms,
-        &mut last_clean_ms,
         &mut state_seq,
         &mut last_state_write_ms,
         &mut last_incident_ms,
@@ -861,6 +810,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         cur_interval,
     );
     policy.set_overhead_poll_floor_ms(telemetry.overhead.poll_floor_ms());
+    policy.set_maintenance_deferred(telemetry.overhead.level >= 2);
     cur_interval = policy.poll_interval_ms().max(50);
     let _ = timer.set_interval_ms(cur_interval);
     next_expected_tick_ms = now_monotonic_ms().saturating_add(cur_interval);
@@ -898,7 +848,6 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                         match sig {
                             SIGHUP => match Config::load_strict() {
                                 Ok((new_cfg, _)) => {
-                                    dry_run = new_cfg.dry_run;
                                     enable_notify = new_cfg.enable_notify;
                                     policy.update_config(new_cfg);
                                     urgent_tick = true;
@@ -921,6 +870,11 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     timer_tick = true;
                 }
                 3..=5 => {
+                    if (ev.events & (EPOLLERR | EPOLLHUP)) != 0 && (ev.events & EPOLLPRI) == 0 {
+                        // Drop errored PSI triggers so epoll cannot spin on dead fds.
+                        psi_files.retain(|(t, _)| *t != ev.data);
+                        continue;
+                    }
                     if let Some((_, f)) = psi_files.iter().find(|(t, _)| *t == ev.data) {
                         let mut buf = [0u8; 64];
                         let _ = (&*f).read(&mut buf);
@@ -980,9 +934,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 &mut children,
                 &mut notify_last,
                 enable_notify,
-                dry_run,
                 &mut last_doctor_ms,
-                &mut last_clean_ms,
                 &mut state_seq,
                 &mut last_state_write_ms,
                 &mut last_incident_ms,
@@ -995,6 +947,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 cur_interval,
             );
             policy.set_overhead_poll_floor_ms(telemetry.overhead.poll_floor_ms());
+            policy.set_maintenance_deferred(telemetry.overhead.level >= 2);
             last_tick_ms = now_monotonic_ms();
             let interval = policy.poll_interval_ms().max(50);
             if interval != cur_interval {
@@ -1072,36 +1025,15 @@ mod tests {
     }
 
     #[test]
-    fn daemon_clean_respects_janitor_and_gaming() {
-        assert!(!daemon_clean_due(
-            false,
-            false,
-            true,
-            1_000,
-            0,
-            Mode::Desktop
-        ));
-        assert!(daemon_clean_due(true, false, true, 1_000, 0, Mode::Desktop));
-        assert!(!daemon_clean_due(true, false, true, 1_000, 0, Mode::Gaming));
-        assert!(!daemon_clean_due(true, true, true, 1_000, 0, Mode::Desktop));
-        assert!(!daemon_clean_due(
-            true,
-            false,
-            false,
-            1_799_999,
-            0,
-            Mode::Desktop
-        ));
-        assert!(daemon_clean_due(
-            true,
-            false,
-            false,
-            1_800_000,
-            0,
-            Mode::Desktop
-        ));
-        let budget = OverheadBudget::default();
+    fn overhead_budget_intervals_match_levels() {
+        let mut budget = OverheadBudget::default();
         assert_eq!(budget.aux_interval_ms(), 200);
         assert_eq!(budget.policy_interval_ms(), 5_000);
+        assert_eq!(budget.poll_floor_ms(), 0);
+        budget.level = 2;
+        assert_eq!(budget.aux_interval_ms(), 10_000);
+        assert_eq!(budget.policy_interval_ms(), 10_000);
+        budget.level = 4;
+        assert_eq!(budget.poll_floor_ms(), 5_000);
     }
 }
