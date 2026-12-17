@@ -190,6 +190,12 @@ pub struct StatRaw {
 }
 
 impl StatRaw {
+    pub fn dev(&self) -> u64 {
+        u64::from_ne_bytes(self.bytes[0..8].try_into().unwrap())
+    }
+    pub fn ino(&self) -> u64 {
+        u64::from_ne_bytes(self.bytes[8..16].try_into().unwrap())
+    }
     pub fn mode(&self) -> u32 {
         u32::from_ne_bytes(self.bytes[24..28].try_into().unwrap())
     }
@@ -201,6 +207,9 @@ impl StatRaw {
     }
     pub fn mtime_sec(&self) -> i64 {
         i64::from_ne_bytes(self.bytes[88..96].try_into().unwrap())
+    }
+    pub fn mtime_nsec(&self) -> i64 {
+        i64::from_ne_bytes(self.bytes[96..104].try_into().unwrap())
     }
     pub fn is_reg(&self) -> bool {
         (self.mode() & S_IFMT) == S_IFREG
@@ -327,10 +336,25 @@ pub fn fadvise_willneed_path(path: &Path, max_bytes: u64) -> u64 {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
         return 0;
     }
-    let len = meta.len().min(max_bytes);
-    let Ok(file) = std::fs::File::open(path) else {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .open(path)
+    else {
         return 0;
     };
+    let Ok(opened) = file.metadata() else {
+        return 0;
+    };
+    if !opened.is_file()
+        || opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+        || opened.len() == 0
+    {
+        return 0;
+    }
+    let len = opened.len().min(max_bytes);
     let rc = unsafe { posix_fadvise(file.as_raw_fd(), 0, len as i64, 3) };
     if rc == 0 {
         len

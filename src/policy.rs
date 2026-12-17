@@ -3,7 +3,8 @@ use crate::cgroup::{
     ScopeRole,
 };
 use crate::clean::{
-    clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem, CleanStats,
+    clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted, clean_user_tmp_top_budgeted,
+    same_filesystem, CleanBudget, CleanStats, DEFAULT_CLEAN_DELETES, DEFAULT_CLEAN_ENTRIES,
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
@@ -65,6 +66,14 @@ fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_m
         Some(due_ms) => now_ms >= due_ms,
         None => last_clean_ms.is_some_and(|last| now_ms.saturating_sub(last) >= CLEAN_MS),
     }
+}
+
+fn janitor_continuation_at(stats: CleanStats, now_ms: u64) -> Option<u64> {
+    // Continue a truncated pass soon only when it made progress; a tree
+    // that is merely too deep or has nothing old must not be rescanned
+    // every minute.
+    (stats.truncated && stats.files_removed.saturating_add(stats.dirs_removed) > 0)
+        .then_some(now_ms.saturating_add(60_000))
 }
 
 fn disk_io_totals(metrics: &SystemMetrics) -> (u64, u64) {
@@ -3367,7 +3376,8 @@ impl PolicyEngine {
         if janitor_run_due(self.pending_clean_at_ms, self.last_clean_ms, now_ms) {
             self.pending_clean_at_ms = None;
             self.last_clean_ms = Some(now_ms);
-            let _ = self.clean_all();
+            let stats = self.clean_all();
+            self.pending_clean_at_ms = janitor_continuation_at(stats, now_ms);
         }
     }
 
@@ -3381,18 +3391,26 @@ impl PolicyEngine {
             .cfg
             .effective_clean_max_age_days()
             .saturating_mul(86_400);
-        stats.absorb(clean_user_tmp_top(
+        let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+        let mut slice = budget.slice(50_000, 10_000);
+        stats.absorb(clean_user_tmp_top_budgeted(
             current_uid(),
             max_age_sec.max(3 * 86_400),
             dry_run,
+            &mut slice,
         ));
+        budget.merge_slice(slice);
         let Some(home) = home_dir() else {
             return stats;
         };
         let thumbnails = home.join(".cache").join("thumbnails");
-        if let Ok(s) = clean_dir_max_bytes(&thumbnails, 128 * MIB, 3 * 86_400, dry_run) {
+        let mut slice = budget.slice(50_000, 10_000);
+        if let Ok(s) =
+            clean_dir_max_bytes_budgeted(&thumbnails, 128 * MIB, 3 * 86_400, dry_run, &mut slice)
+        {
             stats.absorb(s);
         }
+        budget.merge_slice(slice);
         for relative in [
             ".cache/yay",
             ".cache/paru",
@@ -3401,51 +3419,75 @@ impl PolicyEngine {
             ".config/Discord/logs",
             ".var/app/com.discordapp.Discord/config/discord/logs",
         ] {
-            if let Ok(s) = clean_dir_safe(&home.join(relative), max_age_sec, dry_run) {
+            let mut slice = budget.slice(50_000, 10_000);
+            if let Ok(s) =
+                clean_dir_safe_budgeted(&home.join(relative), max_age_sec, dry_run, &mut slice)
+            {
                 stats.absorb(s);
             }
+            budget.merge_slice(slice);
         }
+        let mut slice = budget.slice(50_000, 10_000);
         stats.absorb(clean_crashpad_dirs(
             &home,
             max_age_sec.min(3 * 86_400),
             dry_run,
+            &mut slice,
         ));
+        budget.merge_slice(slice);
 
         let home_str = home.to_string_lossy();
         let home_free = disk_free_bytes(&home_str)
             .map(|(_, a)| a)
             .unwrap_or(u64::MAX);
         if home_free < 4 * GIB {
+            let mut named_budget = budget.slice(100_000, 20_000);
             stats.absorb(clean_named_caches(
                 &home.join(".config"),
                 0,
                 max_age_sec,
                 dry_run,
+                &mut named_budget,
             ));
             stats.absorb(clean_named_caches(
                 &home.join(".cache"),
                 0,
                 max_age_sec,
                 dry_run,
+                &mut named_budget,
             ));
             stats.absorb(clean_named_caches(
                 &home.join(".var/app"),
                 0,
                 max_age_sec,
                 dry_run,
+                &mut named_budget,
             ));
+            budget.merge_slice(named_budget);
         }
         let root = Path::new("/");
         let root_free = disk_free_bytes("/").map(|(_, a)| a).unwrap_or(u64::MAX);
         if root_free < 4 * GIB || (same_filesystem(root, &home) && home_free < 4 * GIB) {
-            if let Ok(s) = clean_dir_safe(Path::new("/tmp/helium-cache"), max_age_sec, dry_run) {
+            let mut slice = budget.slice(50_000, 10_000);
+            if let Ok(s) = clean_dir_safe_budgeted(
+                Path::new("/tmp/helium-cache"),
+                max_age_sec,
+                dry_run,
+                &mut slice,
+            ) {
                 stats.absorb(s);
             }
+            budget.merge_slice(slice);
         }
-        if stats.files_removed > 0 || stats.dirs_removed > 0 || stats.errors > 0 {
+        if stats.files_removed > 0 || stats.dirs_removed > 0 || stats.errors > 0 || stats.truncated
+        {
             eprintln!(
-                "syszen janitor: {} files, {} dirs, {} bytes, {} errors (dry_run={dry_run})",
-                stats.files_removed, stats.dirs_removed, stats.bytes_freed, stats.errors
+                "syszen janitor: {} files, {} dirs, {} bytes, {} errors, truncated={} (dry_run={dry_run})",
+                stats.files_removed,
+                stats.dirs_removed,
+                stats.bytes_freed,
+                stats.errors,
+                stats.truncated
             );
             if !dry_run {
                 self.last_action = Some(LastActionSnapshot {
@@ -3453,7 +3495,7 @@ impl PolicyEngine {
                     kind: "janitor".to_string(),
                     target: "caches".to_string(),
                     bytes: stats.bytes_freed,
-                    result: if stats.errors == 0 {
+                    result: if stats.errors == 0 && !stats.truncated {
                         "ok".to_string()
                     } else {
                         "partial".to_string()
@@ -3786,86 +3828,143 @@ fn ready_room_budget_bytes(avail_mb: u64, pageout_mb: u64, pregame_mb: u64) -> u
     }
 }
 
-fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
-    let Some(home) = home_dir() else {
-        return 0;
-    };
-    let mut warmed = 0u64;
+fn collect_shader_candidates(
+    home: &Path,
+    scan_limit: usize,
+    candidate_limit: usize,
+) -> Vec<(Option<std::time::SystemTime>, PathBuf)> {
+    let mut scanned = 0usize;
+    let mut candidates = Vec::new();
     for rel in [
         ".cache/mesa_shader_cache",
         ".cache/mesa_shader_cache_sf",
         ".cache/radv_builtin_shaders",
         ".cache/nvidia/GLCache",
     ] {
+        if scanned >= scan_limit || candidates.len() >= candidate_limit {
+            break;
+        }
         let dir = home.join(rel);
-        if !dir.is_dir() || budget_bytes == 0 {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        // Bounded scan, newest first: recent shaders are the ones a game
-        // is about to need; descend 1 shard dir level for Mesa's 00..ff buckets.
-        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
-        for entry in rd.flatten().take(512) {
+        // One global scan/candidate budget across all roots; descend one
+        // shard level for Mesa's 00..ff buckets, newest first afterwards.
+        let mut root_candidates = 0usize;
+        'entries: for entry in rd {
+            if scanned >= scan_limit
+                || candidates.len() >= candidate_limit
+                || root_candidates >= 256
+            {
+                break;
+            }
+            scanned += 1;
+            let Ok(entry) = entry else { continue };
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_file() {
                 let modified = entry.metadata().and_then(|m| m.modified()).ok();
                 candidates.push((modified, entry.path()));
-            } else if ft.is_dir() && candidates.len() < 512 {
-                if let Ok(sub) = fs::read_dir(entry.path()) {
-                    for sub_entry in sub.flatten().take(32) {
-                        if sub_entry.file_type().is_ok_and(|k| k.is_file()) {
-                            let modified = sub_entry.metadata().and_then(|m| m.modified()).ok();
-                            candidates.push((modified, sub_entry.path()));
-                            if candidates.len() >= 512 {
-                                break;
-                            }
-                        }
+                root_candidates += 1;
+            } else if ft.is_dir() {
+                let Ok(sub) = fs::read_dir(entry.path()) else {
+                    continue;
+                };
+                for sub_entry in sub {
+                    if scanned >= scan_limit
+                        || candidates.len() >= candidate_limit
+                        || root_candidates >= 256
+                    {
+                        break 'entries;
+                    }
+                    scanned += 1;
+                    let Ok(sub_entry) = sub_entry else { continue };
+                    if sub_entry.file_type().is_ok_and(|k| k.is_file()) {
+                        let modified = sub_entry.metadata().and_then(|m| m.modified()).ok();
+                        candidates.push((modified, sub_entry.path()));
+                        root_candidates += 1;
                     }
                 }
             }
-            if candidates.len() >= 512 {
-                break;
-            }
         }
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-        for (_, p) in candidates.into_iter().take(48) {
-            if budget_bytes == 0 {
-                break;
-            }
-            let got = fadvise_willneed_path(&p, budget_bytes.min(8 * MIB));
-            warmed = warmed.saturating_add(got);
-            budget_bytes = budget_bytes.saturating_sub(got);
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    candidates
+}
+
+fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
+    let Some(home) = home_dir() else {
+        return 0;
+    };
+    let mut warmed = 0u64;
+    for (_, p) in collect_shader_candidates(&home, 4_096, 512)
+        .into_iter()
+        .take(64)
+    {
+        if budget_bytes == 0 {
+            break;
         }
+        let got = fadvise_willneed_path(&p, budget_bytes.min(8 * MIB));
+        warmed = warmed.saturating_add(got);
+        budget_bytes = budget_bytes.saturating_sub(got);
     }
     warmed
 }
 
-fn clean_crashpad_dirs(home: &Path, max_age_sec: u64, dry_run: bool) -> CleanStats {
+fn clean_crashpad_dirs(
+    home: &Path,
+    max_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> CleanStats {
     let mut stats = CleanStats::default();
     let config = home.join(".config");
     let Ok(entries) = fs::read_dir(config) else {
         return stats;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        if !budget.take_scan_entry() {
+            stats.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         for leaf in ["reports", "completed"] {
             let crashpad = path.join("Crashpad").join(leaf);
-            if crashpad.is_dir() {
-                if let Ok(s) = clean_dir_safe(&crashpad, max_age_sec, dry_run) {
-                    stats.absorb(s);
-                }
+            let Ok(meta) = fs::symlink_metadata(&crashpad) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
             }
+            let mut slice = budget.slice(25_000, 5_000);
+            if let Ok(s) = clean_dir_safe_budgeted(&crashpad, max_age_sec, dry_run, &mut slice) {
+                stats.absorb(s);
+            }
+            budget.merge_slice(slice);
         }
     }
     stats
 }
 
-fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool) -> CleanStats {
+fn clean_named_caches(
+    dir: &Path,
+    depth: usize,
+    max_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> CleanStats {
     let mut stats = CleanStats::default();
     const CACHE_NAMES: [&str; 6] = [
         "Cache",
@@ -3876,12 +3975,19 @@ fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool)
         "GPUPersistentCache",
     ];
     if depth > 4 {
+        stats.truncated = true;
+        budget.mark_truncated();
         return stats;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return stats;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        if !budget.take_scan_entry() {
+            stats.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -3891,11 +3997,19 @@ fn clean_named_caches(dir: &Path, depth: usize, max_age_sec: u64, dry_run: bool)
         }
         let name = entry.file_name();
         if CACHE_NAMES.iter().any(|cache| name == *cache) {
-            if let Ok(s) = clean_dir_safe(&path, max_age_sec, dry_run) {
+            let mut slice = budget.slice(25_000, 5_000);
+            if let Ok(s) = clean_dir_safe_budgeted(&path, max_age_sec, dry_run, &mut slice) {
                 stats.absorb(s);
             }
+            budget.merge_slice(slice);
         } else {
-            stats.absorb(clean_named_caches(&path, depth + 1, max_age_sec, dry_run));
+            stats.absorb(clean_named_caches(
+                &path,
+                depth + 1,
+                max_age_sec,
+                dry_run,
+                budget,
+            ));
         }
     }
     stats
@@ -5301,6 +5415,54 @@ mod tests {
         assert!(!janitor_run_due(None, Some(0), CLEAN_MS - 1));
         assert!(janitor_run_due(None, Some(0), CLEAN_MS));
         assert!(!janitor_run_due(None, None, CLEAN_MS));
+        assert_eq!(
+            janitor_continuation_at(
+                CleanStats {
+                    files_removed: 1,
+                    truncated: true,
+                    ..CleanStats::default()
+                },
+                1_000
+            ),
+            Some(61_000)
+        );
+        assert_eq!(
+            janitor_continuation_at(
+                CleanStats {
+                    truncated: true,
+                    ..CleanStats::default()
+                },
+                1_000
+            ),
+            None
+        );
+        assert_eq!(
+            janitor_continuation_at(
+                CleanStats {
+                    files_removed: 1,
+                    ..CleanStats::default()
+                },
+                1_000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ready_room_scan_is_globally_bounded_and_skips_symlink_roots() {
+        let home =
+            std::env::temp_dir().join(format!("syszen-ready-room-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mesa = home.join(".cache/mesa_shader_cache");
+        assert!(fs::create_dir_all(mesa.join("00")).is_ok());
+        assert!(fs::create_dir_all(home.join(".cache/nvidia")).is_ok());
+        assert!(fs::write(mesa.join("top.bin"), b"top").is_ok());
+        assert!(fs::write(mesa.join("00/shader.bin"), b"shader").is_ok());
+        assert!(std::os::unix::fs::symlink(&mesa, home.join(".cache/nvidia/GLCache")).is_ok());
+        let candidates = collect_shader_candidates(&home, 4_096, 512);
+        assert_eq!(candidates.len(), 2);
+        assert!(collect_shader_candidates(&home, 1, 512).len() <= 1);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
