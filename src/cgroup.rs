@@ -1291,8 +1291,9 @@ impl CgroupManager {
     }
 
     fn ensure_saved(&mut self, dir: &Path) -> &SavedScope {
-        if !self.saved.contains_key(dir) {
-            let saved = SavedScope {
+        self.saved
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| SavedScope {
                 cpu_weight: read_trim(dir, "cpu.weight"),
                 io_weight: read_trim(dir, "io.weight"),
                 cpu_idle: read_trim(dir, "cpu.idle"),
@@ -1309,10 +1310,7 @@ impl CgroupManager {
                 base: Default::default(),
                 overlay: Default::default(),
                 io_devices: HashMap::new(),
-            };
-            self.saved.insert(dir.to_path_buf(), saved);
-        }
-        self.saved.get(dir).expect("saved scope was inserted")
+            })
     }
 }
 

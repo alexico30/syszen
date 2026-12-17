@@ -257,6 +257,7 @@ impl HwBoostGuard {
     }
 
     fn apply(&mut self, req: &HelperRequest, uid: u32) -> io::Result<()> {
+        let previous_owner = self.active_owner_uid;
         self.active_owner_uid = Some(uid);
         self.last_heartbeat = Instant::now();
 
@@ -330,10 +331,39 @@ impl HwBoostGuard {
         }
 
         drop(note);
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        self.finish_apply(previous_owner, first_error)
+    }
+
+    fn has_applied_state(&self) -> bool {
+        self.dma_latency_fd.is_some()
+            || self.written_watermark.is_some()
+            || self.written_thp_defrag.is_some()
+            || self
+                .saved_epp
+                .iter()
+                .any(|(_, _, written)| written.is_some())
+            || self
+                .saved_gpu
+                .iter()
+                .any(|(_, _, _, level, profile)| level.is_some() || profile.is_some())
+    }
+
+    fn finish_apply(
+        &mut self,
+        previous_owner: Option<u32>,
+        first_error: Option<io::Error>,
+    ) -> io::Result<()> {
+        if let Some(error) = first_error {
+            // A first apply that changed nothing must not lock other users
+            // out until the heartbeat timeout. Partial success, or an
+            // error while refreshing an existing boost, keeps ownership so
+            // the applied values still have exactly one restorer.
+            if previous_owner.is_none() && !self.has_applied_state() {
+                self.restore();
+            }
+            return Err(error);
         }
+        Ok(())
     }
 
     fn restore(&mut self) {
@@ -846,5 +876,33 @@ mod tests {
             Instant::now() - HEARTBEAT_TIMEOUT - std::time::Duration::from_secs(1);
         guard.check_heartbeat_timeout();
         assert_eq!(guard.active_owner_uid, None);
+    }
+
+    #[test]
+    fn failed_first_apply_releases_ownership_only_without_changes() {
+        let mut guard = HwBoostGuard::new();
+        guard.active_owner_uid = Some(1000);
+        assert!(guard
+            .finish_apply(None, Some(io::Error::other("nothing applied")))
+            .is_err());
+        assert_eq!(guard.active_owner_uid, None);
+
+        guard.active_owner_uid = Some(1000);
+        guard.saved_epp.push((
+            PathBuf::from("/nonexistent/syszen-epp"),
+            "balance_power".to_string(),
+            Some("performance".to_string()),
+        ));
+        assert!(guard
+            .finish_apply(None, Some(io::Error::other("partial")))
+            .is_err());
+        assert_eq!(guard.active_owner_uid, Some(1000));
+
+        let mut existing = HwBoostGuard::new();
+        existing.active_owner_uid = Some(1000);
+        assert!(existing
+            .finish_apply(Some(1000), Some(io::Error::other("refresh")))
+            .is_err());
+        assert_eq!(existing.active_owner_uid, Some(1000));
     }
 }
