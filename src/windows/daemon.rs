@@ -271,7 +271,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let mut mode_changed = false;
         if game_active != gaming_mode {
             mode_changed = true;
-            stutter.cancel_pending_verify();
+            stutter.cancel_pending_verify(now_ms);
             gaming_mode = game_active;
             mode_since_ms = now_ms;
             if gaming_mode {
