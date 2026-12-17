@@ -1,4 +1,7 @@
-use crate::cgroup::{CgroupManager, ClampSource, IoLimits, ScopeCounters, ScopeRole};
+use crate::cgroup::{
+    default_journal_dir, read_boot_id, CgroupManager, ClampSource, IoLimits, ScopeCounters,
+    ScopeRole,
+};
 use crate::clean::{
     clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem, CleanStats,
 };
@@ -720,6 +723,15 @@ impl PolicyEngine {
         }
     }
 
+    pub fn configure_cgroup_journal(&mut self) -> io::Result<usize> {
+        self.cgroup_mgr.configure_journal(
+            default_journal_dir(),
+            read_boot_id(),
+            current_uid(),
+            !self.cfg.dry_run,
+        )
+    }
+
     pub fn update_config(&mut self, cfg: Config) {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
@@ -738,11 +750,31 @@ impl PolicyEngine {
         if self.cfg.dry_run && !was_dry_run {
             self.stutter.bump_epoch(now_monotonic_ms());
             self.cgroup_mgr.restore_all();
+            self.cgroup_mgr.deactivate_journal();
             self.active_roles.clear();
             self.deferrable_scopes.clear();
             self.reset_io_governor();
             self.scope_counters.clear();
             self.stutter_clamp_expiry.clear();
+        } else if !self.cfg.dry_run && was_dry_run {
+            if let Err(error) = self.cgroup_mgr.activate_journal() {
+                eprintln!("syszen: cgroup journal recovery: {error}");
+            }
+            if !freeze_enabled {
+                self.cgroup_mgr.clear_source(ClampSource::Freeze);
+                if self.cgroup_mgr.has_source_overlay(ClampSource::Freeze) {
+                    self.pending_freeze_clear = Some(RetryState {
+                        next_ms: now_monotonic_ms().saturating_add(retry_delay_ms(1)),
+                        attempts: 1,
+                    });
+                } else {
+                    self.pending_freeze_clear = None;
+                    self.io_frozen_scopes.clear();
+                }
+                self.io_governor_tier = self.io_governor_tier.min(2);
+            } else {
+                self.pending_freeze_clear = None;
+            }
         } else if !freeze_enabled && !self.cfg.dry_run {
             self.cgroup_mgr.clear_source(ClampSource::Freeze);
             if self.cgroup_mgr.has_source_overlay(ClampSource::Freeze) {
@@ -3740,9 +3772,7 @@ fn due(last: Option<u64>, now_ms: u64, interval_ms: u64) -> bool {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    crate::clean::validated_home_dir(std::env::var_os("HOME"))
 }
 
 fn ready_room_budget_bytes(avail_mb: u64, pageout_mb: u64, pregame_mb: u64) -> u64 {

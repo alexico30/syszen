@@ -2,8 +2,9 @@
 // Только std и syszen; все ошибки обрабатываются без паник.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use syszen::proto::{
 use syszen::sys::{
     open_raw_fd, owned_fd_write_i32, peer_cred, process_madvise_slices, seqpacket_accept,
     seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd, Epoll, EpollEvent, SignalFd, EPOLLERR,
-    EPOLLHUP, EPOLLIN, MADV_COLD, MADV_PAGEOUT, O_CLOEXEC, O_RDWR, SIGINT, SIGTERM,
+    EPOLLHUP, EPOLLIN, MADV_COLD, MADV_PAGEOUT, O_CLOEXEC, O_NOFOLLOW, O_RDWR, SIGINT, SIGTERM,
 };
 
 const TOKEN_LISTEN: u64 = 1;
@@ -34,6 +35,11 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 const WATERMARK_PATH: &str = "/proc/sys/vm/watermark_scale_factor";
 const THP_DEFRAG_PATH: &str = "/sys/kernel/mm/transparent_hugepage/defrag";
 const DMA_LATENCY_PATH: &str = "/dev/cpu_dma_latency";
+const HW_STATE_PATH: &str = "/var/lib/syszen/hw-state";
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+const MAX_JOURNAL_BYTES: usize = 16 * 1024;
+const MAX_JOURNAL_LINES: usize = 96;
+const MAX_WRITTEN_VALUES: usize = 8;
 const ZRAM_MM_STAT: &str = "/sys/block/zram0/mm_stat";
 const ZRAM_COMPACT: &str = "/sys/block/zram0/compact";
 const ZRAM_IDLE: &str = "/sys/block/zram0/idle";
@@ -50,13 +56,21 @@ fn read_trim(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
+fn read_trim_state(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn write_value(path: &Path, value: &str) -> io::Result<()> {
     fs::write(path, format!("{value}\n"))
 }
 
-fn epp_paths() -> Vec<PathBuf> {
+fn epp_paths_in(root: &Path, prefix: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
+    let Ok(entries) = fs::read_dir(root) else {
         return paths;
     };
     for entry in entries.flatten() {
@@ -70,18 +84,23 @@ fn epp_paths() -> Vec<PathBuf> {
         if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let path = entry.path().join("energy_performance_preference");
-        if path.exists() {
+        // Canonical paths survive cpufreq policy renumbering within a boot
+        // and give the crash journal a stable device identity.
+        let Ok(path) = fs::canonicalize(entry.path().join("energy_performance_preference")) else {
+            continue;
+        };
+        if path.starts_with(prefix) {
             paths.push(path);
         }
     }
     paths.sort();
+    paths.dedup();
     paths
 }
 
-fn amd_gpu_devices() -> Vec<PathBuf> {
+fn amd_gpu_devices_in(root: &Path, prefix: &Path) -> Vec<PathBuf> {
     let mut devices = Vec::new();
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+    let Ok(entries) = fs::read_dir(root) else {
         return devices;
     };
     for entry in entries.flatten() {
@@ -95,7 +114,14 @@ fn amd_gpu_devices() -> Vec<PathBuf> {
         if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let device = entry.path().join("device");
+        // cardN can be renumbered; the canonical PCI device path cannot
+        // move to another GPU within the same boot.
+        let Ok(device) = fs::canonicalize(entry.path().join("device")) else {
+            continue;
+        };
+        if !device.starts_with(prefix) {
+            continue;
+        }
         if read_trim(&device.join("vendor")).as_deref() != Some("0x1002") {
             continue;
         }
@@ -108,6 +134,7 @@ fn amd_gpu_devices() -> Vec<PathBuf> {
         devices.push(device);
     }
     devices.sort();
+    devices.dedup();
     devices
 }
 
@@ -159,19 +186,376 @@ fn pidfd_matches_pid(pidfd: i32, expected_pid: i32) -> bool {
     parse_fdinfo_pid(&info) == Some(expected_pid)
 }
 
-fn should_restore(current: Option<&str>, written: Option<&str>) -> bool {
-    matches!((current, written), (Some(current), Some(written)) if current == written)
+#[cfg(test)]
+fn should_restore(current: Option<&str>, written: &[String]) -> bool {
+    matches!(current, Some(current) if written.iter().any(|value| value == current))
 }
 
-type SavedGpu = (PathBuf, String, String, Option<String>, Option<String>);
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn valid_boot_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn valid_bdf(value: &str) -> bool {
+    value.len() == 12
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b':',
+            10 => byte == b'.',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn valid_journal_path(path: &Path, prefix: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    text.len() <= 200
+        && path.is_absolute()
+        && path.starts_with(prefix)
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b':' | b'-')
+        })
+        && text
+            .split('/')
+            .skip(1)
+            .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+fn parse_written_list(text: &str, valid: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    if text == "-" {
+        return Some(Vec::new());
+    }
+    let mut values = Vec::new();
+    for value in text.split(',') {
+        if values.len() >= MAX_WRITTEN_VALUES
+            || !valid_token(value)
+            || !valid(value)
+            || values.iter().any(|existing: &String| existing == value)
+        {
+            return None;
+        }
+        values.push(value.to_owned());
+    }
+    (!values.is_empty()).then_some(values)
+}
+
+fn format_written_list(values: &[String]) -> String {
+    if values.is_empty() {
+        "-".to_owned()
+    } else {
+        values.join(",")
+    }
+}
+
+fn add_written(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|existing| existing == value) {
+        values.push(value.to_owned());
+        if values.len() > MAX_WRITTEN_VALUES {
+            values.remove(0);
+        }
+    }
+}
+
+fn remove_written(values: &mut Vec<String>, value: &str) {
+    values.retain(|existing| existing != value);
+}
+
+type SavedEpp = (PathBuf, String, Vec<String>);
+type SavedGpu = (PathBuf, String, String, Vec<String>, Vec<String>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct HwJournal {
+    boot_id: String,
+    owner: u32,
+    epp: Vec<SavedEpp>,
+    gpu: Vec<SavedGpu>,
+    watermark: Option<(String, Vec<String>)>,
+    thp: Option<(String, Vec<String>)>,
+}
+
+fn serialize_journal(journal: &HwJournal) -> String {
+    let mut text = format!(
+        "syszen-hw 1\nboot {}\nowner {}\n",
+        journal.boot_id, journal.owner
+    );
+    let mut epp: Vec<&SavedEpp> = journal.epp.iter().collect();
+    epp.sort_by(|left, right| left.0.cmp(&right.0));
+    for (path, original, written) in epp {
+        text.push_str(&format!(
+            "epp {original} {} {}\n",
+            format_written_list(written),
+            path.display()
+        ));
+    }
+    let mut gpu: Vec<&SavedGpu> = journal.gpu.iter().collect();
+    gpu.sort_by(|left, right| left.0.cmp(&right.0));
+    for (device, level, profile, written_level, written_profile) in gpu {
+        text.push_str(&format!(
+            "gpu {level} {} {profile} {} {}\n",
+            format_written_list(written_level),
+            format_written_list(written_profile),
+            device.display()
+        ));
+    }
+    if let Some((original, written)) = &journal.watermark {
+        text.push_str(&format!("wm {original} {}\n", format_written_list(written)));
+    }
+    if let Some((original, written)) = &journal.thp {
+        text.push_str(&format!(
+            "thp {original} {}\n",
+            format_written_list(written)
+        ));
+    }
+    text
+}
+
+fn parse_journal(text: &str, epp_prefix: &Path, gpu_prefix: &Path) -> Option<HwJournal> {
+    if text.len() > MAX_JOURNAL_BYTES || text.contains(['\r', '\0']) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 3
+        || lines.len() > MAX_JOURNAL_LINES
+        || lines
+            .iter()
+            .any(|line| line.is_empty() || line.len() > 256 || line.trim() != *line)
+    {
+        return None;
+    }
+    if lines[0] != "syszen-hw 1" {
+        return None;
+    }
+    let boot: Vec<&str> = lines[1].split(' ').collect();
+    if boot.len() != 2 || boot[0] != "boot" || !valid_boot_id(boot[1]) {
+        return None;
+    }
+    let owner: Vec<&str> = lines[2].split(' ').collect();
+    if owner.len() != 2
+        || owner[0] != "owner"
+        || owner[1].is_empty()
+        || owner[1].len() > 10
+        || !owner[1].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut journal = HwJournal {
+        boot_id: boot[1].to_owned(),
+        owner: owner[1].parse().ok()?,
+        epp: Vec::new(),
+        gpu: Vec::new(),
+        watermark: None,
+        thp: None,
+    };
+    let mut last_rank = 0usize;
+    for line in &lines[3..] {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.iter().any(|field| field.is_empty()) {
+            return None;
+        }
+        let rank = match fields[0] {
+            "epp" => 0,
+            "gpu" => 1,
+            "wm" => 2,
+            "thp" => 3,
+            _ => return None,
+        };
+        if rank < last_rank {
+            return None;
+        }
+        last_rank = rank;
+        match fields[0] {
+            "epp" => {
+                if fields.len() != 4 || journal.epp.len() >= 64 || !valid_token(fields[1]) {
+                    return None;
+                }
+                let written = parse_written_list(fields[2], |value| value == "performance")?;
+                if written.is_empty() {
+                    return None;
+                }
+                let path = PathBuf::from(fields[3]);
+                if !valid_journal_path(&path, epp_prefix)
+                    || path.file_name().and_then(|name| name.to_str())
+                        != Some("energy_performance_preference")
+                    || journal.epp.iter().any(|(existing, _, _)| existing == &path)
+                {
+                    return None;
+                }
+                journal.epp.push((path, fields[1].to_owned(), written));
+            }
+            "gpu" => {
+                if fields.len() != 6
+                    || journal.gpu.len() >= 8
+                    || !valid_token(fields[1])
+                    || fields[3]
+                        .parse::<u8>()
+                        .map(|value| value.to_string())
+                        .ok()
+                        .as_deref()
+                        != Some(fields[3])
+                {
+                    return None;
+                }
+                let written_level = parse_written_list(fields[2], |value| value == "manual")?;
+                let written_profile =
+                    parse_written_list(fields[4], |value| matches!(value, "0" | "1" | "4"))?;
+                if written_level.is_empty() && written_profile.is_empty() {
+                    return None;
+                }
+                let device = PathBuf::from(fields[5]);
+                if !valid_journal_path(&device, gpu_prefix)
+                    || !device
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(valid_bdf)
+                    || journal
+                        .gpu
+                        .iter()
+                        .any(|(existing, _, _, _, _)| existing == &device)
+                {
+                    return None;
+                }
+                journal.gpu.push((
+                    device,
+                    fields[1].to_owned(),
+                    fields[3].to_owned(),
+                    written_level,
+                    written_profile,
+                ));
+            }
+            "wm" => {
+                if fields.len() != 3 || journal.watermark.is_some() {
+                    return None;
+                }
+                let original = fields[1].parse::<u32>().ok()?;
+                if original > 10_000 || original.to_string() != fields[1] {
+                    return None;
+                }
+                let written = parse_written_list(fields[2], |value| {
+                    value.parse::<u32>().is_ok_and(|number| {
+                        (10..=200).contains(&number) && number.to_string() == value
+                    })
+                })?;
+                if written.is_empty() {
+                    return None;
+                }
+                journal.watermark = Some((fields[1].to_owned(), written));
+            }
+            "thp" => {
+                if fields.len() != 3 || journal.thp.is_some() || !valid_token(fields[1]) {
+                    return None;
+                }
+                let written = parse_written_list(fields[2], |value| value == "defer+madvise")?;
+                if written.is_empty() {
+                    return None;
+                }
+                journal.thp = Some((fields[1].to_owned(), written));
+            }
+            _ => return None,
+        }
+    }
+    Some(journal)
+}
+
+#[derive(Clone)]
+struct HwPaths {
+    journal: Option<PathBuf>,
+    journal_uid: u32,
+    boot_id: Option<String>,
+    cpufreq_root: PathBuf,
+    epp_prefix: PathBuf,
+    drm_root: PathBuf,
+    gpu_prefix: PathBuf,
+    watermark: PathBuf,
+    thp_defrag: PathBuf,
+    dma_latency: PathBuf,
+}
+
+impl HwPaths {
+    fn system() -> Self {
+        Self {
+            journal: Some(PathBuf::from(HW_STATE_PATH)),
+            journal_uid: 0,
+            boot_id: read_trim(Path::new(BOOT_ID_PATH)).filter(|value| valid_boot_id(value)),
+            cpufreq_root: PathBuf::from("/sys/devices/system/cpu/cpufreq"),
+            epp_prefix: PathBuf::from("/sys/devices/system/cpu"),
+            drm_root: PathBuf::from("/sys/class/drm"),
+            gpu_prefix: PathBuf::from("/sys/devices"),
+            watermark: PathBuf::from(WATERMARK_PATH),
+            thp_defrag: PathBuf::from(THP_DEFRAG_PATH),
+            dma_latency: PathBuf::from(DMA_LATENCY_PATH),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            journal: None,
+            journal_uid: 0,
+            boot_id: None,
+            cpufreq_root: PathBuf::new(),
+            epp_prefix: PathBuf::new(),
+            drm_root: PathBuf::new(),
+            gpu_prefix: PathBuf::new(),
+            watermark: PathBuf::new(),
+            thp_defrag: PathBuf::new(),
+            dma_latency: PathBuf::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn test(root: &Path, boot_id: &str) -> Self {
+        Self {
+            journal: Some(root.join("state/hw-state")),
+            journal_uid: fs::metadata(root)
+                .map(|metadata| metadata.uid())
+                .unwrap_or(0),
+            boot_id: Some(boot_id.to_owned()),
+            cpufreq_root: root.join("sys/devices/system/cpu/cpufreq"),
+            epp_prefix: root.join("sys/devices/system/cpu"),
+            drm_root: root.join("sys/class/drm"),
+            gpu_prefix: root.join("sys/devices"),
+            watermark: root.join("proc/sys/vm/watermark_scale_factor"),
+            thp_defrag: root.join("sys/kernel/mm/transparent_hugepage/defrag"),
+            dma_latency: root.join("dev/cpu_dma_latency"),
+        }
+    }
+}
+
+enum JournalLoad {
+    Missing,
+    Unusable,
+    Invalid,
+    Loaded(HwJournal, Vec<u8>),
+}
+
+struct WrittenSnapshot {
+    epp: Vec<Vec<String>>,
+    gpu: Vec<(Vec<String>, Vec<String>)>,
+    watermark: Vec<String>,
+    thp: Vec<String>,
+}
 
 struct HwBoostGuard {
-    saved_epp: Vec<(PathBuf, String, Option<String>)>,
+    paths: HwPaths,
+    journal_cache: Option<Vec<u8>>,
+    journal_owner: Option<u32>,
+    saved_epp: Vec<SavedEpp>,
     saved_gpu: Vec<SavedGpu>,
     saved_watermark: Option<String>,
-    written_watermark: Option<String>,
+    written_watermark: Vec<String>,
     saved_thp_defrag: Option<String>,
-    written_thp_defrag: Option<String>,
+    written_thp_defrag: Vec<String>,
     dma_latency_fd: Option<OwnedFd>,
     active_owner_uid: Option<u32>,
     last_heartbeat: Instant,
@@ -183,13 +567,20 @@ struct HwBoostGuard {
 
 impl HwBoostGuard {
     fn new() -> Self {
+        Self::new_with_paths(HwPaths::system())
+    }
+
+    fn new_with_paths(paths: HwPaths) -> Self {
         Self {
+            paths,
+            journal_cache: None,
+            journal_owner: None,
             saved_epp: Vec::new(),
             saved_gpu: Vec::new(),
             saved_watermark: None,
-            written_watermark: None,
+            written_watermark: Vec::new(),
             saved_thp_defrag: None,
-            written_thp_defrag: None,
+            written_thp_defrag: Vec::new(),
             dma_latency_fd: None,
             active_owner_uid: None,
             last_heartbeat: Instant::now(),
@@ -200,31 +591,278 @@ impl HwBoostGuard {
         }
     }
 
+    fn journal_snapshot(&self) -> Option<HwJournal> {
+        let epp: Vec<SavedEpp> = self
+            .saved_epp
+            .iter()
+            .filter(|(_, _, written)| !written.is_empty())
+            .cloned()
+            .collect();
+        let gpu: Vec<SavedGpu> = self
+            .saved_gpu
+            .iter()
+            .filter(|(_, _, _, level, profile)| !level.is_empty() || !profile.is_empty())
+            .cloned()
+            .collect();
+        let watermark = if self.written_watermark.is_empty() {
+            None
+        } else {
+            self.saved_watermark
+                .clone()
+                .map(|original| (original, self.written_watermark.clone()))
+        };
+        let thp = if self.written_thp_defrag.is_empty() {
+            None
+        } else {
+            self.saved_thp_defrag
+                .clone()
+                .map(|original| (original, self.written_thp_defrag.clone()))
+        };
+        if epp.is_empty() && gpu.is_empty() && watermark.is_none() && thp.is_none() {
+            return None;
+        }
+        Some(HwJournal {
+            boot_id: self.paths.boot_id.clone().unwrap_or_default(),
+            owner: self.journal_owner.or(self.active_owner_uid).unwrap_or(0),
+            epp,
+            gpu,
+            watermark,
+            thp,
+        })
+    }
+
+    fn sync_journal(&mut self) -> io::Result<()> {
+        let Some(path) = self.paths.journal.clone() else {
+            return Ok(());
+        };
+        let snapshot = self.journal_snapshot();
+        if snapshot.is_some() && self.paths.boot_id.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "boot_id is unavailable for hardware state journal",
+            ));
+        }
+        let bytes = snapshot.map(|journal| serialize_journal(&journal).into_bytes());
+        if bytes == self.journal_cache {
+            if bytes.is_none() {
+                self.journal_owner = None;
+            }
+            return Ok(());
+        }
+        match bytes {
+            None => match fs::remove_file(&path) {
+                Ok(()) => {
+                    self.journal_cache = None;
+                    self.journal_owner = None;
+                    Ok(())
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.journal_cache = None;
+                    self.journal_owner = None;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            Some(bytes) => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("hw-state");
+                let temporary = path.with_file_name(format!("{file_name}.tmp"));
+                // No fsync: process death preserves page-cache writes, and
+                // power loss changes boot_id, which invalidates the journal.
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(O_NOFOLLOW)
+                    .open(&temporary)?;
+                file.write_all(&bytes)?;
+                drop(file);
+                fs::rename(&temporary, &path)?;
+                self.journal_cache = Some(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn load_journal(&self) -> JournalLoad {
+        let Some(path) = &self.paths.journal else {
+            return JournalLoad::Missing;
+        };
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return JournalLoad::Missing,
+            Err(_) => return JournalLoad::Unusable,
+        };
+        if !metadata.is_file()
+            || metadata.uid() != self.paths.journal_uid
+            || metadata.mode() & 0o077 != 0
+        {
+            return JournalLoad::Unusable;
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+        else {
+            return JournalLoad::Unusable;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take((MAX_JOURNAL_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return JournalLoad::Unusable;
+        }
+        if bytes.len() > MAX_JOURNAL_BYTES {
+            return JournalLoad::Invalid;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return JournalLoad::Invalid;
+        };
+        match parse_journal(text, &self.paths.epp_prefix, &self.paths.gpu_prefix) {
+            Some(journal) => JournalLoad::Loaded(journal, bytes),
+            None => JournalLoad::Invalid,
+        }
+    }
+
+    fn recover_journal(&mut self) {
+        let Some(path) = self.paths.journal.clone() else {
+            return;
+        };
+        let Some(boot_id) = self.paths.boot_id.clone() else {
+            eprintln!("syszen-helper: boot_id unavailable; hardware state journal not used");
+            return;
+        };
+        match self.load_journal() {
+            JournalLoad::Missing => {}
+            JournalLoad::Unusable => {
+                eprintln!("syszen-helper: ignoring unusable hardware state journal");
+            }
+            JournalLoad::Invalid => {
+                let _ = fs::remove_file(&path);
+                eprintln!("syszen-helper: discarded invalid hardware state journal");
+            }
+            JournalLoad::Loaded(journal, _) if journal.boot_id != boot_id => {
+                let _ = fs::remove_file(&path);
+                eprintln!("syszen-helper: discarded stale hardware state journal");
+            }
+            JournalLoad::Loaded(journal, bytes) => {
+                self.journal_owner = Some(journal.owner);
+                self.journal_cache = Some(bytes);
+                self.saved_epp = journal.epp;
+                self.saved_gpu = journal.gpu;
+                if let Some((original, written)) = journal.watermark {
+                    self.saved_watermark = Some(original);
+                    self.written_watermark = written;
+                }
+                if let Some((original, written)) = journal.thp {
+                    self.saved_thp_defrag = Some(original);
+                    self.written_thp_defrag = written;
+                }
+                self.epp_saved = !self.saved_epp.is_empty();
+                self.gpu_saved = !self.saved_gpu.is_empty();
+                self.watermark_saved = self.saved_watermark.is_some();
+                self.thp_saved = self.saved_thp_defrag.is_some();
+                self.active_owner_uid = None;
+                self.restore();
+                if self.has_applied_state() {
+                    eprintln!(
+                        "syszen-helper: hardware recovery incomplete; pending state retained"
+                    );
+                } else {
+                    eprintln!("syszen-helper: recovered hardware state from journal");
+                }
+            }
+        }
+    }
+
+    fn snapshot_written(&self) -> WrittenSnapshot {
+        WrittenSnapshot {
+            epp: self
+                .saved_epp
+                .iter()
+                .map(|(_, _, written)| written.clone())
+                .collect(),
+            gpu: self
+                .saved_gpu
+                .iter()
+                .map(|(_, _, _, level, profile)| (level.clone(), profile.clone()))
+                .collect(),
+            watermark: self.written_watermark.clone(),
+            thp: self.written_thp_defrag.clone(),
+        }
+    }
+
+    fn restore_written_snapshot(&mut self, snapshot: WrittenSnapshot) {
+        for ((_, _, written), saved) in self.saved_epp.iter_mut().zip(snapshot.epp) {
+            *written = saved;
+        }
+        for ((_, _, _, level, profile), (saved_level, saved_profile)) in
+            self.saved_gpu.iter_mut().zip(snapshot.gpu)
+        {
+            *level = saved_level;
+            *profile = saved_profile;
+        }
+        self.written_watermark = snapshot.watermark;
+        self.written_thp_defrag = snapshot.thp;
+    }
+
+    fn clear_unwritten_saved(&mut self) {
+        self.saved_epp.retain(|(_, _, written)| !written.is_empty());
+        self.epp_saved = !self.saved_epp.is_empty();
+        self.saved_gpu
+            .retain(|(_, _, _, level, profile)| !level.is_empty() || !profile.is_empty());
+        self.gpu_saved = !self.saved_gpu.is_empty();
+        if self.written_watermark.is_empty() {
+            self.saved_watermark = None;
+            self.watermark_saved = false;
+        }
+        if self.written_thp_defrag.is_empty() {
+            self.saved_thp_defrag = None;
+            self.thp_saved = false;
+        }
+    }
+
     fn owner_conflict(&self, uid: u32) -> bool {
         matches!(self.active_owner_uid, Some(owner) if owner != uid && uid != 0)
     }
 
     fn ensure_epp_saved(&mut self) {
-        if self.epp_saved {
-            return;
-        }
         self.epp_saved = true;
-        for path in epp_paths() {
-            if let Some(value) = read_trim(&path) {
-                self.saved_epp.push((path, value, None));
+        for path in epp_paths_in(&self.paths.cpufreq_root, &self.paths.epp_prefix) {
+            if self
+                .saved_epp
+                .iter()
+                .any(|(existing, _, _)| existing == &path)
+            {
+                continue;
+            }
+            if let Some(value) = read_trim(&path).filter(|value| valid_token(value)) {
+                self.saved_epp.push((path, value, Vec::new()));
             }
         }
     }
 
     fn ensure_gpu_saved(&mut self) {
-        if self.gpu_saved {
-            return;
-        }
         self.gpu_saved = true;
-        for device in amd_gpu_devices() {
+        for device in amd_gpu_devices_in(&self.paths.drm_root, &self.paths.gpu_prefix) {
+            if self
+                .saved_gpu
+                .iter()
+                .any(|(existing, _, _, _, _)| existing == &device)
+            {
+                continue;
+            }
             let Some(level) = read_trim(&device.join("power_dpm_force_performance_level")) else {
                 continue;
             };
+            if !valid_token(&level) {
+                continue;
+            }
             let Ok(profile_text) = fs::read_to_string(device.join("pp_power_profile_mode")) else {
                 continue;
             };
@@ -232,80 +870,129 @@ impl HwBoostGuard {
                 continue;
             };
             self.saved_gpu
-                .push((device, level, active_index, None, None));
+                .push((device, level, active_index, Vec::new(), Vec::new()));
         }
     }
 
     fn ensure_watermark_saved(&mut self) {
-        if self.watermark_saved {
-            return;
+        if self.saved_watermark.is_none() {
+            self.saved_watermark = read_trim(&self.paths.watermark).filter(|value| {
+                value
+                    .parse::<u32>()
+                    .is_ok_and(|number| number <= 10_000 && number.to_string() == *value)
+            });
         }
-        self.watermark_saved = true;
-        self.saved_watermark = read_trim(Path::new(WATERMARK_PATH));
+        self.watermark_saved = self.saved_watermark.is_some();
     }
 
     fn ensure_thp_saved(&mut self) {
-        if self.thp_saved {
-            return;
+        if self.saved_thp_defrag.is_none() {
+            self.saved_thp_defrag = read_trim(&self.paths.thp_defrag)
+                .and_then(|text| parse_thp_defrag_mode(&text))
+                .filter(|value| valid_token(value));
         }
-        self.thp_saved = true;
-        self.saved_thp_defrag =
-            read_trim(Path::new(THP_DEFRAG_PATH)).and_then(|text| parse_thp_defrag_mode(&text));
+        self.thp_saved = self.saved_thp_defrag.is_some();
     }
 
     fn restore_epp(&mut self) {
+        let mut pending = Vec::new();
         for (path, value, written) in std::mem::take(&mut self.saved_epp) {
-            if should_restore(read_trim(&path).as_deref(), written.as_deref()) {
-                let _ = write_value(&path, &value);
+            let remaining = restore_written(&path, &value, read_trim_state(&path), &written);
+            if !remaining.is_empty() {
+                pending.push((path, value, remaining));
             }
         }
-        self.epp_saved = false;
+        self.saved_epp = pending;
+        self.epp_saved = !self.saved_epp.is_empty();
     }
 
     fn restore_gpu(&mut self) {
+        let mut pending = Vec::new();
         for (device, level, active_index, written_level, written_profile) in
             std::mem::take(&mut self.saved_gpu)
         {
-            let profile_path = device.join("pp_power_profile_mode");
-            let current_profile = fs::read_to_string(&profile_path)
-                .ok()
-                .and_then(|text| parse_pp_active_index(&text));
-            if should_restore(current_profile.as_deref(), written_profile.as_deref()) {
-                let _ = write_value(&profile_path, &active_index);
+            match read_trim_state(&device.join("vendor")) {
+                Ok(Some(vendor)) if vendor == "0x1002" => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    pending.push((device, level, active_index, written_level, written_profile));
+                    continue;
+                }
             }
+            let profile_path = device.join("pp_power_profile_mode");
+            let current_profile = match fs::read_to_string(&profile_path) {
+                Ok(text) => Ok(parse_pp_active_index(&text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            };
+            let remaining_profile = restore_written(
+                &profile_path,
+                &active_index,
+                current_profile,
+                &written_profile,
+            );
             let level_path = device.join("power_dpm_force_performance_level");
-            if should_restore(read_trim(&level_path).as_deref(), written_level.as_deref()) {
-                let _ = write_value(&level_path, &level);
+            let remaining_level = restore_written(
+                &level_path,
+                &level,
+                read_trim_state(&level_path),
+                &written_level,
+            );
+            if !remaining_level.is_empty() || !remaining_profile.is_empty() {
+                pending.push((
+                    device,
+                    level,
+                    active_index,
+                    remaining_level,
+                    remaining_profile,
+                ));
             }
         }
-        self.gpu_saved = false;
+        self.saved_gpu = pending;
+        self.gpu_saved = !self.saved_gpu.is_empty();
     }
 
     fn restore_watermark(&mut self) {
-        let written_watermark = self.written_watermark.take();
-        if let Some(value) = self.saved_watermark.take() {
-            if should_restore(
-                read_trim(Path::new(WATERMARK_PATH)).as_deref(),
-                written_watermark.as_deref(),
-            ) {
-                let _ = write_value(Path::new(WATERMARK_PATH), &value);
-            }
+        let Some(value) = self.saved_watermark.clone() else {
+            self.written_watermark.clear();
+            self.watermark_saved = false;
+            return;
+        };
+        let remaining = restore_written(
+            &self.paths.watermark.clone(),
+            &value,
+            read_trim_state(&self.paths.watermark),
+            &self.written_watermark.clone(),
+        );
+        self.written_watermark = remaining;
+        if self.written_watermark.is_empty() {
+            self.saved_watermark = None;
+            self.watermark_saved = false;
         }
-        self.watermark_saved = false;
     }
 
     fn restore_thp_defrag(&mut self) {
-        if let Some(written) = self.written_thp_defrag.take() {
-            let current =
-                read_trim(Path::new(THP_DEFRAG_PATH)).and_then(|text| parse_thp_defrag_mode(&text));
-            if current.as_deref() == Some(written.as_str()) {
-                if let Some(saved) = self.saved_thp_defrag.take() {
-                    let _ = write_value(Path::new(THP_DEFRAG_PATH), &saved);
-                }
-            }
+        let Some(value) = self.saved_thp_defrag.clone() else {
+            self.written_thp_defrag.clear();
+            self.thp_saved = false;
+            return;
+        };
+        let current = match fs::read_to_string(&self.paths.thp_defrag) {
+            Ok(text) => Ok(parse_thp_defrag_mode(&text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let remaining = restore_written(
+            &self.paths.thp_defrag.clone(),
+            &value,
+            current,
+            &self.written_thp_defrag.clone(),
+        );
+        self.written_thp_defrag = remaining;
+        if self.written_thp_defrag.is_empty() {
+            self.saved_thp_defrag = None;
+            self.thp_saved = false;
         }
-        self.saved_thp_defrag = None;
-        self.thp_saved = false;
     }
 
     fn apply_dma_latency(&mut self, latency_us: i32) -> io::Result<()> {
@@ -313,7 +1000,8 @@ impl HwBoostGuard {
         if let Some(fd) = &self.dma_latency_fd {
             return owned_fd_write_i32(fd, value);
         }
-        let fd = open_raw_fd(DMA_LATENCY_PATH, O_RDWR | O_CLOEXEC, 0)?;
+        let dma_path = self.paths.dma_latency.to_string_lossy().into_owned();
+        let fd = open_raw_fd(&dma_path, O_RDWR | O_CLOEXEC, 0)?;
         owned_fd_write_i32(&fd, value)?;
         self.dma_latency_fd = Some(fd);
         Ok(())
@@ -322,7 +1010,61 @@ impl HwBoostGuard {
     fn apply(&mut self, req: &HelperRequest, uid: u32) -> io::Result<()> {
         let previous_owner = self.active_owner_uid;
         self.active_owner_uid = Some(uid);
+        self.journal_owner = Some(uid);
         self.last_heartbeat = Instant::now();
+
+        if req.flags & HW_FLAG_EPP_PERF != 0 {
+            self.ensure_epp_saved();
+        }
+        if req.flags & HW_FLAG_GPU_BOOST != 0 {
+            self.ensure_gpu_saved();
+        }
+        if req.flags & HW_FLAG_WATERMARK != 0 {
+            self.ensure_watermark_saved();
+        }
+        if req.flags & HW_FLAG_THP_DEFRAG != 0 {
+            self.ensure_thp_saved();
+        }
+
+        let snapshot = self.snapshot_written();
+        let profile_index = (GpuProfile::from_u64(req.arg0) as u8).to_string();
+        let watermark_value = (req.flags & HW_FLAG_WATERMARK != 0)
+            .then(|| req.watermark_scale.clamp(10, 200).to_string());
+        let thp_intended = req.flags & HW_FLAG_THP_DEFRAG != 0
+            && matches!(self.saved_thp_defrag.as_deref(), Some("always" | "defer"));
+
+        // Record originals and intended values before the first hardware
+        // mutation. A crash in the window before a knob is written is safe:
+        // recovery sees current != written and leaves that knob alone. The
+        // written list also covers changing watermark/profile mid-session.
+        if req.flags & HW_FLAG_EPP_PERF != 0 {
+            for (_, _, written) in &mut self.saved_epp {
+                add_written(written, "performance");
+            }
+        }
+        if req.flags & HW_FLAG_GPU_BOOST != 0 {
+            for (_, _, _, written_level, written_profile) in &mut self.saved_gpu {
+                add_written(written_level, "manual");
+                add_written(written_profile, &profile_index);
+            }
+        }
+        if self.saved_watermark.is_some() {
+            if let Some(value) = &watermark_value {
+                add_written(&mut self.written_watermark, value);
+            }
+        }
+        if thp_intended {
+            add_written(&mut self.written_thp_defrag, "defer+madvise");
+        }
+        if let Err(error) = self.sync_journal() {
+            self.restore_written_snapshot(snapshot);
+            self.clear_unwritten_saved();
+            self.active_owner_uid = previous_owner;
+            if self.journal_cache.is_none() && !self.has_applied_state() {
+                self.journal_owner = None;
+            }
+            return Err(error);
+        }
 
         let mut first_error: Option<io::Error> = None;
         let mut note = |result: io::Result<()>| {
@@ -334,11 +1076,16 @@ impl HwBoostGuard {
         };
 
         if req.flags & HW_FLAG_EPP_PERF != 0 {
-            self.ensure_epp_saved();
-            for (path, _saved, written) in &mut self.saved_epp {
-                match write_value(path, "performance") {
-                    Ok(()) => *written = Some("performance".to_string()),
-                    Err(error) => note(Err(error)),
+            for (index, (path, _saved, written)) in self.saved_epp.iter_mut().enumerate() {
+                if let Err(error) = write_value(path, "performance") {
+                    if !snapshot
+                        .epp
+                        .get(index)
+                        .is_some_and(|values| values.iter().any(|value| value == "performance"))
+                    {
+                        remove_written(written, "performance");
+                    }
+                    note(Err(error));
                 }
             }
         } else if self.epp_saved {
@@ -346,16 +1093,30 @@ impl HwBoostGuard {
         }
 
         if req.flags & HW_FLAG_GPU_BOOST != 0 {
-            self.ensure_gpu_saved();
-            let profile_index = (GpuProfile::from_u64(req.arg0) as u8).to_string();
-            for (device, _level, _index, written_level, written_profile) in &mut self.saved_gpu {
-                match write_value(&device.join("power_dpm_force_performance_level"), "manual") {
-                    Ok(()) => *written_level = Some("manual".to_string()),
-                    Err(error) => note(Err(error)),
+            for (index, (device, _level, _index, written_level, written_profile)) in
+                self.saved_gpu.iter_mut().enumerate()
+            {
+                if let Err(error) =
+                    write_value(&device.join("power_dpm_force_performance_level"), "manual")
+                {
+                    if !snapshot
+                        .gpu
+                        .get(index)
+                        .is_some_and(|(values, _)| values.iter().any(|value| value == "manual"))
+                    {
+                        remove_written(written_level, "manual");
+                    }
+                    note(Err(error));
                 }
-                match write_value(&device.join("pp_power_profile_mode"), &profile_index) {
-                    Ok(()) => *written_profile = Some(profile_index.clone()),
-                    Err(error) => note(Err(error)),
+                if let Err(error) =
+                    write_value(&device.join("pp_power_profile_mode"), &profile_index)
+                {
+                    if !snapshot.gpu.get(index).is_some_and(|(_, values)| {
+                        values.iter().any(|value| value == &profile_index)
+                    }) {
+                        remove_written(written_profile, &profile_index);
+                    }
+                    note(Err(error));
                 }
             }
         } else if self.gpu_saved {
@@ -363,12 +1124,13 @@ impl HwBoostGuard {
         }
 
         if req.flags & HW_FLAG_WATERMARK != 0 {
-            self.ensure_watermark_saved();
             if self.saved_watermark.is_some() {
-                let value = req.watermark_scale.clamp(10, 200).to_string();
-                match write_value(Path::new(WATERMARK_PATH), &value) {
-                    Ok(()) => self.written_watermark = Some(value),
-                    Err(error) => note(Err(error)),
+                let value = watermark_value.clone().unwrap_or_default();
+                if let Err(error) = write_value(&self.paths.watermark.clone(), &value) {
+                    if !snapshot.watermark.iter().any(|existing| existing == &value) {
+                        remove_written(&mut self.written_watermark, &value);
+                    }
+                    note(Err(error));
                 }
             } else {
                 note(Err(io::Error::from(io::ErrorKind::NotFound)));
@@ -378,20 +1140,15 @@ impl HwBoostGuard {
         }
 
         if req.flags & HW_FLAG_THP_DEFRAG != 0 {
-            self.ensure_thp_saved();
             // Only synchronous-compaction modes are changed. An explicit
             // madvise/never policy belongs to the administrator.
-            if matches!(self.saved_thp_defrag.as_deref(), Some("always" | "defer"))
-                && self.written_thp_defrag.is_none()
-            {
-                match write_value(Path::new(THP_DEFRAG_PATH), "defer+madvise") {
-                    Ok(()) => {
-                        self.written_thp_defrag = Some("defer+madvise".to_string());
-                    }
-                    Err(error) => note(Err(error)),
+            if thp_intended && snapshot.thp.is_empty() {
+                if let Err(error) = write_value(&self.paths.thp_defrag.clone(), "defer+madvise") {
+                    remove_written(&mut self.written_thp_defrag, "defer+madvise");
+                    note(Err(error));
                 }
             }
-        } else if self.written_thp_defrag.is_some() {
+        } else if !self.written_thp_defrag.is_empty() {
             self.restore_thp_defrag();
         }
 
@@ -405,19 +1162,18 @@ impl HwBoostGuard {
         self.finish_apply(previous_owner, first_error)
     }
 
-    #[cfg(test)]
     fn has_applied_state(&self) -> bool {
         self.dma_latency_fd.is_some()
-            || self.written_watermark.is_some()
-            || self.written_thp_defrag.is_some()
+            || !self.written_watermark.is_empty()
+            || !self.written_thp_defrag.is_empty()
             || self
                 .saved_epp
                 .iter()
-                .any(|(_, _, written)| written.is_some())
+                .any(|(_, _, written)| !written.is_empty())
             || self
                 .saved_gpu
                 .iter()
-                .any(|(_, _, _, level, profile)| level.is_some() || profile.is_some())
+                .any(|(_, _, _, level, profile)| !level.is_empty() || !profile.is_empty())
     }
 
     fn finish_apply(
@@ -431,28 +1187,57 @@ impl HwBoostGuard {
             // hardware knobs stuck until heartbeat timeout.
             if previous_owner.is_none() {
                 self.restore();
+            } else if let Err(sync_error) = self.sync_journal() {
+                eprintln!("syszen-helper: failed to update hardware state journal: {sync_error}");
             }
             return Err(error);
         }
-        Ok(())
+        self.sync_journal()
     }
 
     fn restore(&mut self) {
         // Restore only values that still carry what syszen wrote. If an
         // administrator or another tool changed a knob after apply, that
         // newer value wins instead of being overwritten by our snapshot.
+        // A failed write keeps its journal entry pending for the next
+        // restore or helper start instead of being forgotten.
         self.restore_epp();
         self.restore_gpu();
         self.restore_watermark();
         self.restore_thp_defrag();
         let _ = self.dma_latency_fd.take();
         self.active_owner_uid = None;
+        if let Err(error) = self.sync_journal() {
+            eprintln!("syszen-helper: failed to update hardware state journal: {error}");
+        }
     }
 
     fn check_heartbeat_timeout(&mut self) {
         if self.active_owner_uid.is_some() && self.last_heartbeat.elapsed() > HEARTBEAT_TIMEOUT {
             self.restore();
         }
+    }
+}
+
+fn restore_written(
+    path: &Path,
+    original: &str,
+    current: io::Result<Option<String>>,
+    written: &[String],
+) -> Vec<String> {
+    if written.is_empty() {
+        return Vec::new();
+    }
+    match current {
+        Ok(Some(current)) if written.iter().any(|value| value == &current) => {
+            if write_value(path, original).is_ok() {
+                Vec::new()
+            } else {
+                written.to_vec()
+            }
+        }
+        Ok(_) => Vec::new(),
+        Err(_) => written.to_vec(),
     }
 }
 
@@ -778,6 +1563,7 @@ fn run() -> io::Result<()> {
     epoll.add(signal_fd.as_raw_fd(), EPOLLIN, TOKEN_SIGNAL)?;
 
     let mut guard = HwBoostGuard::new();
+    guard.recover_journal();
     let mut events = [(); 16].map(|_| EpollEvent { events: 0, data: 0 });
 
     loop {
@@ -838,6 +1624,63 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const TEST_BOOT_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn temp_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "syszen-helper-test-{}-{}-{name}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        fs::canonicalize(path).unwrap()
+    }
+
+    fn write_file(path: &Path, value: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value).unwrap();
+    }
+
+    fn write_journal(root: &Path, text: &str) -> PathBuf {
+        let path = root.join("state/hw-state");
+        write_file(&path, text);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn fake_boosted_hardware(root: &Path) -> (PathBuf, PathBuf) {
+        let epp =
+            root.join("sys/devices/system/cpu/cpu0/cpufreq/policy0/energy_performance_preference");
+        write_file(&epp, "performance\n");
+        let gpu = root.join("sys/devices/pci0000:00/0000:03:00.0");
+        write_file(&gpu.join("vendor"), "0x1002\n");
+        write_file(&gpu.join("power_dpm_force_performance_level"), "manual\n");
+        write_file(
+            &gpu.join("pp_power_profile_mode"),
+            "0 BOOTUP_DEFAULT:\n1 3D_FULL_SCREEN*:\n",
+        );
+        write_file(&root.join("proc/sys/vm/watermark_scale_factor"), "50\n");
+        write_file(
+            &root.join("sys/kernel/mm/transparent_hugepage/defrag"),
+            "always defer [defer+madvise] madvise never\n",
+        );
+        (epp, gpu)
+    }
+
+    fn journal_text(epp: &Path, gpu: &Path, boot_id: &str) -> String {
+        format!(
+            "syszen-hw 1\nboot {boot_id}\nowner 1000\n\
+             epp balance_power performance {}\n\
+             gpu auto manual 0 1 {}\n\
+             wm 10 50\nthp always defer+madvise\n",
+            epp.display(),
+            gpu.display()
+        )
+    }
 
     #[test]
     fn parse_cold_anon_ranges_filters_regions() {
@@ -897,15 +1740,16 @@ mod tests {
 
     #[test]
     fn restore_guard_preserves_external_changes() {
-        assert!(should_restore(Some("performance"), Some("performance")));
-        assert!(!should_restore(Some("balance_power"), Some("performance")));
-        assert!(!should_restore(Some("performance"), None));
-        assert!(!should_restore(None, Some("performance")));
+        let written = vec!["performance".to_owned()];
+        assert!(should_restore(Some("performance"), &written));
+        assert!(!should_restore(Some("balance_power"), &written));
+        assert!(!should_restore(Some("performance"), &[]));
+        assert!(!should_restore(None, &written));
     }
 
     #[test]
     fn owner_conflict_and_heartbeat_timeout() {
-        let mut guard = HwBoostGuard::new();
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::disabled());
         assert!(!guard.owner_conflict(1000));
         guard.active_owner_uid = Some(1000);
         assert!(!guard.owner_conflict(1000));
@@ -931,7 +1775,7 @@ mod tests {
 
     #[test]
     fn failed_first_apply_rolls_back_and_releases_ownership() {
-        let mut guard = HwBoostGuard::new();
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::disabled());
         guard.active_owner_uid = Some(1000);
         assert!(guard
             .finish_apply(None, Some(io::Error::other("nothing applied")))
@@ -942,7 +1786,7 @@ mod tests {
         guard.saved_epp.push((
             PathBuf::from("/nonexistent/syszen-epp"),
             "balance_power".to_string(),
-            Some("performance".to_string()),
+            vec!["performance".to_string()],
         ));
         assert!(guard
             .finish_apply(None, Some(io::Error::other("partial")))
@@ -950,11 +1794,179 @@ mod tests {
         assert_eq!(guard.active_owner_uid, None);
         assert!(!guard.has_applied_state());
 
-        let mut existing = HwBoostGuard::new();
+        let mut existing = HwBoostGuard::new_with_paths(HwPaths::disabled());
         existing.active_owner_uid = Some(1000);
         assert!(existing
             .finish_apply(Some(1000), Some(io::Error::other("refresh")))
             .is_err());
         assert_eq!(existing.active_owner_uid, Some(1000));
+    }
+
+    #[test]
+    fn journal_roundtrip_and_validation() {
+        let journal = HwJournal {
+            boot_id: TEST_BOOT_ID.to_owned(),
+            owner: 1000,
+            epp: vec![(
+                PathBuf::from(
+                    "/sys/devices/system/cpu/cpu0/cpufreq/policy0/energy_performance_preference",
+                ),
+                "balance_power".to_owned(),
+                vec!["performance".to_owned()],
+            )],
+            gpu: vec![(
+                PathBuf::from("/sys/devices/pci0000:00/0000:03:00.0"),
+                "auto".to_owned(),
+                "0".to_owned(),
+                vec!["manual".to_owned()],
+                vec!["1".to_owned()],
+            )],
+            watermark: Some(("10".to_owned(), vec!["50".to_owned(), "80".to_owned()])),
+            thp: Some(("always".to_owned(), vec!["defer+madvise".to_owned()])),
+        };
+        let text = serialize_journal(&journal);
+        let parsed = parse_journal(
+            &text,
+            Path::new("/sys/devices/system/cpu"),
+            Path::new("/sys/devices"),
+        );
+        assert_eq!(parsed, Some(journal));
+
+        let duplicate = text.replace("wm 10", &format!("{}wm 10", text.lines().nth(3).unwrap()));
+        assert!(parse_journal(
+            &duplicate,
+            Path::new("/sys/devices/system/cpu"),
+            Path::new("/sys/devices")
+        )
+        .is_none());
+        let traversal = text.replace("cpu/cpu0", "cpu/../cpu0");
+        assert!(parse_journal(
+            &traversal,
+            Path::new("/sys/devices/system/cpu"),
+            Path::new("/sys/devices")
+        )
+        .is_none());
+        let foreign_written =
+            text.replace("balance_power performance", "balance_power balance_power");
+        assert!(parse_journal(
+            &foreign_written,
+            Path::new("/sys/devices/system/cpu"),
+            Path::new("/sys/devices")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn journal_recovery_restores_all_knobs_and_removes_state() {
+        let root = temp_root("recover");
+        let (epp, gpu) = fake_boosted_hardware(&root);
+        let journal = write_journal(&root, &journal_text(&epp, &gpu, TEST_BOOT_ID));
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.recover_journal();
+        assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+        assert_eq!(
+            read_trim(&gpu.join("power_dpm_force_performance_level")).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            parse_pp_active_index(&fs::read_to_string(gpu.join("pp_power_profile_mode")).unwrap()),
+            None
+        );
+        assert_eq!(
+            read_trim(&gpu.join("pp_power_profile_mode")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            read_trim(&root.join("proc/sys/vm/watermark_scale_factor")).as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            read_trim(&root.join("sys/kernel/mm/transparent_hugepage/defrag")).as_deref(),
+            Some("always")
+        );
+        assert!(!journal.exists());
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_recovery_preserves_foreign_and_stale_boot_values() {
+        let root = temp_root("foreign");
+        let (epp, gpu) = fake_boosted_hardware(&root);
+        write_file(&epp, "balance_performance\n");
+        write_file(&root.join("proc/sys/vm/watermark_scale_factor"), "80\n");
+        let journal = write_journal(&root, &journal_text(&epp, &gpu, TEST_BOOT_ID));
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.recover_journal();
+        assert_eq!(read_trim(&epp).as_deref(), Some("balance_performance"));
+        assert_eq!(
+            read_trim(&root.join("proc/sys/vm/watermark_scale_factor")).as_deref(),
+            Some("80")
+        );
+        assert!(!journal.exists());
+        drop(guard);
+
+        let (epp, gpu) = fake_boosted_hardware(&root);
+        let journal = write_journal(
+            &root,
+            &journal_text(&epp, &gpu, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        );
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.recover_journal();
+        assert_eq!(read_trim(&epp).as_deref(), Some("performance"));
+        assert!(!journal.exists());
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_recovery_keeps_failed_restore_pending() {
+        let root = temp_root("pending");
+        let (epp, gpu) = fake_boosted_hardware(&root);
+        let journal = write_journal(&root, &journal_text(&epp, &gpu, TEST_BOOT_ID));
+        fs::set_permissions(&epp, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.recover_journal();
+        assert_eq!(read_trim(&epp).as_deref(), Some("performance"));
+        let pending = fs::read_to_string(&journal).unwrap();
+        assert!(pending.contains("epp balance_power performance"));
+        assert!(!pending.contains("\ngpu "));
+        assert!(!pending.contains("\nwm "));
+        assert!(!pending.contains("\nthp "));
+        drop(guard);
+
+        fs::set_permissions(&epp, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.recover_journal();
+        assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+        assert!(!journal.exists());
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apply_is_fail_closed_without_journal_and_coalesces_heartbeats() {
+        let root = temp_root("apply");
+        let epp = root.join("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference");
+        write_file(&epp, "balance_power\n");
+        let mut request = HelperRequest::new(HelperCmd::SetGamingHw);
+        request.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF;
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        assert!(guard.apply(&request, 1000).is_err());
+        assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+
+        fs::create_dir_all(root.join("state")).unwrap();
+        guard.apply(&request, 1000).unwrap();
+        assert_eq!(read_trim(&epp).as_deref(), Some("performance"));
+        let journal = root.join("state/hw-state");
+        let first = fs::read(&journal).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("epp balance_power performance"));
+        guard.apply(&request, 1000).unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), first);
+        guard.restore();
+        assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+        assert!(!journal.exists());
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
     }
 }

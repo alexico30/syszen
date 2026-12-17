@@ -136,7 +136,7 @@ irm https://raw.githubusercontent.com/alexico30/syszen/windows/packaging/windows
 <details>
 <summary><strong>Удаление на Linux</strong></summary>
 
-Конфигурация и накопленный `profiles.tsv` при удалении сохраняются.
+Конфигурация и накопленный `profiles.tsv` при удалении сохраняются; `uninstall-system` дополнительно удаляет журнал восстановления helper `/var/lib/syszen/hw-state`.
 
 ```bash
 systemctl --user disable --now syszen.service
@@ -195,7 +195,7 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 | Компонент | Ответственность |
 | --- | --- |
 | **`syszen`** | Непривилегированный пользовательский демон, CLI, TUI и Cockpit. Спит в `epoll`, управляет только пользовательским поддеревом cgroup v2 и публикует локальную телеметрию. |
-| **`syszen-helper`** | Привилегированный помощник, запускаемый systemd socket activation по требованию. Проверяет вызывающего, выполняет только allowlisted действия и откатывает их по таймауту, отключению или сигналу. |
+| **`syszen-helper`** | Привилегированный помощник, запускаемый systemd socket activation по требованию. Проверяет вызывающего, выполняет только allowlisted действия, откатывает их по таймауту, отключению или сигналу, а после crash восстанавливает аппаратные значения из persistent journal до приёма клиентов. |
 
 Подробный разбор: [docs/NEXT_LEVEL_ARCHITECTURE.md](docs/NEXT_LEVEL_ARCHITECTURE.md).
 
@@ -238,7 +238,7 @@ systemctl --user reload syszen.service
 - Helper проверяет вызывающего через `SO_PEERCRED`, `pidfd` и `starttime`, работает в systemd-песочнице и принимает только разрешённые команды.
 - Web Cockpit слушает только `127.0.0.1`, проверяет `Host` и токен, а также отдаёт строгий Content-Security-Policy.
 - syszen не инжектит DLL или `LD_PRELOAD`, не использует `ptrace`, Vulkan-слои и чтение памяти игр.
-- Настройки тюнинга откатываются через RAII при выходе, отключении helper или получении сигнала.
+- Настройки тюнинга откатываются через RAII при выходе, отключении helper или получении сигнала. Перед первой мутацией Linux-демон записывает write-ahead журнал cgroup в runtime-каталог: `boot_id`, identity scope (относительный путь плюс `st_dev`/`st_ino`), оригиналы и намеренные значения полей, `io.latency`/`io.max` и `cpuset.cpus`. После `SIGKILL` или crash следующий запуск до новой политики восстанавливает только значения, всё ещё равные записанным syszen; чужие изменения и пересозданный scope с тем же путём не трогаются, а неудачный restore остаётся pending для повторной попытки. Helper аналогично хранит оригиналы EPP, AMD GPU level/profile, watermark и THP в `/var/lib/syszen/hw-state` (`StateDirectory`, режим `0600`, проверка `boot_id`) и не применяет boost, если журнал нельзя записать. `dma_latency` не журналируется: ограничение снимается ядром при закрытии fd. Неизменный apply журнал не переписывает, новых циклов опроса не добавляется; в `dry_run` recovery откладывается до выхода из dry-run.
 
 Модель угроз и порядок сообщения об уязвимостях: [SECURITY.md](SECURITY.md).
 

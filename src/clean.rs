@@ -323,10 +323,36 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A home directory is usable for cleanup only when it is an existing,
+/// absolute, non-root directory. Canonicalizing also rejects paths such
+/// as `/tmp/..` that would otherwise resolve back to `/`.
+pub fn validated_home_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?);
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    (canonical.is_dir() && canonical.parent().is_some()).then_some(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn validated_home_dir_rejects_empty_relative_and_root() {
+        assert_eq!(validated_home_dir(None), None);
+        assert_eq!(validated_home_dir(Some("".into())), None);
+        assert_eq!(validated_home_dir(Some("relative/home".into())), None);
+        assert_eq!(validated_home_dir(Some("/".into())), None);
+        assert_eq!(validated_home_dir(Some("/tmp/..".into())), None);
+        let temp = std::env::temp_dir();
+        assert_eq!(
+            validated_home_dir(Some(temp.clone().into_os_string())),
+            fs::canonicalize(temp).ok()
+        );
+    }
 
     fn temp_dir() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
