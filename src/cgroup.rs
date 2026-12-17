@@ -1,8 +1,10 @@
 use crate::config::Aggressiveness;
 use crate::metrics::{parse_psi_str, PsiStats};
+use crate::sys::{current_uid, O_NOFOLLOW};
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,11 +86,13 @@ impl IoLimits {
 struct SavedIoDevice {
     latency_original: Option<u64>,
     latency_written: Option<Option<u64>>,
+    latency_prev: Option<Option<u64>>,
     latency_foreign: bool,
     latency_unsupported: bool,
     latency_overlay: [Option<u64>; CLAMP_SOURCES],
     max_original: IoLimits,
     max_written: Option<IoLimits>,
+    max_prev: Option<IoLimits>,
     max_foreign: bool,
     max_unsupported: bool,
     max_overlay: [Option<IoLimits>; CLAMP_SOURCES],
@@ -106,12 +110,32 @@ struct SavedScope {
     cgroup_freeze: Option<String>,
     cpuset_saved: Option<Option<String>>,
     cpuset_written: Option<String>,
+    cpuset_prev: Option<Option<String>>,
     memory_high_dynamic: bool,
     written: [Option<String>; 8],
+    journal_prev: [Option<Option<String>>; 8],
+    journal_dev: u64,
+    journal_ino: u64,
     foreign_mask: u8,
     base: [Option<String>; 8],
     overlay: [[Option<String>; CLAMP_SOURCES]; 8],
     io_devices: HashMap<String, SavedIoDevice>,
+}
+
+#[derive(Clone, Debug)]
+struct JournalConfig {
+    dir: PathBuf,
+    boot_id: Option<String>,
+    uid: u32,
+    active: bool,
+}
+
+#[derive(Default)]
+struct JournalOverrides {
+    fields: [Option<String>; 8],
+    cpuset: Option<String>,
+    latency: HashMap<String, Option<u64>>,
+    max: HashMap<String, IoLimits>,
 }
 
 const FIELD_NAMES: [&str; 8] = [
@@ -126,6 +150,7 @@ const FIELD_NAMES: [&str; 8] = [
 ];
 const FIELD_DEFAULTS: [&str; 8] = ["100", "100", "0", "0.00", "max", "0", "max", "0"];
 
+#[derive(Clone)]
 struct PlannedWrite {
     index: usize,
     name: &'static str,
@@ -161,6 +186,29 @@ pub struct CgroupManager {
     total_ram: u64,
     saved: HashMap<PathBuf, SavedScope>,
     cpuset_disabled: bool,
+    journal: Option<JournalConfig>,
+    journal_cache: HashMap<PathBuf, Vec<u8>>,
+}
+
+pub fn default_journal_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return path.join("syszen-cgroup-journal");
+        }
+    }
+    let uid = current_uid();
+    let run_dir = PathBuf::from(format!("/run/user/{uid}"));
+    if run_dir.is_dir() {
+        return run_dir.join("syszen-cgroup-journal");
+    }
+    std::env::temp_dir().join(format!("syszen-{uid}-cgroup-journal"))
+}
+
+pub fn read_boot_id() -> Option<String> {
+    let value = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let value = value.trim().to_owned();
+    valid_boot_id(&value).then_some(value)
 }
 
 impl Default for CgroupManager {
@@ -181,7 +229,255 @@ impl CgroupManager {
             total_ram,
             saved: HashMap::new(),
             cpuset_disabled: false,
+            journal: None,
+            journal_cache: HashMap::new(),
         }
+    }
+
+    pub fn configure_journal(
+        &mut self,
+        dir: PathBuf,
+        boot_id: Option<String>,
+        uid: u32,
+        active: bool,
+    ) -> io::Result<usize> {
+        if self.journal.is_some() {
+            return Ok(0);
+        }
+        self.journal = Some(JournalConfig {
+            dir,
+            boot_id,
+            uid,
+            active,
+        });
+        if active {
+            self.recover_journal()
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn activate_journal(&mut self) -> io::Result<usize> {
+        let should_recover = match self.journal.as_mut() {
+            Some(config) if !config.active => {
+                config.active = true;
+                true
+            }
+            _ => false,
+        };
+        if should_recover {
+            self.recover_journal()
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn deactivate_journal(&mut self) {
+        if let Some(config) = self.journal.as_mut() {
+            config.active = false;
+        }
+    }
+
+    fn recover_journal(&mut self) -> io::Result<usize> {
+        let Some(config) = self.journal.clone() else {
+            return Ok(0);
+        };
+        if !config.active {
+            return Ok(0);
+        }
+        let boot_id = config
+            .boot_id
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "boot_id is unavailable"))?;
+        ensure_journal_dir(&config)?;
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&config.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "journal") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        if paths.len() > 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many cgroup journal files",
+            ));
+        }
+        let mut processed = 0usize;
+        for path in paths {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.uid() != config.uid || metadata.mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cgroup journal file is not usable",
+                ));
+            }
+            let parsed = read_journal_file(&path).and_then(|text| parse_journal(&text));
+            let Some(parsed) = parsed else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            if parsed.boot_id != boot_id
+                || parsed.uid != config.uid
+                || path.file_stem().and_then(|stem| stem.to_str())
+                    != Some(journal_file_stem(&parsed.rel).as_str())
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let Some(dir) = self.cgroup_dir(&parsed.rel) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let identity_ok = fs::metadata(&dir).is_ok_and(|metadata| {
+                metadata.is_dir()
+                    && metadata.dev() == parsed.scope.journal_dev
+                    && metadata.ino() == parsed.scope.journal_ino
+            });
+            if !identity_ok {
+                let _ = fs::remove_file(&path);
+                self.journal_cache.remove(&dir);
+                continue;
+            }
+            let mut scope = parsed.scope;
+            restore_saved(&dir, &mut scope);
+            processed += 1;
+            if scope_has_pending(&scope, None) {
+                self.saved.insert(dir.clone(), scope);
+                let _ = self.sync_journal(&dir);
+            } else {
+                self.saved.remove(&dir);
+                self.journal_cache.remove(&dir);
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(processed)
+    }
+
+    fn rel_for_dir(&self, dir: &Path) -> Option<String> {
+        let rel = dir.strip_prefix(&self.root).ok()?;
+        let mut parts = Vec::new();
+        for component in rel.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            parts.push(part.to_str()?);
+        }
+        let rel = parts.join("/");
+        valid_rel_cgroup(&rel).then_some(rel)
+    }
+
+    fn sync_journal(&mut self, dir: &Path) -> io::Result<()> {
+        self.sync_journal_inner(dir, None)
+    }
+
+    fn sync_journal_intent(&mut self, dir: &Path, overrides: &JournalOverrides) -> io::Result<()> {
+        self.sync_journal_inner(dir, Some(overrides))
+    }
+
+    fn sync_journal_inner(
+        &mut self,
+        dir: &Path,
+        overrides: Option<&JournalOverrides>,
+    ) -> io::Result<()> {
+        let Some(config) = self.journal.clone() else {
+            return Ok(());
+        };
+        if !config.active {
+            return Ok(());
+        }
+        let boot_id = config
+            .boot_id
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "boot_id is unavailable"))?;
+        if !valid_boot_id(&boot_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "boot_id is invalid",
+            ));
+        }
+        let rel = self.rel_for_dir(dir).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid cgroup journal path")
+        })?;
+        let path = config
+            .dir
+            .join(format!("{}.journal", journal_file_stem(&rel)));
+        if self.saved.get(dir).is_some_and(|scope| {
+            scope_has_pending(scope, overrides)
+                && (scope.journal_dev == 0 || scope.journal_ino == 0)
+        }) {
+            return Err(io::Error::other("cgroup scope identity is unavailable"));
+        }
+        let bytes = self
+            .saved
+            .get(dir)
+            .and_then(|scope| serialize_journal(scope, &rel, &boot_id, config.uid, overrides));
+        let Some(bytes) = bytes else {
+            if !self.journal_cache.contains_key(dir) {
+                return Ok(());
+            }
+            ensure_journal_dir(&config)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.journal_cache.remove(dir);
+            return Ok(());
+        };
+        let valid = bytes.len() <= 65_536
+            && std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(parse_journal)
+                .is_some_and(|parsed| {
+                    parsed.rel == rel && parsed.boot_id == boot_id && parsed.uid == config.uid
+                });
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup journal state is not serializable",
+            ));
+        }
+        if self.journal_cache.get(dir) == Some(&bytes) {
+            return Ok(());
+        }
+        ensure_journal_dir(&config)?;
+        let tmp = path.with_extension("tmp");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&bytes)?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        self.journal_cache.insert(dir.to_path_buf(), bytes);
+        Ok(())
+    }
+
+    fn delete_journal_for_dir(&mut self, dir: &Path) {
+        let Some(config) = self.journal.clone() else {
+            return;
+        };
+        if !config.active {
+            return;
+        }
+        if let Some(rel) = self.rel_for_dir(dir) {
+            if ensure_journal_dir(&config).is_ok() {
+                let path = config
+                    .dir
+                    .join(format!("{}.journal", journal_file_stem(&rel)));
+                let _ = fs::remove_file(path);
+            }
+        }
+        self.journal_cache.remove(dir);
     }
 
     pub fn cgroup_dir(&self, rel_cgroup: &str) -> Option<PathBuf> {
@@ -670,17 +966,21 @@ impl CgroupManager {
         let dir = match self.dir_or_err(rel_cgroup) {
             Ok(dir) => dir,
             Err(error) if list.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                if let Some(dir) = self.cgroup_dir(rel_cgroup) {
+                    self.saved.remove(&dir);
+                    self.delete_journal_for_dir(&dir);
+                }
                 return Ok(false);
             }
             Err(error) => return Err(error),
         };
         if !dir.join("cpuset.cpus").exists() {
-            if list.is_none() {
-                if let Some(entry) = self.saved.get_mut(&dir) {
-                    entry.cpuset_saved = None;
-                    entry.cpuset_written = None;
-                }
+            if let Some(entry) = self.saved.get_mut(&dir) {
+                entry.cpuset_saved = None;
+                entry.cpuset_written = None;
+                entry.cpuset_prev = None;
             }
+            let _ = self.sync_journal(&dir);
             return Ok(false);
         }
         let _ = self.ensure_saved(&dir);
@@ -693,6 +993,7 @@ impl CgroupManager {
                 let current = read_trim(&dir, "cpuset.cpus");
                 let mut foreign = false;
                 let mut already = false;
+                let mut journal_dirty = false;
                 if let Some(entry) = self.saved.get_mut(&dir) {
                     if entry.cpuset_saved.is_none() {
                         if current.is_some() {
@@ -700,21 +1001,71 @@ impl CgroupManager {
                         } else {
                             entry.cpuset_saved = Some(None);
                         }
-                    } else if entry.cpuset_written.as_deref() != current.as_deref() {
-                        foreign = !(entry.cpuset_written.is_none() && current.is_none());
-                        if foreign {
+                    } else {
+                        let ours = entry.cpuset_written.as_deref() == current.as_deref()
+                            || entry
+                                .cpuset_prev
+                                .as_ref()
+                                .is_some_and(|prev| prev == &current)
+                            || (entry.cpuset_written.is_none()
+                                && entry.cpuset_prev.is_none()
+                                && entry.cpuset_saved.as_ref() == Some(&current));
+                        if !ours {
+                            foreign = true;
                             entry.cpuset_saved = None;
                             entry.cpuset_written = None;
+                            entry.cpuset_prev = None;
+                            journal_dirty = true;
                         }
                     }
-                    already = entry.cpuset_written.as_deref() == Some(trimmed)
-                        && current.as_deref() == Some(trimmed);
+                    already = !foreign
+                        && current.as_deref() == Some(trimmed)
+                        && (entry.cpuset_written.as_deref() == Some(trimmed)
+                            || entry
+                                .cpuset_prev
+                                .as_ref()
+                                .is_some_and(|prev| prev.as_deref() == Some(trimmed))
+                            || entry
+                                .cpuset_saved
+                                .as_ref()
+                                .is_some_and(|original| original.as_deref() == Some(trimmed)));
+                    if already
+                        && (entry.cpuset_written.as_deref() != Some(trimmed)
+                            || entry.cpuset_prev.is_some())
+                    {
+                        entry.cpuset_written = Some(trimmed.to_string());
+                        entry.cpuset_prev = None;
+                        journal_dirty = true;
+                    }
                 }
                 if foreign {
+                    if journal_dirty {
+                        let _ = self.sync_journal(&dir);
+                    }
                     return Ok(false);
                 }
                 if already {
+                    if journal_dirty {
+                        let _ = self.sync_journal(&dir);
+                    }
                     return Ok(true);
+                }
+                let previous_prev = self
+                    .saved
+                    .get(&dir)
+                    .and_then(|entry| entry.cpuset_prev.clone());
+                if let Some(entry) = self.saved.get_mut(&dir) {
+                    entry.cpuset_prev = Some(current.clone());
+                }
+                let overrides = JournalOverrides {
+                    cpuset: Some(trimmed.to_string()),
+                    ..JournalOverrides::default()
+                };
+                if let Err(error) = self.sync_journal_intent(&dir, &overrides) {
+                    if let Some(entry) = self.saved.get_mut(&dir) {
+                        entry.cpuset_prev = previous_prev;
+                    }
+                    return Err(error);
                 }
                 if let Err(e) = fs::write(dir.join("cpuset.cpus"), trimmed) {
                     if matches!(
@@ -723,25 +1074,44 @@ impl CgroupManager {
                     ) {
                         self.cpuset_disabled = true;
                     }
+                    let now = read_trim(&dir, "cpuset.cpus");
+                    if let Some(entry) = self.saved.get_mut(&dir) {
+                        entry.cpuset_prev = None;
+                        if now.as_deref() == Some(trimmed) {
+                            entry.cpuset_written = Some(trimmed.to_string());
+                        } else if now != current {
+                            entry.cpuset_saved = None;
+                            entry.cpuset_written = None;
+                        }
+                    }
+                    let _ = self.sync_journal(&dir);
                     return Err(e);
                 }
+                let actual = read_trim(&dir, "cpuset.cpus").unwrap_or_else(|| trimmed.to_string());
                 if let Some(entry) = self.saved.get_mut(&dir) {
-                    entry.cpuset_written = Some(trimmed.to_string());
+                    entry.cpuset_written = Some(actual);
+                    entry.cpuset_prev = None;
                 }
+                let _ = self.sync_journal(&dir);
                 Ok(true)
             }
             None => {
-                let Some(entry) = self.saved.get_mut(&dir) else {
-                    return Ok(true);
-                };
-                match restore_cpuset_field(&dir, entry) {
-                    Ok(restored) => {
-                        entry.cpuset_saved = None;
-                        entry.cpuset_written = None;
-                        Ok(restored)
+                let restored = {
+                    let Some(entry) = self.saved.get_mut(&dir) else {
+                        return Ok(true);
+                    };
+                    match restore_cpuset_field(&dir, entry) {
+                        Ok(restored) => {
+                            entry.cpuset_saved = None;
+                            entry.cpuset_written = None;
+                            entry.cpuset_prev = None;
+                            Ok(restored)
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                }
+                };
+                let _ = self.sync_journal(&dir);
+                restored
             }
         }
     }
@@ -828,9 +1198,17 @@ impl CgroupManager {
         let dir = self.cgroup_dir(rel_cgroup).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid relative cgroup path")
         })?;
-        if let Some(saved) = self.saved.remove(&dir) {
+        if let Some(mut saved) = self.saved.remove(&dir) {
             if dir.is_dir() {
-                restore_saved(&dir, &saved);
+                restore_saved(&dir, &mut saved);
+                if scope_has_pending(&saved, None) {
+                    self.saved.insert(dir.clone(), saved);
+                    let _ = self.sync_journal(&dir);
+                } else {
+                    self.delete_journal_for_dir(&dir);
+                }
+            } else {
+                self.delete_journal_for_dir(&dir);
             }
         }
         Ok(())
@@ -838,8 +1216,22 @@ impl CgroupManager {
 
     pub fn restore_all(&mut self) {
         let saved = std::mem::take(&mut self.saved);
-        for (dir, scope) in saved {
-            restore_saved(&dir, &scope);
+        let mut retained = HashMap::new();
+        for (dir, mut scope) in saved {
+            if dir.is_dir() {
+                restore_saved(&dir, &mut scope);
+                if scope_has_pending(&scope, None) {
+                    retained.insert(dir, scope);
+                } else {
+                    self.delete_journal_for_dir(&dir);
+                }
+            } else {
+                self.delete_journal_for_dir(&dir);
+            }
+        }
+        self.saved = retained;
+        for dir in self.saved.keys().cloned().collect::<Vec<_>>() {
+            let _ = self.sync_journal(&dir);
         }
     }
 
@@ -1132,9 +1524,11 @@ impl CgroupManager {
                 for entry in scope.io_devices.values_mut() {
                     entry.latency_overlay[source.index()] = None;
                     entry.latency_written = None;
+                    entry.latency_prev = None;
                     entry.latency_foreign = false;
                 }
             }
+            let _ = self.sync_journal(dir);
             return Ok(0);
         };
         let max_map = read_io_max_map(dir).unwrap_or_default();
@@ -1143,6 +1537,7 @@ impl CgroupManager {
             return Ok(0);
         }
         let mut planned: Vec<IoLatencyPlan> = Vec::new();
+        let mut journal_dirty = false;
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "cgroup scope is not tracked")
@@ -1163,9 +1558,15 @@ impl CgroupManager {
                     continue;
                 }
                 let expected = entry.latency_written.unwrap_or(entry.latency_original);
-                if entry.latency_foreign || current != expected {
+                if entry.latency_foreign
+                    || (current != expected && Some(current) != entry.latency_prev)
+                {
+                    journal_dirty |= !entry.latency_foreign
+                        || entry.latency_written.is_some()
+                        || entry.latency_prev.is_some();
                     entry.latency_foreign = true;
                     entry.latency_written = None;
+                    entry.latency_prev = None;
                     entry.latency_overlay[source.index()] = None;
                     continue;
                 }
@@ -1174,6 +1575,32 @@ impl CgroupManager {
             }
         }
 
+        let planned_snapshot = planned.clone();
+        if planned.iter().any(|(_, before, desired)| before != desired) {
+            let mut overrides = JournalOverrides::default();
+            let mut previous_prevs = Vec::new();
+            if let Some(scope) = self.saved.get_mut(dir) {
+                for (device, before, desired) in &planned {
+                    if before != desired {
+                        overrides.latency.insert(device.clone(), *desired);
+                        if let Some(entry) = scope.io_devices.get_mut(device) {
+                            previous_prevs.push((device.clone(), entry.latency_prev));
+                            entry.latency_prev = Some(*before);
+                        }
+                    }
+                }
+            }
+            if let Err(error) = self.sync_journal_intent(dir, &overrides) {
+                if let Some(scope) = self.saved.get_mut(dir) {
+                    for (device, prev) in previous_prevs {
+                        if let Some(entry) = scope.io_devices.get_mut(&device) {
+                            entry.latency_prev = prev;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        }
         let mut applied: Vec<IoLatencyApplied> = Vec::new();
         let mut unchanged: Vec<(String, Option<u64>)> = Vec::new();
         for (device, before, desired) in planned {
@@ -1190,8 +1617,11 @@ impl CgroupManager {
                         .and_then(|scope| scope.io_devices.get_mut(&device))
                     {
                         entry.latency_unsupported = true;
+                        entry.latency_written = None;
+                        entry.latency_prev = None;
                         entry.latency_overlay[source.index()] = None;
                     }
+                    journal_dirty = true;
                     continue;
                 }
                 for (done_device, done_before, _, done_actual) in applied.iter().rev() {
@@ -1204,6 +1634,31 @@ impl CgroupManager {
                         );
                     }
                 }
+                let mut reconcile = applied.clone();
+                reconcile.push((device.clone(), before, desired, desired));
+                if let Some(scope) = self.saved.get_mut(dir) {
+                    for (planned_device, _, _) in &planned_snapshot {
+                        if let Some(entry) = scope.io_devices.get_mut(planned_device) {
+                            entry.latency_prev = None;
+                        }
+                    }
+                    for (done_device, done_before, _, done_actual) in &reconcile {
+                        let now = read_io_latency_map(dir)
+                            .and_then(|map| map.get(done_device).copied().flatten());
+                        if let Some(entry) = scope.io_devices.get_mut(done_device) {
+                            if now == *done_actual || now == *done_before {
+                                entry.latency_written = Some(now);
+                                entry.latency_foreign = false;
+                            } else {
+                                entry.latency_foreign = true;
+                                entry.latency_written = None;
+                                entry.latency_overlay[source.index()] = None;
+                            }
+                            entry.latency_prev = None;
+                        }
+                    }
+                }
+                let _ = self.sync_journal(dir);
                 return Err(error);
             }
             let actual = read_io_latency_map(dir)
@@ -1217,18 +1672,26 @@ impl CgroupManager {
                 {
                     entry.latency_foreign = true;
                     entry.latency_written = None;
+                    entry.latency_prev = None;
                     entry.latency_overlay[source.index()] = None;
                 }
+                journal_dirty = true;
                 continue;
             }
             applied.push((device, before, desired, actual));
         }
         let count = applied.len() + unchanged.len();
+        let mut need_sync = journal_dirty
+            || planned_snapshot
+                .iter()
+                .any(|(_, before, desired)| before != desired);
         if let Some(scope) = self.saved.get_mut(dir) {
             for (device, current) in unchanged {
                 if let Some(entry) = scope.io_devices.get_mut(&device) {
                     entry.latency_overlay[source.index()] = candidate;
                     entry.latency_written = Some(current);
+                    need_sync |= entry.latency_prev.is_some();
+                    entry.latency_prev = None;
                     entry.latency_foreign = false;
                 }
             }
@@ -1236,9 +1699,13 @@ impl CgroupManager {
                 if let Some(entry) = scope.io_devices.get_mut(&device) {
                     entry.latency_overlay[source.index()] = candidate;
                     entry.latency_written = Some(actual);
+                    entry.latency_prev = None;
                     entry.latency_foreign = false;
                 }
             }
+        }
+        if need_sync {
+            let _ = self.sync_journal(dir);
         }
         Ok(count)
     }
@@ -1255,9 +1722,11 @@ impl CgroupManager {
                 for entry in scope.io_devices.values_mut() {
                     entry.max_overlay[source.index()] = None;
                     entry.max_written = None;
+                    entry.max_prev = None;
                     entry.max_foreign = false;
                 }
             }
+            let _ = self.sync_journal(dir);
             return Ok(0);
         };
         let latency_map = read_io_latency_map(dir).unwrap_or_default();
@@ -1266,6 +1735,7 @@ impl CgroupManager {
             return Ok(0);
         }
         let mut planned: Vec<IoMaxPlan> = Vec::new();
+        let mut journal_dirty = false;
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "cgroup scope is not tracked")
@@ -1286,9 +1756,13 @@ impl CgroupManager {
                     continue;
                 }
                 let expected = entry.max_written.unwrap_or(entry.max_original);
-                if entry.max_foreign || current != expected {
+                if entry.max_foreign || (current != expected && Some(current) != entry.max_prev) {
+                    journal_dirty |= !entry.max_foreign
+                        || entry.max_written.is_some()
+                        || entry.max_prev.is_some();
                     entry.max_foreign = true;
                     entry.max_written = None;
+                    entry.max_prev = None;
                     entry.max_overlay[source.index()] = None;
                     continue;
                 }
@@ -1297,6 +1771,32 @@ impl CgroupManager {
             }
         }
 
+        let planned_snapshot = planned.clone();
+        if planned.iter().any(|(_, before, desired)| before != desired) {
+            let mut overrides = JournalOverrides::default();
+            let mut previous_prevs = Vec::new();
+            if let Some(scope) = self.saved.get_mut(dir) {
+                for (device, before, desired) in &planned {
+                    if before != desired {
+                        overrides.max.insert(device.clone(), *desired);
+                        if let Some(entry) = scope.io_devices.get_mut(device) {
+                            previous_prevs.push((device.clone(), entry.max_prev));
+                            entry.max_prev = Some(*before);
+                        }
+                    }
+                }
+            }
+            if let Err(error) = self.sync_journal_intent(dir, &overrides) {
+                if let Some(scope) = self.saved.get_mut(dir) {
+                    for (device, prev) in previous_prevs {
+                        if let Some(entry) = scope.io_devices.get_mut(&device) {
+                            entry.max_prev = prev;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        }
         let mut applied: Vec<IoMaxApplied> = Vec::new();
         let mut unchanged: Vec<(String, IoLimits)> = Vec::new();
         for (device, before, desired) in planned {
@@ -1312,8 +1812,11 @@ impl CgroupManager {
                         .and_then(|scope| scope.io_devices.get_mut(&device))
                     {
                         entry.max_unsupported = true;
+                        entry.max_written = None;
+                        entry.max_prev = None;
                         entry.max_overlay[source.index()] = None;
                     }
+                    journal_dirty = true;
                     continue;
                 }
                 for (done_device, done_before, _, done_actual) in applied.iter().rev() {
@@ -1325,6 +1828,32 @@ impl CgroupManager {
                             fs::write(dir.join("io.max"), io_max_line(done_device, *done_before));
                     }
                 }
+                let mut reconcile = applied.clone();
+                reconcile.push((device.clone(), before, desired, desired));
+                if let Some(scope) = self.saved.get_mut(dir) {
+                    for (planned_device, _, _) in &planned_snapshot {
+                        if let Some(entry) = scope.io_devices.get_mut(planned_device) {
+                            entry.max_prev = None;
+                        }
+                    }
+                    for (done_device, done_before, _, done_actual) in &reconcile {
+                        let now = read_io_max_map(dir)
+                            .and_then(|map| map.get(done_device).copied())
+                            .unwrap_or_default();
+                        if let Some(entry) = scope.io_devices.get_mut(done_device) {
+                            if now == *done_actual || now == *done_before {
+                                entry.max_written = Some(now);
+                                entry.max_foreign = false;
+                            } else {
+                                entry.max_foreign = true;
+                                entry.max_written = None;
+                                entry.max_overlay[source.index()] = None;
+                            }
+                            entry.max_prev = None;
+                        }
+                    }
+                }
+                let _ = self.sync_journal(dir);
                 return Err(error);
             }
             let actual = read_io_max_map(dir)
@@ -1338,18 +1867,26 @@ impl CgroupManager {
                 {
                     entry.max_foreign = true;
                     entry.max_written = None;
+                    entry.max_prev = None;
                     entry.max_overlay[source.index()] = None;
                 }
+                journal_dirty = true;
                 continue;
             }
             applied.push((device, before, desired, actual));
         }
         let count = applied.len() + unchanged.len();
+        let mut need_sync = journal_dirty
+            || planned_snapshot
+                .iter()
+                .any(|(_, before, desired)| before != desired);
         if let Some(scope) = self.saved.get_mut(dir) {
             for (device, current) in unchanged {
                 if let Some(entry) = scope.io_devices.get_mut(&device) {
                     entry.max_overlay[source.index()] = candidate;
                     entry.max_written = Some(current);
+                    need_sync |= entry.max_prev.is_some();
+                    entry.max_prev = None;
                     entry.max_foreign = false;
                 }
             }
@@ -1357,9 +1894,13 @@ impl CgroupManager {
                 if let Some(entry) = scope.io_devices.get_mut(&device) {
                     entry.max_overlay[source.index()] = candidate;
                     entry.max_written = Some(actual);
+                    entry.max_prev = None;
                     entry.max_foreign = false;
                 }
             }
+        }
+        if need_sync {
+            let _ = self.sync_journal(dir);
         }
         Ok(count)
     }
@@ -1392,23 +1933,27 @@ impl CgroupManager {
         require_all: bool,
     ) -> io::Result<()> {
         let mut planned = Vec::with_capacity(writes.len());
+        let mut journal_dirty = false;
+        let mut planning_error = None;
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "cgroup scope is not tracked")
             })?;
             for (name, desired) in writes {
                 let Some(index) = FIELD_NAMES.iter().position(|field| field == name) else {
-                    return Err(io::Error::new(
+                    planning_error = Some(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "unmanaged cgroup field",
                     ));
+                    break;
                 };
                 if !dir.join(name).exists() {
                     if require_all {
-                        return Err(io::Error::new(
+                        planning_error = Some(io::Error::new(
                             io::ErrorKind::NotFound,
                             "cgroup controller field is missing",
                         ));
+                        break;
                     }
                     continue;
                 }
@@ -1416,16 +1961,25 @@ impl CgroupManager {
                 let expected = scope.written[index]
                     .clone()
                     .or_else(|| saved_value(scope, index).map(str::to_owned));
+                let prev_matches = scope.journal_prev[index].as_ref().is_some_and(|prev| {
+                    option_values_equal(name, current.as_deref(), prev.as_deref())
+                });
                 if scope.foreign_mask & (1 << index) != 0
-                    || !option_values_equal(name, current.as_deref(), expected.as_deref())
+                    || (!option_values_equal(name, current.as_deref(), expected.as_deref())
+                        && !prev_matches)
                 {
+                    journal_dirty |= scope.foreign_mask & (1 << index) == 0
+                        || scope.written[index].is_some()
+                        || scope.journal_prev[index].is_some();
                     scope.foreign_mask |= 1 << index;
                     scope.written[index] = None;
+                    scope.journal_prev[index] = None;
                     if require_all {
-                        return Err(io::Error::new(
+                        planning_error = Some(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "cgroup field is owned by another controller",
                         ));
+                        break;
                     }
                     continue;
                 }
@@ -1444,6 +1998,37 @@ impl CgroupManager {
             }
         }
 
+        if let Some(error) = planning_error {
+            if journal_dirty {
+                let _ = self.sync_journal(dir);
+            }
+            return Err(error);
+        }
+        if planned.is_empty() {
+            if journal_dirty {
+                let _ = self.sync_journal(dir);
+            }
+            return Ok(());
+        }
+        let planned_snapshot = planned.clone();
+        let mut overrides = JournalOverrides::default();
+        let mut previous_prevs = Vec::new();
+        if let Some(scope) = self.saved.get_mut(dir) {
+            for write in &planned {
+                overrides.fields[write.index] = Some(write.desired.clone());
+                previous_prevs.push((write.index, scope.journal_prev[write.index].clone()));
+                scope.journal_prev[write.index] = Some(write.before.clone());
+            }
+        }
+        if let Err(error) = self.sync_journal_intent(dir, &overrides) {
+            if let Some(scope) = self.saved.get_mut(dir) {
+                for (index, prev) in previous_prevs {
+                    scope.journal_prev[index] = prev;
+                }
+            }
+            return Err(error);
+        }
+
         let mut applied: Vec<(PlannedWrite, String)> = Vec::with_capacity(planned.len());
         for write in planned {
             if let Err(error) = fs::write(dir.join(write.name), &write.desired) {
@@ -1456,6 +2041,34 @@ impl CgroupManager {
                             fs::write(dir.join(done.name), done.before.as_deref().unwrap_or("\n"));
                     }
                 }
+                let mut reconcile = applied.clone();
+                reconcile.push((write.clone(), write.desired.clone()));
+                if let Some(scope) = self.saved.get_mut(dir) {
+                    for (done, actual) in &reconcile {
+                        let now = read_trim(dir, done.name);
+                        scope.journal_prev[done.index] = None;
+                        if now
+                            .as_deref()
+                            .is_some_and(|value| values_equal(done.name, value, actual))
+                        {
+                            scope.written[done.index] = now;
+                            scope.foreign_mask &= !(1 << done.index);
+                        } else if option_values_equal(
+                            done.name,
+                            now.as_deref(),
+                            done.before.as_deref(),
+                        ) {
+                            // The previous ownership value is current again.
+                        } else {
+                            scope.foreign_mask |= 1 << done.index;
+                            scope.written[done.index] = None;
+                        }
+                    }
+                    for planned_write in &planned_snapshot {
+                        scope.journal_prev[planned_write.index] = None;
+                    }
+                }
+                let _ = self.sync_journal(dir);
                 return Err(error);
             }
             let actual = read_trim(dir, write.name).unwrap_or_else(|| write.desired.clone());
@@ -1464,12 +2077,25 @@ impl CgroupManager {
         if let Some(scope) = self.saved.get_mut(dir) {
             for (write, actual) in applied {
                 scope.written[write.index] = Some(actual);
+                scope.journal_prev[write.index] = None;
             }
         }
+        let _ = self.sync_journal(dir);
         Ok(())
     }
 
     fn ensure_saved(&mut self, dir: &Path) -> &SavedScope {
+        if self.saved.contains_key(dir) {
+            let scope = self.saved.get_mut(dir).unwrap();
+            if scope.journal_dev == 0 || scope.journal_ino == 0 {
+                if let Ok(metadata) = fs::metadata(dir) {
+                    scope.journal_dev = metadata.dev();
+                    scope.journal_ino = metadata.ino();
+                }
+            }
+            return self.saved.get(dir).unwrap();
+        }
+        let metadata = fs::metadata(dir).ok();
         self.saved
             .entry(dir.to_path_buf())
             .or_insert_with(|| SavedScope {
@@ -1483,8 +2109,12 @@ impl CgroupManager {
                 cgroup_freeze: read_trim(dir, "cgroup.freeze"),
                 cpuset_saved: None,
                 cpuset_written: None,
+                cpuset_prev: None,
                 memory_high_dynamic: false,
                 written: Default::default(),
+                journal_prev: Default::default(),
+                journal_dev: metadata.as_ref().map_or(0, |metadata| metadata.dev()),
+                journal_ino: metadata.as_ref().map_or(0, |metadata| metadata.ino()),
                 foreign_mask: 0,
                 base: Default::default(),
                 overlay: Default::default(),
@@ -1497,6 +2127,492 @@ impl Drop for CgroupManager {
     fn drop(&mut self) {
         self.restore_all();
     }
+}
+
+fn valid_boot_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn journal_file_stem(rel: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in rel.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn ensure_journal_dir(config: &JournalConfig) -> io::Result<()> {
+    if !config.dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cgroup journal directory must be absolute",
+        ));
+    }
+    match fs::symlink_metadata(&config.dir) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.uid() != config.uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cgroup journal directory is not owned by this user",
+                ));
+            }
+            if metadata.mode() & 0o077 != 0 {
+                fs::set_permissions(&config.dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&config.dir)?;
+            fs::set_permissions(&config.dir, fs::Permissions::from_mode(0o700))?;
+            let metadata = fs::symlink_metadata(&config.dir)?;
+            if !metadata.is_dir() || metadata.uid() != config.uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cgroup journal directory is not owned by this user",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_journal_file(path: &Path) -> Option<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 65_536 {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn escape_journal_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn decode_journal_value(value: &str) -> Option<String> {
+    if value.len() > 512 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.len() > 512 || decoded.chars().any(|ch| ch.is_control()) {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn encode_opt_str(value: Option<&str>) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(value) => format!("+{}", escape_journal_value(value)),
+    }
+}
+
+fn decode_opt_str(value: &str) -> Option<Option<String>> {
+    if value == "-" {
+        return Some(None);
+    }
+    decode_journal_value(value.strip_prefix('+')?).map(Some)
+}
+
+fn encode_outer_str(value: Option<&Option<String>>) -> String {
+    match value {
+        None => "?".to_string(),
+        Some(value) => encode_opt_str(value.as_deref()),
+    }
+}
+
+fn decode_outer_str(value: &str) -> Option<Option<Option<String>>> {
+    if value == "?" {
+        Some(None)
+    } else {
+        decode_opt_str(value).map(Some)
+    }
+}
+
+fn decode_u64_token(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn encode_opt_u64(value: Option<u64>) -> String {
+    value.map_or_else(|| "-".to_string(), |value| value.to_string())
+}
+
+fn decode_opt_u64(value: &str) -> Option<Option<u64>> {
+    if value == "-" {
+        Some(None)
+    } else {
+        decode_u64_token(value).map(Some)
+    }
+}
+
+fn encode_outer_u64(value: Option<Option<u64>>) -> String {
+    match value {
+        None => "?".to_string(),
+        Some(value) => encode_opt_u64(value),
+    }
+}
+
+fn decode_outer_u64(value: &str) -> Option<Option<Option<u64>>> {
+    if value == "?" {
+        Some(None)
+    } else {
+        decode_opt_u64(value).map(Some)
+    }
+}
+
+fn encode_limits(value: IoLimits) -> String {
+    [value.rbps, value.wbps, value.riops, value.wiops]
+        .into_iter()
+        .map(encode_opt_u64)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_limits(value: &str) -> Option<IoLimits> {
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(IoLimits {
+        rbps: decode_opt_u64(parts[0])?,
+        wbps: decode_opt_u64(parts[1])?,
+        riops: decode_opt_u64(parts[2])?,
+        wiops: decode_opt_u64(parts[3])?,
+    })
+}
+
+fn encode_outer_limits(value: Option<IoLimits>) -> String {
+    value.map_or_else(|| "?".to_string(), encode_limits)
+}
+
+fn decode_outer_limits(value: &str) -> Option<Option<IoLimits>> {
+    if value == "?" {
+        Some(None)
+    } else {
+        decode_limits(value).map(Some)
+    }
+}
+
+fn decode_bool(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn field_pending(scope: &SavedScope, index: usize, overrides: Option<&JournalOverrides>) -> bool {
+    if scope.foreign_mask & (1 << index) != 0 {
+        return false;
+    }
+    let written = overrides
+        .and_then(|overrides| overrides.fields[index].as_deref())
+        .or(scope.written[index].as_deref());
+    let Some(written) = written else {
+        return false;
+    };
+    let original = saved_value(scope, index).unwrap_or(FIELD_DEFAULTS[index]);
+    !values_equal(FIELD_NAMES[index], written, original)
+        || scope.journal_prev[index].as_ref().is_some_and(|prev| {
+            !option_values_equal(FIELD_NAMES[index], prev.as_deref(), Some(original))
+        })
+}
+
+fn cpuset_pending(scope: &SavedScope, overrides: Option<&JournalOverrides>) -> bool {
+    let Some(original) = scope.cpuset_saved.as_ref() else {
+        return false;
+    };
+    let written = overrides
+        .and_then(|overrides| overrides.cpuset.as_deref())
+        .or(scope.cpuset_written.as_deref());
+    let Some(written) = written else {
+        return false;
+    };
+    original.as_deref() != Some(written)
+        || scope
+            .cpuset_prev
+            .as_ref()
+            .is_some_and(|prev| prev != original)
+}
+
+fn latency_pending(
+    device: &str,
+    entry: &SavedIoDevice,
+    overrides: Option<&JournalOverrides>,
+) -> bool {
+    if entry.latency_foreign {
+        return false;
+    }
+    let written = match overrides.and_then(|overrides| overrides.latency.get(device)) {
+        Some(value) => Some(*value),
+        None => entry.latency_written,
+    };
+    let Some(written) = written else {
+        return false;
+    };
+    written != entry.latency_original
+        || entry
+            .latency_prev
+            .is_some_and(|prev| prev != entry.latency_original)
+}
+
+fn max_pending(device: &str, entry: &SavedIoDevice, overrides: Option<&JournalOverrides>) -> bool {
+    if entry.max_foreign {
+        return false;
+    }
+    let written = match overrides.and_then(|overrides| overrides.max.get(device)) {
+        Some(value) => Some(*value),
+        None => entry.max_written,
+    };
+    let Some(written) = written else {
+        return false;
+    };
+    written != entry.max_original
+        || entry
+            .max_prev
+            .is_some_and(|prev| prev != entry.max_original)
+}
+
+fn scope_has_pending(scope: &SavedScope, overrides: Option<&JournalOverrides>) -> bool {
+    (0..8).any(|index| field_pending(scope, index, overrides))
+        || cpuset_pending(scope, overrides)
+        || scope.io_devices.iter().any(|(device, entry)| {
+            latency_pending(device, entry, overrides) || max_pending(device, entry, overrides)
+        })
+}
+
+fn serialize_journal(
+    scope: &SavedScope,
+    rel: &str,
+    boot_id: &str,
+    uid: u32,
+    overrides: Option<&JournalOverrides>,
+) -> Option<Vec<u8>> {
+    if scope.journal_dev == 0 || scope.journal_ino == 0 || !scope_has_pending(scope, overrides) {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "syszen-cgroup-journal\t1\t{boot_id}\t{uid}\t{rel}\t{}\t{}",
+        scope.journal_dev, scope.journal_ino
+    )];
+    for index in 0..8 {
+        let written = overrides
+            .and_then(|overrides| overrides.fields[index].as_deref())
+            .or(scope.written[index].as_deref());
+        lines.push(format!(
+            "F\t{index}\t{}\t{}\t{}\t{}",
+            encode_opt_str(saved_value(scope, index)),
+            encode_outer_str(scope.journal_prev[index].as_ref()),
+            encode_opt_str(written),
+            u8::from(scope.foreign_mask & (1 << index) != 0)
+        ));
+    }
+    let cpuset_written = overrides
+        .and_then(|overrides| overrides.cpuset.as_deref())
+        .or(scope.cpuset_written.as_deref());
+    lines.push(format!(
+        "C\t{}\t{}\t{}",
+        encode_outer_str(scope.cpuset_saved.as_ref()),
+        encode_outer_str(scope.cpuset_prev.as_ref()),
+        encode_opt_str(cpuset_written)
+    ));
+    let mut devices: Vec<(&String, &SavedIoDevice)> = scope.io_devices.iter().collect();
+    devices.sort_by(|left, right| left.0.cmp(right.0));
+    for (device, entry) in &devices {
+        if latency_pending(device, entry, overrides) || max_pending(device, entry, overrides) {
+            let written = match overrides.and_then(|overrides| overrides.latency.get(*device)) {
+                Some(value) => Some(*value),
+                None => entry.latency_written,
+            };
+            lines.push(format!(
+                "L\t{device}\t{}\t{}\t{}\t{}\t{}",
+                encode_opt_u64(entry.latency_original),
+                encode_outer_u64(entry.latency_prev),
+                encode_outer_u64(written),
+                u8::from(entry.latency_foreign),
+                u8::from(entry.latency_unsupported)
+            ));
+        }
+    }
+    for (device, entry) in &devices {
+        if latency_pending(device, entry, overrides) || max_pending(device, entry, overrides) {
+            let written = match overrides.and_then(|overrides| overrides.max.get(*device)) {
+                Some(value) => Some(*value),
+                None => entry.max_written,
+            };
+            lines.push(format!(
+                "M\t{device}\t{}\t{}\t{}\t{}\t{}",
+                encode_limits(entry.max_original),
+                encode_outer_limits(entry.max_prev),
+                encode_outer_limits(written),
+                u8::from(entry.max_foreign),
+                u8::from(entry.max_unsupported)
+            ));
+        }
+    }
+    Some(format!("{}\n", lines.join("\n")).into_bytes())
+}
+
+struct ParsedJournal {
+    boot_id: String,
+    uid: u32,
+    rel: String,
+    scope: SavedScope,
+}
+
+fn parse_journal(text: &str) -> Option<ParsedJournal> {
+    if text.len() > 65_536
+        || !text.ends_with('\n')
+        || text.contains('\r')
+        || text.contains(char::from(0))
+    {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if !(10..=512).contains(&lines.len())
+        || lines
+            .iter()
+            .any(|line| line.is_empty() || line.len() > 1024)
+    {
+        return None;
+    }
+    let header: Vec<&str> = lines[0].split('\t').collect();
+    if header.len() != 7
+        || header[0] != "syszen-cgroup-journal"
+        || header[1] != "1"
+        || !valid_boot_id(header[2])
+        || !valid_rel_cgroup(header[4])
+    {
+        return None;
+    }
+    let uid = u32::try_from(decode_u64_token(header[3])?).ok()?;
+    let dev = decode_u64_token(header[5])?;
+    let ino = decode_u64_token(header[6])?;
+    if dev == 0 || ino == 0 {
+        return None;
+    }
+    let mut scope = SavedScope {
+        journal_dev: dev,
+        journal_ino: ino,
+        ..SavedScope::default()
+    };
+    for index in 0..8 {
+        let parts: Vec<&str> = lines[index + 1].split('\t').collect();
+        if parts.len() != 6 || parts[0] != "F" || decode_u64_token(parts[1])? != index as u64 {
+            return None;
+        }
+        let original = decode_opt_str(parts[2])?;
+        scope.journal_prev[index] = decode_outer_str(parts[3])?;
+        scope.written[index] = decode_opt_str(parts[4])?;
+        if decode_bool(parts[5])? {
+            scope.foreign_mask |= 1 << index;
+        }
+        match index {
+            0 => scope.cpu_weight = original,
+            1 => scope.io_weight = original,
+            2 => scope.cpu_idle = original,
+            3 => scope.cpu_uclamp_min = original,
+            4 => scope.cpu_uclamp_max = original,
+            5 => scope.memory_low = original,
+            6 => scope.memory_high = original,
+            _ => scope.cgroup_freeze = original,
+        }
+    }
+    let parts: Vec<&str> = lines[9].split('\t').collect();
+    if parts.len() != 4 || parts[0] != "C" {
+        return None;
+    }
+    scope.cpuset_saved = decode_outer_str(parts[1])?;
+    scope.cpuset_prev = decode_outer_str(parts[2])?;
+    scope.cpuset_written = decode_opt_str(parts[3])?;
+    let mut seen_max = false;
+    let mut last_latency: Option<&str> = None;
+    let mut last_max: Option<&str> = None;
+    for line in &lines[10..] {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 7 || !valid_io_device(parts[1]) {
+            return None;
+        }
+        let device = parts[1];
+        match parts[0] {
+            "L" if !seen_max => {
+                if last_latency.is_some_and(|last| device <= last) {
+                    return None;
+                }
+                last_latency = Some(device);
+                let entry = scope.io_devices.entry(device.to_owned()).or_default();
+                entry.latency_original = decode_opt_u64(parts[2])?;
+                entry.latency_prev = decode_outer_u64(parts[3])?;
+                entry.latency_written = decode_outer_u64(parts[4])?;
+                entry.latency_foreign = decode_bool(parts[5])?;
+                entry.latency_unsupported = decode_bool(parts[6])?;
+            }
+            "M" => {
+                seen_max = true;
+                if last_max.is_some_and(|last| device <= last) {
+                    return None;
+                }
+                last_max = Some(device);
+                let entry = scope.io_devices.entry(device.to_owned()).or_default();
+                entry.max_original = decode_limits(parts[2])?;
+                entry.max_prev = decode_outer_limits(parts[3])?;
+                entry.max_written = decode_outer_limits(parts[4])?;
+                entry.max_foreign = decode_bool(parts[5])?;
+                entry.max_unsupported = decode_bool(parts[6])?;
+            }
+            _ => return None,
+        }
+    }
+    Some(ParsedJournal {
+        boot_id: header[2].to_owned(),
+        uid,
+        rel: header[4].to_owned(),
+        scope,
+    })
 }
 
 fn valid_rel_cgroup(rel: &str) -> bool {
@@ -1855,73 +2971,185 @@ fn io_unsupported_error(error: &io::Error) -> bool {
     )
 }
 
-fn restore_io_saved(dir: &Path, saved: &SavedScope) {
-    let latency_map = read_io_latency_map(dir).unwrap_or_default();
-    let max_map = read_io_max_map(dir).unwrap_or_default();
-    for (device, entry) in &saved.io_devices {
-        if !entry.latency_foreign && !entry.latency_unsupported {
-            if let Some(written) = entry.latency_written {
-                let current = latency_map.get(device).copied().flatten();
-                if current == written && written != entry.latency_original {
-                    let _ = fs::write(
-                        dir.join("io.latency"),
-                        format!(
-                            "{} target={}\n",
-                            device,
-                            entry.latency_original.unwrap_or(0)
-                        ),
-                    );
+fn restore_io_saved(dir: &Path, saved: &mut SavedScope) {
+    let latency_map = read_io_latency_map(dir);
+    let max_map = read_io_max_map(dir);
+    for (device, entry) in &mut saved.io_devices {
+        if entry.latency_foreign || entry.latency_unsupported {
+            entry.latency_written = None;
+            entry.latency_prev = None;
+        } else if entry.latency_written.is_some() || entry.latency_prev.is_some() {
+            match latency_map
+                .as_ref()
+                .map(|map| map.get(device).copied().flatten())
+            {
+                None => {
+                    entry.latency_written = None;
+                    entry.latency_prev = None;
+                }
+                Some(current) if current == entry.latency_original => {
+                    entry.latency_written = None;
+                    entry.latency_prev = None;
+                }
+                Some(current)
+                    if Some(current) == entry.latency_written
+                        || Some(current) == entry.latency_prev =>
+                {
+                    let path = dir.join("io.latency");
+                    if fs::write(
+                        &path,
+                        format!("{} target={}", device, entry.latency_original.unwrap_or(0)),
+                    )
+                    .is_ok()
+                        || !path.exists()
+                    {
+                        entry.latency_written = None;
+                        entry.latency_prev = None;
+                    }
+                }
+                Some(_) => {
+                    entry.latency_foreign = true;
+                    entry.latency_written = None;
+                    entry.latency_prev = None;
                 }
             }
         }
-        if !entry.max_foreign && !entry.max_unsupported {
-            if let Some(written) = entry.max_written {
-                let current = max_map.get(device).copied().unwrap_or_default();
-                if current == written && written != entry.max_original {
-                    let _ = fs::write(dir.join("io.max"), io_max_line(device, entry.max_original));
+        if entry.max_foreign || entry.max_unsupported {
+            entry.max_written = None;
+            entry.max_prev = None;
+        } else if entry.max_written.is_some() || entry.max_prev.is_some() {
+            match max_map
+                .as_ref()
+                .map(|map| map.get(device).copied().unwrap_or_default())
+            {
+                None => {
+                    entry.max_written = None;
+                    entry.max_prev = None;
+                }
+                Some(current) if current == entry.max_original => {
+                    entry.max_written = None;
+                    entry.max_prev = None;
+                }
+                Some(current)
+                    if Some(current) == entry.max_written || Some(current) == entry.max_prev =>
+                {
+                    let path = dir.join("io.max");
+                    if fs::write(&path, io_max_line(device, entry.max_original)).is_ok()
+                        || !path.exists()
+                    {
+                        entry.max_written = None;
+                        entry.max_prev = None;
+                    }
+                }
+                Some(_) => {
+                    entry.max_foreign = true;
+                    entry.max_written = None;
+                    entry.max_prev = None;
                 }
             }
         }
     }
 }
 
-fn restore_cpuset_field(dir: &Path, saved: &SavedScope) -> io::Result<bool> {
-    let Some(ref orig_opt) = saved.cpuset_saved else {
+fn restore_cpuset_field(dir: &Path, saved: &mut SavedScope) -> io::Result<bool> {
+    let Some(original) = saved.cpuset_saved.clone() else {
+        saved.cpuset_written = None;
+        saved.cpuset_prev = None;
         return Ok(true);
     };
-    let Some(ref written) = saved.cpuset_written else {
+    if saved.cpuset_written.is_none() && saved.cpuset_prev.is_none() {
         return Ok(true);
-    };
-    if read_trim(dir, "cpuset.cpus").as_deref() != Some(written.as_str()) {
+    }
+    if !dir.join("cpuset.cpus").exists() {
+        saved.cpuset_written = None;
+        saved.cpuset_prev = None;
         return Ok(false);
     }
-    let val = orig_opt.as_deref().unwrap_or("\n");
-    fs::write(dir.join("cpuset.cpus"), val)?;
+    let current = read_trim(dir, "cpuset.cpus");
+    if current == original {
+        saved.cpuset_written = None;
+        saved.cpuset_prev = None;
+        return Ok(true);
+    }
+    let ours = (saved.cpuset_written.is_some()
+        && saved.cpuset_written.as_deref() == current.as_deref())
+        || saved
+            .cpuset_prev
+            .as_ref()
+            .is_some_and(|prev| prev == &current);
+    if !ours {
+        saved.cpuset_written = None;
+        saved.cpuset_prev = None;
+        return Ok(false);
+    }
+    fs::write(dir.join("cpuset.cpus"), original.as_deref().unwrap_or("\n"))?;
+    saved.cpuset_written = None;
+    saved.cpuset_prev = None;
     Ok(true)
 }
 
-fn restore_saved(dir: &Path, saved: &SavedScope) {
+fn restore_saved(dir: &Path, saved: &mut SavedScope) {
     // Unfreeze first. Restore only values still exactly as syszen left them;
     // a later systemd/GameMode/administrator change is not ours to erase.
+    // Failed writes keep written/prev so the journal remains pending.
     for index in [7, 3, 4, 0, 1, 2, 5, 6] {
         if index == 3 {
             restore_io_saved(dir, saved);
         }
         if saved.foreign_mask & (1 << index) != 0 {
+            saved.written[index] = None;
+            saved.journal_prev[index] = None;
             continue;
         }
-        let Some(written) = saved.written[index].as_deref() else {
+        if saved.written[index].is_none() && saved.journal_prev[index].is_none() {
+            continue;
+        }
+        let name = FIELD_NAMES[index];
+        if !dir.join(name).exists() {
+            saved.written[index] = None;
+            saved.journal_prev[index] = None;
+            continue;
+        }
+        let Some(current) = read_trim(dir, name) else {
             continue;
         };
-        let name = FIELD_NAMES[index];
-        if read_trim(dir, name)
+        let original = saved_value(saved, index)
+            .unwrap_or(FIELD_DEFAULTS[index])
+            .to_owned();
+        if values_equal(name, &current, &original) {
+            saved.written[index] = None;
+            saved.journal_prev[index] = None;
+            continue;
+        }
+        let ours = saved.written[index]
             .as_deref()
-            .is_some_and(|value| values_equal(name, value, written))
-        {
-            let _ = fs::write(
-                dir.join(name),
-                saved_value(saved, index).unwrap_or(FIELD_DEFAULTS[index]),
-            );
+            .is_some_and(|written| values_equal(name, &current, written))
+            || saved.journal_prev[index]
+                .as_ref()
+                .is_some_and(|prev| option_values_equal(name, Some(&current), prev.as_deref()));
+        if !ours {
+            saved.foreign_mask |= 1 << index;
+            saved.written[index] = None;
+            saved.journal_prev[index] = None;
+            continue;
+        }
+        match fs::write(dir.join(name), &original) {
+            Ok(()) => match read_trim(dir, name) {
+                Some(actual) if values_equal(name, &actual, &original) => {
+                    saved.written[index] = None;
+                    saved.journal_prev[index] = None;
+                }
+                Some(actual) => {
+                    saved.written[index] = Some(actual);
+                    saved.journal_prev[index] = None;
+                }
+                None => {}
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                saved.written[index] = None;
+                saved.journal_prev[index] = None;
+            }
+            Err(_) => {}
         }
     }
     let _ = restore_cpuset_field(dir, saved);
@@ -1945,6 +3173,7 @@ fn total_ram_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_root() -> PathBuf {
@@ -1981,6 +3210,57 @@ mod tests {
         .unwrap();
         fs::write(scope.join("io.latency"), "").unwrap();
         fs::write(scope.join("io.max"), "").unwrap();
+    }
+
+    const TEST_BOOT_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const OTHER_BOOT_ID: &str = "123e4567-e89b-12d3-a456-426614174001";
+
+    fn manager_with_journal(
+        root: &Path,
+        journal_dir: &Path,
+        boot_id: &str,
+        active: bool,
+    ) -> CgroupManager {
+        let mut manager =
+            CgroupManager::with_root_and_ram(root.to_path_buf(), 8 * 1024 * 1024 * 1024);
+        manager
+            .configure_journal(
+                journal_dir.to_path_buf(),
+                Some(boot_id.to_string()),
+                crate::sys::current_uid(),
+                active,
+            )
+            .unwrap();
+        manager
+    }
+
+    fn journal_files(journal_dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = fs::read_dir(journal_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    fn apply_background_aggressive(manager: &mut CgroupManager, rel: &str) {
+        manager
+            .apply_role_tuned(
+                rel,
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2881,5 +4161,279 @@ mod tests {
             )
             .is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_recovers_fields_io_and_cpuset_after_crash() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        write_io_files(&scope);
+        fs::write(scope.join("cpuset.cpus"), "").unwrap();
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        let devices = vec!["259:0".to_string()];
+        assert_eq!(
+            manager
+                .set_io_latency("app.slice", ClampSource::Deferrable, Some(75_000), &devices)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            manager
+                .set_io_max(
+                    "app.slice",
+                    ClampSource::Deferrable,
+                    Some(IoLimits {
+                        rbps: Some(1_048_576),
+                        ..IoLimits::UNLIMITED
+                    }),
+                    &devices,
+                )
+                .unwrap(),
+            1
+        );
+        assert!(manager.set_cpuset_cpus("app.slice", Some("4-7")).unwrap());
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        let files = journal_files(&journal_dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::mem::forget(manager);
+
+        let recovery = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "100");
+        assert_eq!(
+            fs::read_to_string(scope.join("io.weight")).unwrap(),
+            "default 100"
+        );
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.uclamp.max")).unwrap(),
+            "max"
+        );
+        assert_eq!(
+            fs::read_to_string(scope.join("memory.high")).unwrap(),
+            "max"
+        );
+        assert!(fs::read_to_string(scope.join("io.latency"))
+            .unwrap()
+            .contains("target=0"));
+        assert!(fs::read_to_string(scope.join("io.max"))
+            .unwrap()
+            .contains("rbps=max"));
+        assert!(fs::read_to_string(scope.join("cpuset.cpus"))
+            .unwrap()
+            .trim()
+            .is_empty());
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_recovery_respects_foreign_values() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        std::mem::forget(manager);
+        fs::write(scope.join("cpu.weight"), "777").unwrap();
+
+        let recovery = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "777");
+        assert_eq!(
+            fs::read_to_string(scope.join("io.weight")).unwrap(),
+            "default 100"
+        );
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_recovery_rejects_recreated_scope() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        std::mem::forget(manager);
+        let replacement = root.join("replacement.scope");
+        write_scope_files(&replacement);
+        fs::write(replacement.join("cpu.weight"), "5").unwrap();
+        fs::write(replacement.join("io.weight"), "5").unwrap();
+        fs::remove_dir_all(&scope).unwrap();
+        fs::rename(&replacement, &scope).unwrap();
+
+        let recovery = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_pending_restore_retries_after_write_failure() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        std::mem::forget(manager);
+        fs::set_permissions(scope.join("cpu.weight"), fs::Permissions::from_mode(0o444)).unwrap();
+        {
+            let recovery = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+            assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+            assert_eq!(
+                fs::read_to_string(scope.join("io.weight")).unwrap(),
+                "default 100"
+            );
+            assert_eq!(journal_files(&journal_dir).len(), 1);
+            drop(recovery);
+        }
+        fs::set_permissions(scope.join("cpu.weight"), fs::Permissions::from_mode(0o644)).unwrap();
+        let recovery = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "100");
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_stale_boot_is_discarded_without_writes() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        std::mem::forget(manager);
+
+        let recovery = manager_with_journal(&root, &journal_dir, OTHER_BOOT_ID, true);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_inactive_until_activated() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        std::mem::forget(manager);
+
+        let mut inactive = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, false);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        assert_eq!(journal_files(&journal_dir).len(), 1);
+        assert_eq!(inactive.activate_journal().unwrap(), 1);
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "100");
+        assert!(journal_files(&journal_dir).is_empty());
+        drop(inactive);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_write_ahead_failure_blocks_mutation() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        fs::remove_dir_all(&journal_dir).unwrap();
+        fs::write(&journal_dir, "blocked").unwrap();
+        assert!(manager
+            .apply_role_tuned(
+                "app.slice",
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .is_err());
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "100");
+        assert_eq!(
+            fs::read_to_string(scope.join("io.weight")).unwrap(),
+            "default 100"
+        );
+        fs::remove_file(&journal_dir).unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unchanged_apply_does_not_touch_journal() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+        apply_background_aggressive(&mut manager, "app.slice");
+        let file = journal_files(&journal_dir).pop().unwrap();
+        let bytes = fs::read(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&journal_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        apply_background_aggressive(&mut manager, "app.slice");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        fs::set_permissions(&journal_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_format_roundtrip_and_rejects_malformed() {
+        let mut scope = SavedScope {
+            journal_dev: 1,
+            journal_ino: 2,
+            ..SavedScope::default()
+        };
+        scope.cpu_weight = Some("100".to_string());
+        scope.written[0] = Some("5".to_string());
+        scope.journal_prev[0] = Some(Some("100".to_string()));
+        scope.cpuset_saved = Some(None);
+        scope.cpuset_written = Some("4-7".to_string());
+        scope.io_devices.insert(
+            "259:0".to_string(),
+            SavedIoDevice {
+                latency_written: Some(Some(75_000)),
+                max_written: Some(IoLimits {
+                    rbps: Some(1_048_576),
+                    ..IoLimits::UNLIMITED
+                }),
+                ..SavedIoDevice::default()
+            },
+        );
+        let text = String::from_utf8(
+            serialize_journal(&scope, "app.slice", TEST_BOOT_ID, 1000, None).unwrap(),
+        )
+        .unwrap();
+        let parsed = parse_journal(&text).unwrap();
+        assert_eq!(parsed.rel, "app.slice");
+        assert_eq!(parsed.scope.written[0].as_deref(), Some("5"));
+        assert_eq!(
+            parsed.scope.io_devices["259:0"].latency_written,
+            Some(Some(75_000))
+        );
+        assert_eq!(
+            parsed.scope.io_devices["259:0"].max_written.unwrap().rbps,
+            Some(1_048_576)
+        );
+        assert!(parse_journal(&text.replace("app.slice", "../etc")).is_none());
+        assert!(parse_journal(&text.replace(TEST_BOOT_ID, "not-a-boot-id")).is_none());
+        assert!(parse_journal(&format!("{text}L\t259:0\t-\t?\t75000\t0\t0\n")).is_none());
     }
 }
