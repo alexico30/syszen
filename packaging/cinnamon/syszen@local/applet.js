@@ -61,7 +61,13 @@ SyszenApplet.prototype = {
     },
 
     on_applet_clicked: function() {
-        Util.spawnCommandLine("sh -c 'for t in x-terminal-emulator ghostty gnome-terminal xfce4-terminal konsole alacritty kitty xterm; do command -v \"$t\" >/dev/null && exec \"$t\" -e syszen ui; done'");
+        Util.spawnCommandLine(
+            "sh -c 'PATH=\"$HOME/.local/bin:$PATH\"; " +
+            "if command -v gnome-terminal >/dev/null 2>&1; then exec gnome-terminal -- syszen ui; fi; " +
+            "if command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal -e \"syszen ui\"; fi; " +
+            "for t in ghostty konsole alacritty kitty x-terminal-emulator xterm; do " +
+            "command -v \"$t\" >/dev/null 2>&1 && exec \"$t\" -e syszen ui; done'"
+        );
     },
 
     on_applet_removed_from_panel: function() {

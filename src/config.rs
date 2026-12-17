@@ -93,10 +93,10 @@ impl Default for Config {
             min_rss_kb: 204_800,
             clean_max_age_days: 14,
             psi_memory_some10_threshold: 5.0,
-            low_mem_cold_mb: 0,        // 0 = auto (~34% of total RAM)
-            low_mem_pageout_mb: 0,     // 0 = auto (~22% of total RAM)
-            pregame_flush_avail_mb: 0, // 0 = auto (~44% of total RAM)
-            gpu_profile: 0, // 0 = auto/read-only unless configured (1 = 3D_FULL_SCREEN, 4 = VR)
+            low_mem_cold_mb: 0, // 0 = auto (balanced ~34%, aggressive ~40%, extreme ~46%)
+            low_mem_pageout_mb: 0, // 0 = auto (balanced ~22%, aggressive ~28%, extreme ~34%)
+            pregame_flush_avail_mb: 0, // 0 = auto (balanced ~44%, aggressive ~50%, extreme ~56%)
+            gpu_profile: 0,     // 0 = auto/read-only unless configured (1 = 3D_FULL_SCREEN, 4 = VR)
             dma_latency_us: 18,
             gaming_watermark_scale: 50,
             enable_madv_cold: true,

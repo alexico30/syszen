@@ -34,8 +34,16 @@ fn print_help() {
     println!("  export-html <file>  export standalone offline Flight Recorder HTML bundle");
     println!();
     println!("{}", paint(ui.color, "1;36", "Causal Diagnostics"));
-    println!("  doctor              system, cgroup v2, PSI & invariant health checks");
-    println!("  latency             1ms clock_nanosleep overshoot percentiles + IRQ PSI");
+    #[cfg(not(target_os = "windows"))]
+    {
+        println!("  doctor              system, cgroup v2, PSI & invariant health checks");
+        println!("  latency             1ms clock_nanosleep overshoot percentiles + IRQ PSI");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        println!("  doctor              Windows version, power plan & invariant health checks");
+        println!("  latency             1ms high-res waitable-timer overshoot percentiles");
+    }
     println!("  history             recent PSI, Mode, Phase & Refault incidents");
     println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
     println!("  why                 explain the latest freeze from the in-memory black box");
@@ -44,9 +52,20 @@ fn print_help() {
     println!();
     println!("{}", paint(ui.color, "1;36", "Config & Maintenance"));
     println!("  config <action>     check | show | init user config");
-    println!("  completions <sh>    generate shell completions (bash|zsh|fish)");
-    println!("  clean               audit/clean /tmp top & thumbnails (dry-run unless --apply)");
-    println!("  daemon              run policy daemon (--foreground for non-systemd)");
+    #[cfg(not(target_os = "windows"))]
+    {
+        println!("  completions <sh>    generate shell completions (bash|zsh|fish)");
+        println!(
+            "  clean               audit/clean /tmp top & thumbnails (dry-run unless --apply)"
+        );
+        println!("  daemon              run policy daemon (--foreground for non-systemd)");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        println!("  completions <sh>    generate shell completions (powershell|bash|zsh|fish)");
+        println!("  clean               audit/clean temp & shader caches (dry-run unless --apply)");
+        println!("  daemon              run Win32 background governor (--foreground)");
+    }
     println!("  help                show this help");
     println!();
     println!(

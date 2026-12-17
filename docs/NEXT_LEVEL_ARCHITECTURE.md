@@ -60,7 +60,7 @@ Cgroup limits are owned overlays rather than anonymous writes. Role, phase, stut
 
 ### I/O Latency Shield and Deferrable Governor
 
-Under sustained I/O pressure the governor escalates in stages through `io.latency`, per-device `io.max`, weights, `cpu.idle`, and bounded freezing of explicitly deferrable scopes. Existing caps are never weakened to install a shield. Frozen scopes resume with a duty cycle and staggered thaw so recovery does not create a second I/O burst. `deferrable_whitelist` is matched by process identity and only protects scopes whose processes are fully deferrable.
+Under sustained I/O pressure the governor escalates in stages through `io.latency`, per-device `io.max`, weights, `cpu.idle`, and bounded freezing of explicitly deferrable scopes. Existing caps are never weakened to install a shield. Frozen scopes resume with a duty cycle and staggered thaw so recovery does not create a second I/O burst. `deferrable_whitelist` is matched by process identity and marks a scope as deferrable only when every process in that scope is deferrable.
 
 ### Anonymous-PSS Attribution and THP Guard
 
@@ -68,4 +68,4 @@ Process memory attribution separates `Pss_Anon`, `Pss_File`, and `Pss_Shmem`. `M
 
 ### Daemon Overhead Budget, Ready Room, and Janitor
 
-The daemon measures its own tick duration, CPU use, and RSS. Runtime JSON writes are hash-coalesced with a heartbeat, `epoll` sleeps until the next real deadline, and sustained overload gradually defers auxiliary work with hysteresis without delaying I/O-governor thaw/resume decisions. Ready Room warms a bounded set of recent Mesa/RADV/NVIDIA shader-cache files on entry to Gaming, subject to memory budget and cooldown. Janitor cache cleanup is deferrable work: it does not compete with Gaming mode, respects `enable_janitor` and dry-run, and reports aggregate results through the existing last-action state.
+The daemon measures its own tick duration, CPU use, and RSS. Runtime JSON writes are hash-coalesced with a heartbeat (with `syszen-state.json` interval-throttled via `OverheadBudget`), `epoll` sleeps until the next real deadline, and sustained overload gradually defers auxiliary work with hysteresis without delaying I/O-governor thaw/resume decisions. Ready Room (`enable_ready_room`) warms a bounded set of recent Mesa/RADV/NVIDIA shader-cache files on entry to Gaming, subject to memory budget and cooldown. Janitor (`enable_janitor`) cache cleanup is deferrable work: it does not compete with Gaming mode or daemon overload, respects dry-run, and reports aggregate results through the existing last-action state.

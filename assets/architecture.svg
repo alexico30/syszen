@@ -1,72 +1,88 @@
-<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 920 340' width='920' height='340' role='img' aria-label='syszen causal control loop architecture'>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="syszen v1.2.0 causal closed-loop architecture">
   <defs>
-    <linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'>
-      <stop offset='0' stop-color='#02040a'/>
-      <stop offset='.58' stop-color='#050d1d'/>
-      <stop offset='1' stop-color='#0a1026'/>
+    <linearGradient id="archBgD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#090d16"/>
+      <stop offset="1" stop-color="#0d1422"/>
     </linearGradient>
-    <linearGradient id='accent' x1='0' y1='0' x2='1' y2='1'>
-      <stop offset='0' stop-color='#67e8f9'/>
-      <stop offset='.52' stop-color='#60a5fa'/>
-      <stop offset='1' stop-color='#a78bfa'/>
+    <linearGradient id="archAccD" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#34d399"/>
     </linearGradient>
-    <pattern id='stars' width='180' height='140' patternUnits='userSpaceOnUse'>
-      <circle cx='18' cy='24' r='1' fill='#dbeafe'/>
-      <circle cx='64' cy='82' r='.8' fill='#93c5fd'/>
-      <circle cx='112' cy='36' r='1.1' fill='#f8fafc'/>
-      <circle cx='148' cy='104' r='.7' fill='#c4b5fd'/>
-      <circle cx='88' cy='122' r='.6' fill='#67e8f9'/>
+    <pattern id="archGridD" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#1e293b" stroke-opacity="0.4" stroke-width="1"/>
     </pattern>
-    <path id='spark' d='M0 -10 L2.5 -2.5 L10 0 L2.5 2.5 L0 10 L-2.5 2.5 L-10 0 L-2.5 -2.5 Z'/>
-    <marker id='arrowCyan' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 1 L10 5 L0 9 Z' fill='#67e8f9'/></marker>
-    <marker id='arrowMint' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 1 L10 5 L0 9 Z' fill='#5eead4'/></marker>
-    <marker id='arrowViolet' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 1 L10 5 L0 9 Z' fill='#a78bfa'/></marker>
-    <clipPath id='frame'><rect width='920' height='340' rx='18'/></clipPath>
+    <marker id="aCyanD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#38bdf8"/></marker>
+    <marker id="aGreenD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#34d399"/></marker>
+    <marker id="aAmberD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#fbbf24"/></marker>
+    <clipPath id="archClipD"><rect width="960" height="360" rx="18"/></clipPath>
   </defs>
-  <g clip-path='url(#frame)'>
-    <rect width='920' height='340' fill='url(#bg)'/>
-    <rect width='920' height='340' fill='url(#stars)' opacity='.42'/>
-    <g transform='translate(38 34)'>
-      <circle r='15' fill='#050d1d' stroke='url(#accent)' stroke-width='2.5'/>
-      <use href='#spark' transform='scale(.62)' fill='#f4f7ff'/>
-      <circle cx='11' cy='-11' r='2.5' fill='#67e8f9'/>
+
+  <g clip-path="url(#archClipD)">
+    <rect width="960" height="360" fill="url(#archBgD)"/>
+    <rect width="960" height="360" fill="url(#archGridD)"/>
+
+    <!-- Header -->
+    <g transform="translate(36 32)">
+      <path d="M 8 -7 A 11 11 0 1 0 11 2" fill="none" stroke="url(#archAccD)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M -6 1 L -2 1 L 0 -4 L 2 5 L 4 0 L 7 0" fill="none" stroke="#f8fafc" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
-    <text x='64' y='40' font-family='Inter, ui-sans-serif, system-ui, sans-serif' font-size='15' font-weight='750' fill='#f4f7ff'>sys<tspan fill='url(#accent)'>zen</tspan> — autonomous causal control loop</text>
-    <text x='896' y='40' text-anchor='end' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='11' letter-spacing='1' fill='#7c93b2'>PURE STD RUST · 0 CRATES</text>
-    <line x1='24' y1='56' x2='896' y2='56' stroke='#1e3a5f'/>
-    <rect x='24' y='72' width='248' height='166' rx='14' fill='#050d1d' fill-opacity='.88' stroke='#67e8f9' stroke-opacity='.45'/>
-    <rect x='336' y='72' width='248' height='166' rx='14' fill='#050d1d' fill-opacity='.88' stroke='#5eead4' stroke-opacity='.45'/>
-    <rect x='648' y='72' width='248' height='166' rx='14' fill='#050d1d' fill-opacity='.88' stroke='#a78bfa' stroke-opacity='.5'/>
-    <g font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='11'>
-      <text x='40' y='96' font-weight='700' letter-spacing='1' fill='#67e8f9'>1 · SENSORS</text>
-      <text x='40' y='120' fill='#e2e8f0'>epoll + timerfd + PSI POLLPRI</text>
-      <text x='40' y='139' fill='#9fb3c8'>inotify app.slice scopes</text>
-      <text x='40' y='161' fill='#e2e8f0'>Stutter DNA · 7 causal axes</text>
-      <text x='40' y='180' fill='#9fb3c8'>schedstat · vmstat · interrupts</text>
-      <text x='40' y='202' fill='#e2e8f0'>DRM fdinfo + MangoHud</text>
-      <text x='40' y='221' fill='#9fb3c8'>SMT / L3 / P+E topology</text>
-      <text x='352' y='96' font-weight='700' letter-spacing='1' fill='#5eead4'>2 · CAUSAL GOVERNOR</text>
-      <text x='352' y='120' fill='#e2e8f0'>WorkloadPhase machine</text>
-      <text x='352' y='139' fill='#9fb3c8'>Gameplay | Loading | Shader</text>
-      <text x='352' y='161' fill='#e2e8f0'>Diff-in-Diff + Policy Memory</text>
-      <text x='352' y='180' fill='#9fb3c8'>21d half-life · LCB / UCB</text>
-      <text x='352' y='202' fill='#e2e8f0'>Predictive PSI + Refault PD</text>
-      <text x='352' y='221' fill='#9fb3c8'>Thermal horizon 60/30/15s</text>
-      <text x='664' y='96' font-weight='700' letter-spacing='1' fill='#a78bfa'>3 · ACTUATORS + HELPER</text>
-      <text x='664' y='120' fill='#e2e8f0'>cgroup v2 scope steering</text>
-      <text x='664' y='139' fill='#9fb3c8'>cpu/io weights · cpuset</text>
-      <text x='664' y='161' fill='#e2e8f0'>helper SOCK_SEQPACKET</text>
-      <text x='664' y='180' fill='#9fb3c8'>SO_PEERCRED + pidfd guard</text>
-      <text x='664' y='202' fill='#e2e8f0'>process_madvise + ZRAM</text>
-      <text x='664' y='221' fill='#9fb3c8'>Rollback on exit / timeout</text>
+    <text x="60" y="37" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="800" fill="#f8fafc">sys<tspan fill="url(#archAccD)">zen</tspan> v1.2  ·  Closed-Loop Resource Arbiter</text>
+    <text x="936" y="37" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94a3b8">PURE STD · ZERO CRATES · ~4 MiB RSS</text>
+    <line x1="24" y1="54" x2="936" y2="54" stroke="#1e293b"/>
+
+    <!-- Stage 1 -->
+    <rect x="24" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="40" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#38bdf8">1 · OBSERVE &amp; SENSORS</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
+      <text x="40" y="120">epoll + deadline sleep</text>
+      <text x="40" y="138" fill="#94a3b8">PSI POLLPRI · inotify app.slice</text>
+      <text x="40" y="160">Stutter DNA (7 causal axes)</text>
+      <text x="40" y="178" fill="#94a3b8">schedstat · smaps_rollup Anon PSS</text>
+      <text x="40" y="200">DRM fdinfo + MangoHud CSV</text>
+      <text x="40" y="218" fill="#94a3b8">Freeze Black Box (60-pt ring)</text>
+      <text x="40" y="236" fill="#34d399">OverheadBudget self-throttle</text>
     </g>
-    <line x1='276' y1='155' x2='330' y2='155' stroke='#67e8f9' stroke-width='2' marker-end='url(#arrowCyan)'/>
-    <line x1='588' y1='155' x2='642' y2='155' stroke='#5eead4' stroke-width='2' marker-end='url(#arrowMint)'/>
-    <path d='M772 242 V258 H460 V244' fill='none' stroke='#a78bfa' stroke-width='1.5' stroke-dasharray='4 4' marker-end='url(#arrowViolet)'/>
-    <rect x='356' y='248' width='208' height='20' rx='10' fill='#050d1d' stroke='#3b2f63'/>
-    <text x='460' y='262' text-anchor='middle' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='10' letter-spacing='1' fill='#c4b5fd'>VERIFY → LEARN OR ROLL BACK</text>
-    <rect x='24' y='282' width='872' height='38' rx='12' fill='#071426' fill-opacity='.9' stroke='#23405f'/>
-    <text x='40' y='306' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='11' fill='#9fb3c8'><tspan font-weight='700' fill='#e2e8f0'>LIVE SURFACES</tspan>  CLI status / why / explain · TUI watch · Cockpit 127.0.0.1 · Flight Recorder</text>
-    <rect width='920' height='340' rx='18' fill='none' stroke='#1e3a5f' stroke-width='1.5'/>
+
+    <!-- Stage 2 -->
+    <rect x="346" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#34d399" stroke-opacity="0.45"/>
+    <text x="362" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34d399">2 · DIAGNOSE &amp; DECIDE</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
+      <text x="362" y="120">Aggressiveness Profile</text>
+      <text x="362" y="138" fill="#94a3b8">balanced | aggressive | extreme</text>
+      <text x="362" y="160">Culprit Strike + WorkloadPhase</text>
+      <text x="362" y="178" fill="#94a3b8">cause deltas · Loading/Game/Shader</text>
+      <text x="362" y="200">Predictive PSI + Refault PD</text>
+      <text x="362" y="218" fill="#94a3b8">Thermal TTL 60/30/15s horizon</text>
+      <text x="362" y="236" fill="#fbbf24">Policy Memory (21d · LCB/UCB)</text>
+    </g>
+
+    <!-- Stage 3 -->
+    <rect x="668" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#a78bfa" stroke-opacity="0.45"/>
+    <text x="684" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a78bfa">3 · ARBITRATE &amp; ACT</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
+      <text x="684" y="120">Resource Arbiter (Owners)</text>
+      <text x="684" y="138" fill="#94a3b8">Role · Phase · I/O · Freeze · Rollback</text>
+      <text x="684" y="160">I/O Shield + Deferrable Freeze</text>
+      <text x="684" y="178" fill="#94a3b8">io.latency · io.max · staggered thaw</text>
+      <text x="684" y="200">syszen-helper (SOCK_SEQPACKET)</text>
+      <text x="684" y="218" fill="#94a3b8">pidfd verify · THP · madv · ZRAM</text>
+      <text x="684" y="236" fill="#34d399">Ready Room + Janitor (Idle)</text>
+    </g>
+
+    <line x1="296" y1="160" x2="340" y2="160" stroke="#38bdf8" stroke-width="2" marker-end="url(#aCyanD)"/>
+    <line x1="618" y1="160" x2="662" y2="160" stroke="#34d399" stroke-width="2" marker-end="url(#aGreenD)"/>
+
+    <!-- Verification loop -->
+    <path d="M 802 250 V 270 H 480 V 252" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#aAmberD)"/>
+    <rect x="334" y="259" width="292" height="22" rx="11" fill="#0d1422" stroke="#92400e"/>
+    <text x="480" y="274" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#fbbf24">VERIFY (DiD) → LEARN OR ROLL BACK</text>
+
+    <!-- Bottom bar -->
+    <rect x="24" y="296" width="912" height="42" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <text x="42" y="321" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.8" fill="#38bdf8">OBSERVABILITY</text>
+    <line x1="150" y1="307" x2="150" y2="327" stroke="#334155" stroke-width="1"/>
+    <text x="166" y="321" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#94a3b8">CLI (status · why · explain · doctor · bench) · TUI watch · Cockpit 127.0.0.1 · Flight Recorder HTML · Win32 Port</text>
+
+    <rect width="960" height="360" rx="18" fill="none" stroke="#1e293b" stroke-width="1.5"/>
   </g>
 </svg>

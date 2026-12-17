@@ -1,18 +1,16 @@
-<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 360 88' width='360' height='88' role='img' aria-label='syszen logo'>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 88" width="360" height="88" role="img" aria-label="syszen logo">
   <defs>
-    <linearGradient id='accent' x1='0' y1='0' x2='1' y2='1'>
-      <stop offset='0' stop-color='#0891b2'/>
-      <stop offset='.52' stop-color='#2563eb'/>
-      <stop offset='1' stop-color='#7c3aed'/>
+    <linearGradient id="zenGradL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0284c7"/>
+      <stop offset="1" stop-color="#059669"/>
     </linearGradient>
-    <path id='spark' d='M0 -10 L2.5 -2.5 L10 0 L2.5 2.5 L0 10 L-2.5 2.5 L-10 0 L-2.5 -2.5 Z'/>
   </defs>
-  <g transform='translate(44 44)'>
-    <circle r='30' fill='#050d1d' stroke='url(#accent)' stroke-width='4'/>
-    <circle r='22' fill='none' stroke='#23405f' stroke-dasharray='2 5'/>
-    <use href='#spark' transform='scale(1.25)' fill='#f4f7ff'/>
-    <circle cx='21' cy='-21' r='4' fill='#67e8f9' stroke='#050d1d' stroke-width='2'/>
+  <g transform="translate(44 44)">
+    <circle r="30" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+    <path d="M 19 -17 A 25 25 0 1 0 25 5" fill="none" stroke="url(#zenGradL)" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="21" cy="-16" r="3.2" fill="#059669"/>
+    <path d="M -15 2 L -8 2 L -4 -8 L 1 9 L 6 -1 L 16 -1" fill="none" stroke="#0f172a" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x='92' y='48' font-family='Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif' font-size='36' font-weight='800' letter-spacing='-1' fill='#0b1220'>sys<tspan fill='url(#accent)'>zen</tspan></text>
-  <text x='94' y='68' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='11' letter-spacing='1.6' fill='#52637a'>CAUSAL LATENCY GOVERNOR</text>
+  <text x="92" y="48" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="36" font-weight="800" letter-spacing="-1.2" fill="#0f172a">sys<tspan fill="url(#zenGradL)">zen</tspan></text>
+  <text x="94" y="67" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" letter-spacing="1.8" fill="#475569">CAUSAL LATENCY GOVERNOR</text>
 </svg>
