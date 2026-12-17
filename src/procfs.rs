@@ -270,7 +270,8 @@ pub fn read_proc_cmdline(pid: i32) -> Option<String> {
     Some(s.trim().to_string())
 }
 
-fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) {
+fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) -> bool {
+    let mut seen_pss = false;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let Some(k) = it.next() else {
@@ -280,7 +281,10 @@ fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) {
             continue;
         };
         match k {
-            "Pss:" => p.pss_kb = v,
+            "Pss:" => {
+                p.pss_kb = v;
+                seen_pss = true;
+            }
             "Pss_Anon:" => p.pss_anon_kb = v,
             "Pss_File:" => p.pss_file_kb = v,
             "Pss_Shmem:" => p.pss_shmem_kb = v,
@@ -288,19 +292,37 @@ fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) {
             _ => {}
         }
     }
+    seen_pss
+}
+
+/// Refresh only the executable path. This is cheap enough for the policy
+/// hot path and keeps whitelist/game classification current across execve,
+/// which preserves both the PID and its starttime.
+pub fn read_proc_exe(p: &mut ProcEntry) -> bool {
+    match fs::read_link(format!("/proc/{}/exe", p.pid)) {
+        Ok(exe) => {
+            p.exe = exe.to_string_lossy().to_string();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Refresh only PSS attribution from smaps_rollup. Reading that file walks
+/// the target's page tables, so callers on a periodic path should bound how
+/// many processes they refresh at once.
+pub fn read_proc_pss(p: &mut ProcEntry) -> bool {
+    fs::read_to_string(format!("/proc/{}/smaps_rollup", p.pid))
+        .is_ok_and(|smaps| apply_smaps_rollup(p, &smaps))
 }
 
 pub fn enrich_proc(p: &mut ProcEntry) {
     if p.enriched {
         return;
     }
+    read_proc_exe(p);
+    read_proc_pss(p);
     let base = Path::new("/proc").join(p.pid.to_string());
-    if let Ok(exe) = fs::read_link(base.join("exe")) {
-        p.exe = exe.to_string_lossy().to_string();
-    }
-    if let Ok(smaps) = fs::read_to_string(base.join("smaps_rollup")) {
-        apply_smaps_rollup(p, &smaps);
-    }
     if let Ok(io_raw) = fs::read_to_string(base.join("io")) {
         for line in io_raw.lines() {
             let Some((k, v)) = line.split_once(':') else {
