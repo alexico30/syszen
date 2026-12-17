@@ -52,8 +52,16 @@ const LEVEL1_MS: u64 = 60_000;
 const LEVEL2_MS: u64 = 30_000;
 const LEVEL3_MS: u64 = 45_000;
 const CLEAN_MS: u64 = 6 * 60 * 60 * 1_000;
+const JANITOR_AFTER_GAMING_GRACE_MS: u64 = 2 * 60 * 1_000;
 const READY_ROOM_COOLDOWN_MS: u64 = 10 * 60 * 1_000;
 const ZRAM_MS: u64 = 30 * 60 * 1_000;
+
+fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_ms: u64) -> bool {
+    match pending_at_ms {
+        Some(due_ms) => now_ms >= due_ms,
+        None => last_clean_ms.is_some_and(|last| now_ms.saturating_sub(last) >= CLEAN_MS),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -238,6 +246,7 @@ pub struct PolicyEngine {
     last_level2_ms: Option<u64>,
     last_level3_ms: Option<u64>,
     last_clean_ms: Option<u64>,
+    pending_clean_at_ms: Option<u64>,
     last_ready_room_ms: Option<u64>,
     last_zram_ms: Option<u64>,
     last_zram_recomp_ms: Option<u64>,
@@ -342,6 +351,7 @@ impl PolicyEngine {
             last_level2_ms: None,
             last_level3_ms: None,
             last_clean_ms: None,
+            pending_clean_at_ms: None,
             last_ready_room_ms: None,
             last_zram_ms: None,
             last_zram_recomp_ms: None,
@@ -449,6 +459,9 @@ impl PolicyEngine {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
         self.cfg = cfg;
+        if !self.cfg.enable_janitor {
+            self.pending_clean_at_ms = None;
+        }
         // A reload may change whitelists or freeze policy: reclassify on
         // the next tick instead of waiting out the role-apply throttle,
         // and drop PSI anchors so a stale delta cannot escalate.
@@ -611,6 +624,10 @@ impl PolicyEngine {
 
     pub fn policy_live_json(&self) -> String {
         self.profiles.policy_json(now_unix_secs())
+    }
+
+    pub fn policy_version(&self) -> u64 {
+        self.profiles.policy_version()
     }
 
     pub fn policy_stats(&self) -> (usize, usize, usize) {
@@ -1518,9 +1535,14 @@ impl PolicyEngine {
         }
         if old_mode == Mode::Gaming && new_mode != Mode::Gaming {
             self.oomd_avoid_applied.clear();
-            let _ = self.clean_all();
             if self.cfg.enable_janitor {
-                self.last_clean_ms = Some(self.current_now_ms);
+                // Let the game, launcher and desktop finish their own exit
+                // I/O first. Periodic clean runs this once the grace period
+                // ends, and re-entering Gaming defers it again.
+                self.pending_clean_at_ms = Some(
+                    self.current_now_ms
+                        .saturating_add(JANITOR_AFTER_GAMING_GRACE_MS),
+                );
             }
         }
     }
@@ -2661,13 +2683,14 @@ impl PolicyEngine {
         if !self.cfg.enable_janitor || self.mode == Mode::Gaming {
             return;
         }
-        match self.last_clean_ms {
-            None => self.last_clean_ms = Some(now_ms),
-            Some(last) if now_ms.saturating_sub(last) >= CLEAN_MS => {
-                self.last_clean_ms = Some(now_ms);
-                let _ = self.clean_all();
-            }
-            Some(_) => {}
+        if self.last_clean_ms.is_none() && self.pending_clean_at_ms.is_none() {
+            self.last_clean_ms = Some(now_ms);
+            return;
+        }
+        if janitor_run_due(self.pending_clean_at_ms, self.last_clean_ms, now_ms) {
+            self.pending_clean_at_ms = None;
+            self.last_clean_ms = Some(now_ms);
+            let _ = self.clean_all();
         }
     }
 
@@ -4288,6 +4311,13 @@ mod tests {
 
         engine.cfg.enable_janitor = false;
         assert_eq!(engine.clean_all(), CleanStats::default());
+
+        let due = JANITOR_AFTER_GAMING_GRACE_MS;
+        assert!(!janitor_run_due(Some(due), Some(0), due - 1));
+        assert!(janitor_run_due(Some(due), Some(0), due));
+        assert!(!janitor_run_due(None, Some(0), CLEAN_MS - 1));
+        assert!(janitor_run_due(None, Some(0), CLEAN_MS));
+        assert!(!janitor_run_due(None, None, CLEAN_MS));
     }
 
     #[test]

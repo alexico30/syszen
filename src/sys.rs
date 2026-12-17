@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const AT_FDCWD: i32 = -100;
@@ -303,6 +304,7 @@ extern "C" {
     fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     fn syscall(num: i64, ...) -> i64;
+    fn sysconf(name: i32) -> i64;
 }
 
 pub fn stdout_is_tty() -> bool {
@@ -347,6 +349,32 @@ pub fn current_euid() -> u32 {
 
 pub fn current_pid() -> i32 {
     unsafe { getpid() }
+}
+
+pub fn clock_ticks_per_second() -> u64 {
+    static TICKS: OnceLock<u64> = OnceLock::new();
+    *TICKS.get_or_init(|| {
+        // _SC_CLK_TCK on Linux/glibc and musl.
+        let value = unsafe { sysconf(2) };
+        if value > 0 {
+            value as u64
+        } else {
+            100
+        }
+    })
+}
+
+pub fn page_size_bytes() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // _SC_PAGESIZE on Linux/glibc and musl.
+        let value = unsafe { sysconf(30) };
+        if value > 0 && (value as u64).is_power_of_two() {
+            value as u64
+        } else {
+            4096
+        }
+    })
 }
 
 pub fn now_unix_secs() -> u64 {

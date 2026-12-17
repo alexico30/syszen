@@ -316,6 +316,7 @@ pub struct AppProfile {
 pub struct ProfileStore {
     profiles: HashMap<String, AppProfile>,
     dirty: bool,
+    policy_version: u64,
 }
 
 pub fn profiles_path() -> PathBuf {
@@ -599,6 +600,7 @@ impl ProfileStore {
             entry.policies.push(cell);
         }
         entry.last_seen_unix = entry.last_seen_unix.max(now_unix);
+        self.bump_policy_version();
         self.dirty = true;
     }
 
@@ -737,6 +739,14 @@ impl ProfileStore {
         self.dirty
     }
 
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    fn bump_policy_version(&mut self) {
+        self.policy_version = self.policy_version.wrapping_add(1);
+    }
+
     pub fn top_profiles(&self, limit: usize) -> Vec<AppProfile> {
         let mut all: Vec<AppProfile> = self.profiles.values().cloned().collect();
         all.sort_by_key(|a| std::cmp::Reverse(a.ewma_pss_kb));
@@ -754,6 +764,10 @@ impl ProfileStore {
         let remove_count = self.profiles.len().saturating_sub(MAX_PROFILES);
         for (key, _) in pairs.into_iter().take(remove_count) {
             self.profiles.remove(&key);
+        }
+        if remove_count > 0 {
+            // Pruned profiles may have carried Policy Memory cells.
+            self.bump_policy_version();
         }
     }
 }
@@ -887,5 +901,23 @@ mod tests {
         );
         assert!(!dec2.allow);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_version_tracks_policy_cells_not_samples() {
+        let mut store = ProfileStore::default();
+        let initial = store.policy_version();
+        store.observe("steam_app_730", 2_000_000, 1_760_000_000);
+        store.record_refault_hit("steam_app_730");
+        assert_eq!(store.policy_version(), initial);
+        store.record_policy_outcome(
+            "steam_app_730",
+            "io_wait_contention",
+            "io_weight_clamp",
+            20.0,
+            1.0,
+            1_760_000_000,
+        );
+        assert_ne!(store.policy_version(), initial);
     }
 }
