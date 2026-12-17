@@ -158,6 +158,9 @@ pub struct StutterOutcome {
     pub cause: String,
     pub action: StutterActionKind,
     pub reward_pct: f64,
+    pub improvement_pct: f64,
+    pub effective: bool,
+    pub record_policy: bool,
     pub quality: f64,
     pub rolled_back: bool,
     pub pre_stall_ms: f64,
@@ -838,6 +841,13 @@ impl StutterTracker {
             cause: v.cause,
             action: v.action,
             reward_pct,
+            improvement_pct,
+            effective: !rolled_back
+                && pre_med >= floor_t
+                && quality >= 0.40
+                && improvement_pct >= 10.0
+                && reward_pct >= 10.0,
+            record_policy: pre_med >= floor_t && (quality >= 0.40 || rolled_back),
             quality: outcome_quality,
             rolled_back,
             pre_stall_ms: pre_med,
@@ -845,9 +855,10 @@ impl StutterTracker {
         };
         self.last_experiment = Some(outcome.clone());
         self.last_experiment_ms = now_ms;
-        if pre_med >= floor_t && (quality >= 0.40 || rolled_back) {
-            self.last_outcome = Some(outcome);
-        }
+        // PolicyMemory recording stays gated by `record_policy`, but the
+        // completion itself must always reach policy: otherwise a neutral
+        // or low-quality experiment leaves its clamp in place until TTL.
+        self.last_outcome = Some(outcome);
     }
 
     pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
@@ -1273,6 +1284,50 @@ mod tests {
     }
 
     #[test]
+    fn neutral_verify_emits_ineffective_outcome_without_policy_record() {
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (i + 1) * 250_000_000,
+                    target_pid: 42,
+                    psi_io_full_us: i * 400,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                (i + 1) * 250,
+            );
+        }
+        tracker.record_action_with_verify(
+            "cs2",
+            "bg.scope",
+            "io_wait_contention",
+            StutterActionKind::IoClamp,
+            1_000,
+        );
+        for i in 0..3 {
+            let base = 4 + i;
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (base + 1) * 250_000_000,
+                    target_pid: 42,
+                    psi_io_full_us: 1_200 + (i + 1) * 400,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                (base + 1) * 250,
+            );
+        }
+        let outcome = tracker
+            .take_outcome()
+            .expect("completed verification must emit an outcome");
+        assert!(!outcome.effective);
+        assert!(!outcome.record_policy);
+        assert!(outcome.improvement_pct.abs() < 10.0);
+        assert!(tracker.take_rollback().is_none());
+    }
+
+    #[test]
     fn closed_loop_verify_records_improvement_pct() {
         let mut tracker = StutterTracker::default();
         for i in 0..4 {
@@ -1307,6 +1362,9 @@ mod tests {
             tracker.observe(s, (base + 1) * 250);
         }
         assert!(tracker.take_rollback().is_none());
+        let outcome = tracker.take_outcome().expect("outcome emitted");
+        assert!(outcome.effective);
+        assert!(outcome.record_policy);
         // Wait >1s idle to close incident and drain
         let tail = StutterSample {
             t_mono_ns: 4_000_000_000,
