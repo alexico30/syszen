@@ -1,16 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 88" width="360" height="88" role="img" aria-label="syszen logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 96" width="360" height="96" role="img" aria-label="syszen logo">
   <defs>
-    <linearGradient id="zenGradL" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0284c7"/>
-      <stop offset="1" stop-color="#059669"/>
+    <linearGradient id="cosmosAccent" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0" stop-color="#67e8f9"/>
+      <stop offset="0.5" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#a855f7"/>
     </linearGradient>
   </defs>
-  <g transform="translate(44 44)">
-    <circle r="30" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-    <path d="M 19 -17 A 25 25 0 1 0 25 5" fill="none" stroke="url(#zenGradL)" stroke-width="5" stroke-linecap="round"/>
-    <circle cx="21" cy="-16" r="3.2" fill="#059669"/>
-    <path d="M -15 2 L -8 2 L -4 -8 L 1 9 L 6 -1 L 16 -1" fill="none" stroke="#0f172a" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(48 48)">
+    <circle r="30" fill="#000000" stroke="url(#cosmosAccent)" stroke-width="3"/>
+    <ellipse rx="40" ry="10" transform="rotate(-18)" fill="none" stroke="url(#cosmosAccent)" stroke-width="2"/>
+    <circle r="17" fill="#000000" stroke="#0284c7" stroke-width="1"/>
+    <circle cx="26" cy="-18" r="2.8" fill="#67e8f9"/>
   </g>
-  <text x="92" y="48" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="36" font-weight="800" letter-spacing="-1.2" fill="#0f172a">sys<tspan fill="url(#zenGradL)">zen</tspan></text>
-  <text x="94" y="67" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" letter-spacing="1.8" fill="#475569">CAUSAL LATENCY GOVERNOR</text>
+    <g transform="translate(112 18) scale(0.72)">
+    <path d="M8 0 H38 V9 H11 L8 12 V19 H31 L38 26 V41 L31 48 H0 V39 H27 L29 37 V28 L27 26 H7 L0 19 V7 Z M48 0 H58 L68 27 L78 0 H88 L71 45 L62 62 H51 L60 44 L48 0 Z M106 0 H136 V9 H109 L106 12 V19 H129 L136 26 V41 L129 48 H98 V39 H125 L127 37 V28 L125 26 H105 L98 19 V7 Z" fill="#090d16" fill-rule="evenodd"/>
+    <path d="M150 0 H190 V9 L163 39 H190 V48 H150 V39 L177 9 H150 Z M210 0 H234 L242 8 V27 H211 V37 L213 39 H241 V48 H210 L202 40 V8 Z M211 19 H233 V11 L231 9 H213 L211 11 Z M254 0 H264 V4 L268 0 H286 L294 8 V48 H284 V11 L282 9 H266 L264 11 V48 H254 Z" fill="url(#cosmosAccent)" fill-rule="evenodd"/>
+  </g>
+  <text x="114" y="78" font-family="ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#475569">EVENT HORIZON GOVERNOR</text>
 </svg>

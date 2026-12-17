@@ -1,87 +1,176 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="syszen v1.2.0 causal closed-loop architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="Архитектура замкнутого каузального контура syszen">
   <defs>
-    <linearGradient id="archBgD" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#090d16"/>
-      <stop offset="1" stop-color="#0d1422"/>
+    <linearGradient id="cosmosAccent" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0" stop-color="#67e8f9"/>
+      <stop offset="0.5" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#a855f7"/>
     </linearGradient>
-    <linearGradient id="archAccD" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#38bdf8"/>
-      <stop offset="1" stop-color="#34d399"/>
-    </linearGradient>
-    <pattern id="archGridD" width="28" height="28" patternUnits="userSpaceOnUse">
-      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#1e293b" stroke-opacity="0.4" stroke-width="1"/>
-    </pattern>
-    <marker id="aCyanD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#38bdf8"/></marker>
-    <marker id="aGreenD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#34d399"/></marker>
-    <marker id="aAmberD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 Z" fill="#fbbf24"/></marker>
-    <clipPath id="archClipD"><rect width="960" height="360" rx="18"/></clipPath>
+    <radialGradient id="voidGlow" cx="0.5" cy="0.45" r="0.6">
+      <stop offset="0" stop-color="#312e81" stop-opacity="0.22"/>
+      <stop offset="0.55" stop-color="#083344" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="arrCyan" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 1 L7 4 L0 7 Z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrPurple" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 1 L7 4 L0 7 Z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrAmber" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 1 L7 4 L0 7 Z" fill="#f59e0b"/>
+    </marker>
+    <clipPath id="archFrame"><rect width="960" height="360" rx="18"/></clipPath>
   </defs>
+  <g clip-path="url(#archFrame)">
+    <rect width="960" height="360" fill="#000000"/>
+    <rect width="960" height="360" fill="url(#voidGlow)"/>
+    <circle cx="758.8" cy="122.2" r="0.40" fill="#ffffff" opacity="0.61"/>
+    <circle cx="286.4" cy="330.4" r="1.10" fill="#ddd6fe" opacity="0.32"/>
+    <circle cx="601.8" cy="180.2" r="0.75" fill="#bae6fd" opacity="0.21"/>
+    <circle cx="174.9" cy="284.0" r="0.40" fill="#ffffff" opacity="0.62"/>
+    <circle cx="322.9" cy="52.9" r="0.75" fill="#bae6fd" opacity="0.33"/>
+    <circle cx="205.0" cy="77.6" r="0.40" fill="#ddd6fe" opacity="0.30"/>
+    <circle cx="853.9" cy="211.6" r="0.40" fill="#ddd6fe" opacity="0.25"/>
+    <circle cx="703.4" cy="260.7" r="0.75" fill="#bae6fd" opacity="0.25"/>
+    <circle cx="785.1" cy="318.4" r="0.75" fill="#bae6fd" opacity="0.69"/>
+    <circle cx="428.5" cy="271.9" r="0.75" fill="#ddd6fe" opacity="0.26"/>
+    <circle cx="66.6" cy="293.9" r="1.10" fill="#ddd6fe" opacity="0.58"/>
+    <circle cx="508.9" cy="86.8" r="0.40" fill="#bae6fd" opacity="0.57"/>
+    <circle cx="25.9" cy="341.0" r="0.40" fill="#ddd6fe" opacity="0.52"/>
+    <circle cx="347.7" cy="342.4" r="0.40" fill="#ddd6fe" opacity="0.69"/>
+    <circle cx="655.5" cy="32.6" r="0.40" fill="#ffffff" opacity="0.55"/>
+    <circle cx="151.4" cy="190.4" r="0.40" fill="#bae6fd" opacity="0.44"/>
+    <circle cx="874.9" cy="263.3" r="0.75" fill="#bae6fd" opacity="0.23"/>
+    <circle cx="150.5" cy="289.1" r="1.10" fill="#ffffff" opacity="0.55"/>
+    <circle cx="96.2" cy="320.9" r="0.40" fill="#bae6fd" opacity="0.40"/>
+    <circle cx="110.1" cy="297.9" r="0.40" fill="#ffffff" opacity="0.30"/>
+    <circle cx="164.5" cy="63.5" r="0.40" fill="#ddd6fe" opacity="0.63"/>
+    <circle cx="481.4" cy="139.9" r="1.10" fill="#ddd6fe" opacity="0.56"/>
+    <circle cx="402.9" cy="182.1" r="0.75" fill="#bae6fd" opacity="0.64"/>
+    <circle cx="593.5" cy="112.0" r="0.40" fill="#ffffff" opacity="0.43"/>
+    <circle cx="31.1" cy="175.5" r="0.40" fill="#ffffff" opacity="0.57"/>
+    <circle cx="97.8" cy="305.6" r="0.40" fill="#bae6fd" opacity="0.54"/>
+    <circle cx="168.1" cy="329.8" r="0.40" fill="#bae6fd" opacity="0.43"/>
+    <circle cx="510.3" cy="285.5" r="0.40" fill="#ddd6fe" opacity="0.64"/>
+    <circle cx="413.0" cy="97.3" r="0.75" fill="#ddd6fe" opacity="0.64"/>
+    <circle cx="315.5" cy="317.4" r="0.75" fill="#ddd6fe" opacity="0.69"/>
+    <circle cx="945.8" cy="172.7" r="0.75" fill="#ddd6fe" opacity="0.59"/>
+    <circle cx="381.1" cy="191.4" r="1.10" fill="#ddd6fe" opacity="0.33"/>
+    <circle cx="829.9" cy="294.0" r="0.75" fill="#bae6fd" opacity="0.66"/>
+    <circle cx="643.2" cy="62.2" r="0.40" fill="#ffffff" opacity="0.59"/>
+    <circle cx="211.7" cy="287.6" r="0.75" fill="#ddd6fe" opacity="0.50"/>
+    <circle cx="67.1" cy="21.3" r="0.75" fill="#ddd6fe" opacity="0.49"/>
+    <circle cx="658.8" cy="56.4" r="0.75" fill="#bae6fd" opacity="0.53"/>
+    <circle cx="70.4" cy="185.2" r="0.75" fill="#ffffff" opacity="0.68"/>
+    <circle cx="833.9" cy="113.7" r="0.40" fill="#ddd6fe" opacity="0.52"/>
+    <circle cx="805.1" cy="29.7" r="0.75" fill="#bae6fd" opacity="0.27"/>
+    <circle cx="748.7" cy="191.0" r="0.75" fill="#ffffff" opacity="0.41"/>
+    <circle cx="43.3" cy="273.2" r="0.40" fill="#bae6fd" opacity="0.59"/>
+    <circle cx="776.0" cy="325.0" r="0.75" fill="#ddd6fe" opacity="0.61"/>
+    <circle cx="844.9" cy="43.1" r="0.40" fill="#ddd6fe" opacity="0.70"/>
+    <circle cx="375.7" cy="251.3" r="0.40" fill="#ddd6fe" opacity="0.44"/>
+    <circle cx="543.2" cy="258.8" r="0.40" fill="#bae6fd" opacity="0.31"/>
+    <circle cx="552.1" cy="326.0" r="0.40" fill="#ddd6fe" opacity="0.53"/>
+    <circle cx="744.4" cy="147.4" r="0.40" fill="#ddd6fe" opacity="0.59"/>
+    <circle cx="940.5" cy="115.8" r="0.75" fill="#ddd6fe" opacity="0.37"/>
+    <circle cx="414.1" cy="181.0" r="0.40" fill="#bae6fd" opacity="0.52"/>
+    <circle cx="344.5" cy="88.9" r="0.40" fill="#bae6fd" opacity="0.54"/>
+    <circle cx="505.0" cy="162.4" r="0.40" fill="#ffffff" opacity="0.32"/>
+    <circle cx="461.2" cy="240.3" r="0.40" fill="#ffffff" opacity="0.29"/>
+    <circle cx="861.8" cy="207.3" r="0.40" fill="#bae6fd" opacity="0.46"/>
+    <circle cx="658.3" cy="305.0" r="0.75" fill="#ddd6fe" opacity="0.54"/>
+    <circle cx="345.5" cy="176.7" r="0.40" fill="#bae6fd" opacity="0.28"/>
+    <circle cx="822.4" cy="156.6" r="0.75" fill="#ddd6fe" opacity="0.21"/>
+    <circle cx="298.4" cy="108.4" r="0.40" fill="#ddd6fe" opacity="0.42"/>
+    <circle cx="33.0" cy="39.4" r="0.40" fill="#ddd6fe" opacity="0.69"/>
+    <circle cx="261.8" cy="345.0" r="0.40" fill="#ffffff" opacity="0.38"/>
+    <circle cx="429.5" cy="315.5" r="0.40" fill="#bae6fd" opacity="0.45"/>
+    <circle cx="334.1" cy="328.7" r="0.75" fill="#ffffff" opacity="0.53"/>
+    <circle cx="175.2" cy="155.6" r="0.40" fill="#ddd6fe" opacity="0.49"/>
+    <circle cx="604.0" cy="90.9" r="0.75" fill="#bae6fd" opacity="0.49"/>
+    <circle cx="113.9" cy="345.2" r="1.10" fill="#ffffff" opacity="0.25"/>
+    <circle cx="690.3" cy="175.5" r="0.40" fill="#ffffff" opacity="0.47"/>
+    <circle cx="489.1" cy="186.1" r="0.75" fill="#ffffff" opacity="0.64"/>
+    <circle cx="631.8" cy="277.5" r="1.10" fill="#ffffff" opacity="0.56"/>
+    <circle cx="786.4" cy="277.5" r="0.40" fill="#ffffff" opacity="0.67"/>
+    <circle cx="705.5" cy="191.7" r="0.40" fill="#bae6fd" opacity="0.38"/>
+    <circle cx="671.5" cy="173.1" r="0.40" fill="#bae6fd" opacity="0.47"/>
+    <circle cx="696.4" cy="255.1" r="0.75" fill="#ffffff" opacity="0.25"/>
+    <circle cx="128.1" cy="179.0" r="0.40" fill="#bae6fd" opacity="0.60"/>
+    <circle cx="708.7" cy="123.5" r="0.40" fill="#ffffff" opacity="0.57"/>
+    <circle cx="855.0" cy="23.8" r="0.40" fill="#ffffff" opacity="0.68"/>
+    <circle cx="734.9" cy="213.4" r="0.75" fill="#ffffff" opacity="0.41"/>
+    <circle cx="898.5" cy="256.4" r="0.75" fill="#ddd6fe" opacity="0.41"/>
+    <circle cx="467.7" cy="273.2" r="0.40" fill="#ffffff" opacity="0.32"/>
+    <circle cx="617.0" cy="176.3" r="0.75" fill="#bae6fd" opacity="0.29"/>
+    <circle cx="464.8" cy="149.8" r="0.40" fill="#ffffff" opacity="0.61"/>
+    <circle cx="172.5" cy="337.1" r="1.10" fill="#ddd6fe" opacity="0.45"/>
+    <circle cx="450.1" cy="44.2" r="0.40" fill="#ddd6fe" opacity="0.67"/>
+    <circle cx="103.3" cy="331.2" r="0.40" fill="#bae6fd" opacity="0.27"/>
+    <circle cx="444.2" cy="304.4" r="0.40" fill="#ddd6fe" opacity="0.28"/>
+    <circle cx="867.0" cy="264.8" r="1.10" fill="#ddd6fe" opacity="0.26"/>
+    <circle cx="357.3" cy="292.2" r="0.40" fill="#bae6fd" opacity="0.28"/>
+    <circle cx="425.9" cy="151.0" r="0.75" fill="#ffffff" opacity="0.29"/>
+    <circle cx="531.9" cy="313.4" r="0.75" fill="#ffffff" opacity="0.63"/>
+    <circle cx="675.8" cy="236.8" r="0.75" fill="#ddd6fe" opacity="0.22"/>
+    <circle cx="669.8" cy="227.3" r="0.40" fill="#ffffff" opacity="0.40"/>
+    <circle cx="871.7" cy="283.6" r="0.75" fill="#ffffff" opacity="0.66"/>
+    <circle cx="605.3" cy="168.4" r="0.40" fill="#bae6fd" opacity="0.34"/>
+    <circle cx="111.5" cy="235.6" r="0.40" fill="#ffffff" opacity="0.46"/>
+    <circle cx="142.1" cy="153.7" r="0.40" fill="#ffffff" opacity="0.51"/>
+    <circle cx="649.6" cy="189.0" r="0.75" fill="#ddd6fe" opacity="0.61"/>
 
-  <g clip-path="url(#archClipD)">
-    <rect width="960" height="360" fill="url(#archBgD)"/>
-    <rect width="960" height="360" fill="url(#archGridD)"/>
-
-    <!-- Header -->
-    <g transform="translate(36 32)">
-      <path d="M 8 -7 A 11 11 0 1 0 11 2" fill="none" stroke="url(#archAccD)" stroke-width="3" stroke-linecap="round"/>
-      <path d="M -6 1 L -2 1 L 0 -4 L 2 5 L 4 0 L 7 0" fill="none" stroke="#f8fafc" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <g transform="translate(36 28)">
+      <circle r="11" fill="#000000" stroke="url(#cosmosAccent)" stroke-width="2.2"/>
+      <ellipse rx="16" ry="4.5" transform="rotate(-18)" fill="none" stroke="#67e8f9" stroke-width="1.2"/>
+      <circle r="6" fill="#000000" stroke="#e0f2fe" stroke-width="0.7"/>
     </g>
-    <text x="60" y="37" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="800" fill="#f8fafc">sys<tspan fill="url(#archAccD)">zen</tspan> v1.2  ·  Closed-Loop Resource Arbiter</text>
-    <text x="936" y="37" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94a3b8">PURE STD · ZERO CRATES · ~4 MiB RSS</text>
-    <line x1="24" y1="54" x2="936" y2="54" stroke="#1e293b"/>
+      <g transform="translate(64 18) scale(0.34)">
+    <path d="M8 0 H38 V9 H11 L8 12 V19 H31 L38 26 V41 L31 48 H0 V39 H27 L29 37 V28 L27 26 H7 L0 19 V7 Z M48 0 H58 L68 27 L78 0 H88 L71 45 L62 62 H51 L60 44 L48 0 Z M106 0 H136 V9 H109 L106 12 V19 H129 L136 26 V41 L129 48 H98 V39 H125 L127 37 V28 L125 26 H105 L98 19 V7 Z" fill="#ffffff" fill-rule="evenodd"/>
+    <path d="M150 0 H190 V9 L163 39 H190 V48 H150 V39 L177 9 H150 Z M210 0 H234 L242 8 V27 H211 V37 L213 39 H241 V48 H210 L202 40 V8 Z M211 19 H233 V11 L231 9 H213 L211 11 Z M254 0 H264 V4 L268 0 H286 L294 8 V48 H284 V11 L282 9 H266 L264 11 V48 H254 Z" fill="url(#cosmosAccent)" fill-rule="evenodd"/>
+  </g>
+    <text x="174" y="32" font-family="'Cormorant Garamond', 'Playfair Display', 'Noto Serif', 'FreeSerif', Georgia, serif" font-style="italic" font-size="16.5" font-weight="700" fill="#e2e8f0" letter-spacing="0.3">v1.2 · Gravity Closed-Loop Arbiter</text>
+    <text x="934" y="32" text-anchor="end" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="10.5" letter-spacing="1.2" fill="#94a3b8">0 CRATES · ~4 MiB RSS · RAII ROLLBACK</text>
+    <line x1="24" y1="52" x2="936" y2="52" stroke="#1e293b" stroke-width="1"/>
 
-    <!-- Stage 1 -->
-    <rect x="24" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#38bdf8" stroke-opacity="0.45"/>
-    <text x="40" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#38bdf8">1 · OBSERVE &amp; SENSORS</text>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
-      <text x="40" y="120">epoll + deadline sleep</text>
-      <text x="40" y="138" fill="#94a3b8">PSI POLLPRI · inotify app.slice</text>
-      <text x="40" y="160">Stutter DNA (7 causal axes)</text>
-      <text x="40" y="178" fill="#94a3b8">schedstat · smaps_rollup Anon PSS</text>
-      <text x="40" y="200">DRM fdinfo + MangoHud CSV</text>
-      <text x="40" y="218" fill="#94a3b8">Freeze Black Box (60-pt ring)</text>
-      <text x="40" y="236" fill="#34d399">OverheadBudget self-throttle</text>
-    </g>
+    <rect x="24" y="70" width="268" height="172" rx="14" fill="#05070e" fill-opacity="0.92" stroke="#0e7490" stroke-width="1.2"/>
+    <text x="42" y="94" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#67e8f9">1 · OBSERVE &amp; SENSORS</text>
+    <text x="42" y="120" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">epoll + deadline sleep</text>
+    <text x="42" y="138" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">PSI POLLPRI · inotify app.slice</text>
+    <text x="42" y="164" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Stutter DNA (7 axes)</text>
+    <text x="42" y="182" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">schedstat · smaps_rollup Pss_Anon</text>
+    <text x="42" y="208" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">DRM fdinfo + MangoHud CSV</text>
+    <text x="42" y="226" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2dd4bf">Black Box (60) · OverheadBudget</text>
 
-    <!-- Stage 2 -->
-    <rect x="346" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#34d399" stroke-opacity="0.45"/>
-    <text x="362" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34d399">2 · DIAGNOSE &amp; DECIDE</text>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
-      <text x="362" y="120">Aggressiveness Profile</text>
-      <text x="362" y="138" fill="#94a3b8">balanced | aggressive | extreme</text>
-      <text x="362" y="160">Culprit Strike + WorkloadPhase</text>
-      <text x="362" y="178" fill="#94a3b8">cause deltas · Loading/Game/Shader</text>
-      <text x="362" y="200">Predictive PSI + Refault PD</text>
-      <text x="362" y="218" fill="#94a3b8">Thermal TTL 60/30/15s horizon</text>
-      <text x="362" y="236" fill="#fbbf24">Policy Memory (21d · LCB/UCB)</text>
-    </g>
+    <rect x="346" y="70" width="268" height="172" rx="14" fill="#05070e" fill-opacity="0.92" stroke="#2563eb" stroke-width="1.2"/>
+    <text x="364" y="94" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#38bdf8">2 · DIAGNOSE &amp; DECIDE</text>
+    <text x="364" y="120" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Aggressiveness Profile</text>
+    <text x="364" y="138" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">balanced | aggressive | extreme</text>
+    <text x="364" y="164" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Culprit Strike + Phase</text>
+    <text x="364" y="182" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">cause deltas · Loading/Game/Shader</text>
+    <text x="364" y="208" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Predictive PSI + Thermal TTL</text>
+    <text x="364" y="226" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#f59e0b">Policy Memory (21d · LCB/UCB)</text>
 
-    <!-- Stage 3 -->
-    <rect x="668" y="72" width="268" height="176" rx="12" fill="#0d1320" stroke="#a78bfa" stroke-opacity="0.45"/>
-    <text x="684" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a78bfa">3 · ARBITRATE &amp; ACT</text>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e2e8f0">
-      <text x="684" y="120">Resource Arbiter (Owners)</text>
-      <text x="684" y="138" fill="#94a3b8">Role · Phase · I/O · Freeze · Rollback</text>
-      <text x="684" y="160">I/O Shield + Deferrable Freeze</text>
-      <text x="684" y="178" fill="#94a3b8">io.latency · io.max · staggered thaw</text>
-      <text x="684" y="200">syszen-helper (SOCK_SEQPACKET)</text>
-      <text x="684" y="218" fill="#94a3b8">pidfd verify · THP · madv · ZRAM</text>
-      <text x="684" y="236" fill="#34d399">Ready Room + Janitor (Idle)</text>
-    </g>
+    <rect x="668" y="70" width="268" height="172" rx="14" fill="#070512" fill-opacity="0.92" stroke="#7c3aed" stroke-width="1.2"/>
+    <text x="686" y="94" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#c084fc">3 · ARBITRATE &amp; ACT</text>
+    <text x="686" y="120" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Resource Arbiter (Owners)</text>
+    <text x="686" y="138" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">Role · Phase · I/O · Freeze · Rollback</text>
+    <text x="686" y="164" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">I/O Shield + Deferrable Freeze</text>
+    <text x="686" y="182" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">io.latency · io.max · staggered thaw</text>
+    <text x="686" y="208" font-family="'Adwaita Sans', ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">syszen-helper (SEQPACKET)</text>
+    <text x="686" y="226" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2dd4bf">pidfd verify · THP · Ready Room · Janitor</text>
 
-    <line x1="296" y1="160" x2="340" y2="160" stroke="#38bdf8" stroke-width="2" marker-end="url(#aCyanD)"/>
-    <line x1="618" y1="160" x2="662" y2="160" stroke="#34d399" stroke-width="2" marker-end="url(#aGreenD)"/>
+    <line x1="296" y1="156" x2="340" y2="156" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+    <line x1="618" y1="156" x2="662" y2="156" stroke="#a855f7" stroke-width="2" marker-end="url(#arrPurple)"/>
 
-    <!-- Verification loop -->
-    <path d="M 802 250 V 270 H 480 V 252" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#aAmberD)"/>
-    <rect x="334" y="259" width="292" height="22" rx="11" fill="#0d1422" stroke="#92400e"/>
-    <text x="480" y="274" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#fbbf24">VERIFY (DiD) → LEARN OR ROLL BACK</text>
+    <path d="M802 242 V273 H480 V249" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#arrAmber)"/>
+    <rect x="336" y="260" width="288" height="26" rx="13" fill="#090603" stroke="#d97706" stroke-width="1.1"/>
+    <text x="480" y="277" text-anchor="middle" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="0.9" fill="#fbbf24">VERIFY (DiD) → LEARN OR ROLL BACK</text>
 
-    <!-- Bottom bar -->
-    <rect x="24" y="296" width="912" height="42" rx="10" fill="#0f172a" stroke="#1e293b"/>
-    <text x="42" y="321" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.8" fill="#38bdf8">OBSERVABILITY</text>
-    <line x1="150" y1="307" x2="150" y2="327" stroke="#334155" stroke-width="1"/>
-    <text x="166" y="321" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#94a3b8">CLI (status · why · explain · doctor · bench) · TUI watch · Cockpit 127.0.0.1 · Flight Recorder HTML · Win32 Port</text>
+    <rect x="24" y="298" width="912" height="42" rx="10" fill="#05070e" stroke="#1e293b"/>
+    <text x="42" y="323" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.8" fill="#67e8f9">OBSERVABILITY</text>
+    <line x1="150" y1="309" x2="150" y2="329" stroke="#334155" stroke-width="1"/>
+    <text x="166" y="323" font-family="ui-monospace, 'Cascadia Mono', Menlo, monospace" font-size="10.5" fill="#94a3b8">CLI (status · why · explain · doctor · bench) · TUI watch · Cockpit 127.0.0.1 · Flight Recorder HTML · Win32 Port</text>
 
     <rect width="960" height="360" rx="18" fill="none" stroke="#1e293b" stroke-width="1.5"/>
   </g>
