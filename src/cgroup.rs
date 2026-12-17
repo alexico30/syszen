@@ -299,6 +299,7 @@ impl CgroupManager {
                         Aggressiveness::Extreme => ("1", "1", "1", "10.00", 8),
                     };
                 writes.push(("cpu.uclamp.min", saved_or(&saved.cpu_uclamp_min, "0.00")));
+                writes.push(("memory.low", saved_or(&saved.memory_low, "0")));
                 // Linux has no reliable visible-window signal here, so an
                 // ordinary Background scope may be the app in front of the
                 // user. cpu.idle for that role is therefore gaming-only;
@@ -309,10 +310,11 @@ impl CgroupManager {
                 ));
                 writes.push(("cgroup.freeze", "0".to_string()));
                 if gaming_active {
+                    let mem_high_bytes = ((total / memory_divisor) / 4096).max(1) * 4096;
                     writes.push(("cpu.weight", cpu_weight.to_string()));
                     writes.push(("io.weight", io_weight.to_string()));
                     writes.push(("cpu.uclamp.max", uclamp_max.to_string()));
-                    writes.push(("memory.high", (total / memory_divisor).to_string()));
+                    writes.push(("memory.high", mem_high_bytes.to_string()));
                 } else {
                     writes.push(("cpu.weight", saved_or(&saved.cpu_weight, "100")));
                     writes.push(("io.weight", saved_or(&saved.io_weight, "100")));
@@ -333,6 +335,7 @@ impl CgroupManager {
                 writes.push(("io.weight", io_weight.to_string()));
                 writes.push(("cpu.uclamp.min", saved_or(&saved.cpu_uclamp_min, "0.00")));
                 writes.push(("cpu.uclamp.max", uclamp_max));
+                writes.push(("memory.low", saved_or(&saved.memory_low, "0")));
                 writes.push(("memory.high", saved_or(&saved.memory_high, "max")));
                 let freeze = if gaming_active && allow_freeze_indexer {
                     "1"
@@ -637,7 +640,6 @@ impl CgroupManager {
         }
         let dir = self.dir_or_err(rel_cgroup)?;
         if !dir.join("cpuset.cpus").exists() {
-            self.cpuset_disabled = true;
             return Ok(());
         }
         let _ = self.ensure_saved(&dir);
@@ -658,7 +660,12 @@ impl CgroupManager {
                     }
                 }
                 if let Err(e) = fs::write(dir.join("cpuset.cpus"), trimmed) {
-                    self.cpuset_disabled = true;
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(13 | 95) // EACCES | EOPNOTSUPP when controller is unconfigured globally
+                    ) {
+                        self.cpuset_disabled = true;
+                    }
                     return Err(e);
                 }
                 if let Some(entry) = self.saved.get_mut(&dir) {
@@ -1493,7 +1500,13 @@ fn values_equal(name: &str, left: &str, right: &str) -> bool {
     }
     if name.starts_with("cpu.uclamp.") {
         if let (Ok(left), Ok(right)) = (left.parse::<f64>(), right.parse::<f64>()) {
-            return (left - right).abs() < 0.005;
+            // Linux cgroup v2 quantizes uclamp into 1024 buckets (~0.0977% step).
+            return (left - right).abs() < 0.06;
+        }
+    }
+    if matches!(name, "memory.low" | "memory.high") {
+        if let (Ok(left), Ok(right)) = (left.parse::<u64>(), right.parse::<u64>()) {
+            return left.abs_diff(right) < 4096;
         }
     }
     left == right
@@ -1892,7 +1905,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(aggressive.join("memory.high")).unwrap(),
-            "1431655765"
+            "1431654400"
         );
 
         manager
@@ -1976,6 +1989,13 @@ mod tests {
             fs::read_to_string(aggressive.join("cpu.uclamp.max")).unwrap(),
             "max"
         );
+        assert!(values_equal("cpu.uclamp.min", "40.04", "40.00"));
+        assert!(values_equal("cpu.uclamp.max", "9.96", "10.00"));
+        assert!(!values_equal("cpu.uclamp.min", "15.00", "25.00"));
+        manager
+            .apply_role("game.scope", ScopeRole::Background, false, false, 0)
+            .unwrap();
+        assert_eq!(fs::read_to_string(game.join("memory.low")).unwrap(), "0");
         let _ = fs::remove_dir_all(root);
     }
 

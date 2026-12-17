@@ -2,7 +2,7 @@ use crate::cgroup::{CgroupManager, ClampSource, IoLimits, ScopeCounters, ScopeRo
 use crate::clean::{
     clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, same_filesystem, CleanStats,
 };
-use crate::config::Config;
+use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
 use crate::procfs::{enrich_proc, list_tids, ProcEntry};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
@@ -29,6 +29,7 @@ use crate::topology::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -161,9 +162,9 @@ fn attributed_anon_kb(proc_entry: &ProcEntry) -> u64 {
         .saturating_add(proc_entry.pss_file_kb)
         .saturating_add(proc_entry.pss_shmem_kb);
     if attributed > 0 {
-        proc_entry
-            .pss_anon_kb
-            .saturating_sub(proc_entry.swap_pss_kb)
+        // smaps_rollup Pss_Anon already tracks resident anonymous RAM only
+        // (SwapPss tracks non-resident swap), so never subtract SwapPss twice.
+        proc_entry.pss_anon_kb
     } else {
         proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb)
     }
@@ -287,6 +288,7 @@ pub struct PolicyEngine {
     io_resume_queue: VecDeque<String>,
     io_resume_next_ms: u64,
     overhead_poll_floor_ms: u64,
+    maintenance_deferred: bool,
     scope_counters: HashMap<String, ScopeCounterState>,
     stutter_clamp_expiry: HashMap<String, (bool, u64)>,
     ioprio_applied_ms: HashMap<(i32, u64), u64>,
@@ -392,6 +394,7 @@ impl PolicyEngine {
             io_resume_queue: VecDeque::new(),
             io_resume_next_ms: 0,
             overhead_poll_floor_ms: 0,
+            maintenance_deferred: false,
             scope_counters: HashMap::new(),
             stutter_clamp_expiry: HashMap::new(),
             ioprio_applied_ms: HashMap::new(),
@@ -482,6 +485,9 @@ impl PolicyEngine {
             self.io_frozen_scopes.clear();
             self.io_governor_tier = self.io_governor_tier.min(2);
         }
+        if self.mode == Mode::Gaming && !self.cfg.dry_run {
+            self.apply_hardware(true);
+        }
     }
 
     fn reset_io_governor(&mut self) {
@@ -528,6 +534,10 @@ impl PolicyEngine {
 
     pub fn set_overhead_poll_floor_ms(&mut self, floor_ms: u64) {
         self.overhead_poll_floor_ms = floor_ms;
+    }
+
+    pub fn set_maintenance_deferred(&mut self, deferred: bool) {
+        self.maintenance_deferred = deferred;
     }
 
     pub fn janitor_enabled(&self) -> bool {
@@ -1091,31 +1101,34 @@ impl PolicyEngine {
                     if !self.cfg.dry_run && prev_ph != cand {
                         self.cgroup_mgr.clear_source(ClampSource::Stutter);
                         self.cgroup_mgr.clear_source(ClampSource::Phase);
-                        let io_w = if cand == WorkloadPhase::Loading {
-                            800
-                        } else {
-                            500
+                        let loading_io_w = match self.cfg.aggressiveness {
+                            Aggressiveness::Balanced => 800,
+                            Aggressiveness::Aggressive => 1000,
+                            Aggressiveness::Extreme => 1200,
+                        };
+                        let bg_idle_w = match self.cfg.aggressiveness {
+                            Aggressiveness::Balanced => 40,
+                            Aggressiveness::Aggressive => 15,
+                            Aggressiveness::Extreme => 5,
                         };
                         for (cg, r) in &self.active_roles {
                             if *r == Role::Game {
-                                let _ = self.cgroup_mgr.set_io_weight(
-                                    cg,
-                                    ClampSource::Phase,
-                                    Some(io_w),
-                                );
+                                if cand == WorkloadPhase::Loading {
+                                    let _ = self.cgroup_mgr.set_io_weight(
+                                        cg,
+                                        ClampSource::Phase,
+                                        Some(loading_io_w),
+                                    );
+                                }
                             } else if *r == Role::Background
                                 && self.thermal_horizon_tier == 0
                                 && self.mode == Mode::Gaming
+                                && cand == WorkloadPhase::MenuIdle
                             {
-                                let bg_w = if cand == WorkloadPhase::MenuIdle {
-                                    40
-                                } else {
-                                    20
-                                };
                                 let _ = self.cgroup_mgr.set_cpu_weight(
                                     cg,
                                     ClampSource::Phase,
-                                    Some(bg_w),
+                                    Some(bg_idle_w),
                                 );
                             }
                         }
@@ -1753,10 +1766,20 @@ impl PolicyEngine {
             self.io_resume_queue
                 .retain(|cgroup| self.deferrable_scopes.contains(cgroup));
             if now_ms >= self.io_resume_next_ms {
-                if let Some(cgroup) = self.io_resume_queue.pop_front() {
-                    let _ = self
+                if let Some(cgroup) = self.io_resume_queue.front().cloned() {
+                    let res = self
                         .cgroup_mgr
                         .clear_source_scope(&cgroup, ClampSource::Deferrable);
+                    let drop_item = match &res {
+                        Ok(()) => true,
+                        Err(err) => matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ),
+                    };
+                    if drop_item {
+                        self.io_resume_queue.pop_front();
+                    }
                     self.io_resume_next_ms = now_ms.saturating_add(IO_RESUME_STEP_MS);
                 }
             }
@@ -1897,9 +1920,17 @@ impl PolicyEngine {
                 .map(|_| ());
             if result.is_ok() && role == Role::Game {
                 let weight = if self.workload_phase == WorkloadPhase::Loading {
-                    800
+                    match self.cfg.aggressiveness {
+                        Aggressiveness::Balanced => 800,
+                        Aggressiveness::Aggressive => 1000,
+                        Aggressiveness::Extreme => 1200,
+                    }
                 } else {
-                    500
+                    match self.cfg.aggressiveness {
+                        Aggressiveness::Balanced => 500,
+                        Aggressiveness::Aggressive => 800,
+                        Aggressiveness::Extreme => 1000,
+                    }
                 };
                 result = self
                     .cgroup_mgr
@@ -2608,12 +2639,13 @@ impl PolicyEngine {
     }
 
     fn scaled_batch_bytes(&self, batch_mb: u64) -> u64 {
+        let cap_mb = self.cfg.effective_madv_max_mb().max(256);
         batch_mb
             .saturating_mul(MIB)
             .saturating_mul(self.refault_factor_permille)
             .checked_div(1_000)
             .unwrap_or(16 * MIB)
-            .clamp(16 * MIB, 256 * MIB)
+            .clamp(16 * MIB, cap_mb.saturating_mul(MIB))
     }
 
     fn swapfile_growth_bytes(&mut self, metrics: &SystemMetrics) -> u64 {
@@ -2679,9 +2711,10 @@ impl PolicyEngine {
     }
 
     fn periodic_clean(&mut self, now_ms: u64) {
-        // Janitor work is deferrable: never compete with a game for I/O.
+        // Janitor work is deferrable: never compete with a game for I/O or
+        // add work while the daemon's own overhead budget is in backoff.
         // Leaving the timestamp untouched defers a due run until Desktop.
-        if !self.cfg.enable_janitor || self.mode == Mode::Gaming {
+        if !self.cfg.enable_janitor || self.mode == Mode::Gaming || self.maintenance_deferred {
             return;
         }
         if self.last_clean_ms.is_none() && self.pending_clean_at_ms.is_none() {
@@ -3131,16 +3164,30 @@ fn warm_shader_caches(mut budget_bytes: u64) -> u64 {
             continue;
         };
         // Bounded scan, newest first: recent shaders are the ones a game
-        // is about to need, and the cap keeps a huge cache dir cheap.
-        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
-            .flatten()
-            .take(512)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| {
+        // is about to need; descend 1 shard dir level for Mesa's 00..ff buckets.
+        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+        for entry in rd.flatten().take(512) {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_file() {
                 let modified = entry.metadata().and_then(|m| m.modified()).ok();
-                (modified, entry.path())
-            })
-            .collect();
+                candidates.push((modified, entry.path()));
+            } else if ft.is_dir() && candidates.len() < 512 {
+                if let Ok(sub) = fs::read_dir(entry.path()) {
+                    for sub_entry in sub.flatten().take(32) {
+                        if sub_entry.file_type().is_ok_and(|k| k.is_file()) {
+                            let modified = sub_entry.metadata().and_then(|m| m.modified()).ok();
+                            candidates.push((modified, sub_entry.path()));
+                            if candidates.len() >= 512 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if candidates.len() >= 512 {
+                break;
+            }
+        }
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
         for (_, p) in candidates.into_iter().take(48) {
             if budget_bytes == 0 {
@@ -4385,11 +4432,78 @@ mod tests {
         proc_entry.pss_file_kb = 550_000;
         proc_entry.pss_shmem_kb = 50_000;
         proc_entry.swap_pss_kb = 20_000;
-        assert_eq!(attributed_anon_kb(&proc_entry), 280_000);
+        assert_eq!(attributed_anon_kb(&proc_entry), 300_000);
         assert_eq!(
-            madv_bytes(280_000, 128 * MIB, 512 * MIB, 16 * MIB),
+            madv_bytes(300_000, 128 * MIB, 512 * MIB, 16 * MIB),
             128 * MIB
         );
         assert_eq!(madv_bytes(8 * 1024, 128 * MIB, 512 * MIB, 16 * MIB), 0);
+
+        let mut extreme_cfg = test_cfg();
+        extreme_cfg.aggressiveness = Aggressiveness::Extreme;
+        extreme_cfg.madv_batch_mb = 128;
+        extreme_cfg.madv_max_mb = 512;
+        let extreme_engine = PolicyEngine::new(extreme_cfg);
+        assert_eq!(extreme_engine.scaled_batch_bytes(512), 512 * MIB);
+    }
+
+    #[test]
+    fn aggressive_weights_survive_workload_phase_and_io_governor() {
+        let root = std::env::temp_dir().join(format!("syszen-policy-agg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in ["app.slice/game.scope", "app.slice/bg.scope"] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.aggressiveness = Aggressiveness::Aggressive;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        engine.phase_since_ms = 9_000;
+        engine.active_roles = vec![
+            ("app.slice/game.scope".to_string(), Role::Game),
+            ("app.slice/bg.scope".to_string(), Role::Background),
+        ];
+        engine
+            .cgroup_mgr
+            .apply_role_tuned(
+                "app.slice/game.scope",
+                crate::cgroup::ScopeRole::Game,
+                true,
+                false,
+                16 * GIB,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+        engine
+            .cgroup_mgr
+            .apply_role_tuned(
+                "app.slice/bg.scope",
+                crate::cgroup::ScopeRole::Background,
+                true,
+                false,
+                16 * GIB,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+
+        let mut metrics = metrics(16_384);
+        metrics.psi_io.present = true;
+        engine.update_io_governor(10_000, &metrics);
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/game.scope/io.weight")).unwrap(),
+            "800"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/bg.scope/cpu.weight")).unwrap(),
+            "5"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

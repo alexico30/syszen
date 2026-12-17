@@ -137,6 +137,28 @@ fn parse_pp_active_index(text: &str) -> Option<String> {
     None
 }
 
+fn parse_fdinfo_pid(text: &str) -> Option<i32> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pid:") {
+            if let Ok(pid) = rest.trim().parse::<i32>() {
+                return (pid > 0).then_some(pid);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn pidfd_matches_pid(pidfd: i32, expected_pid: i32) -> bool {
+    if pidfd < 0 || expected_pid <= 1 {
+        return false;
+    }
+    let Ok(info) = fs::read_to_string(format!("/proc/self/fdinfo/{pidfd}")) else {
+        return false;
+    };
+    parse_fdinfo_pid(&info) == Some(expected_pid)
+}
+
 fn should_restore(current: Option<&str>, written: Option<&str>) -> bool {
     matches!((current, written), (Some(current), Some(written)) if current == written)
 }
@@ -231,6 +253,47 @@ impl HwBoostGuard {
             read_trim(Path::new(THP_DEFRAG_PATH)).and_then(|text| parse_thp_defrag_mode(&text));
     }
 
+    fn restore_epp(&mut self) {
+        for (path, value, written) in std::mem::take(&mut self.saved_epp) {
+            if should_restore(read_trim(&path).as_deref(), written.as_deref()) {
+                let _ = write_value(&path, &value);
+            }
+        }
+        self.epp_saved = false;
+    }
+
+    fn restore_gpu(&mut self) {
+        for (device, level, active_index, written_level, written_profile) in
+            std::mem::take(&mut self.saved_gpu)
+        {
+            let profile_path = device.join("pp_power_profile_mode");
+            let current_profile = fs::read_to_string(&profile_path)
+                .ok()
+                .and_then(|text| parse_pp_active_index(&text));
+            if should_restore(current_profile.as_deref(), written_profile.as_deref()) {
+                let _ = write_value(&profile_path, &active_index);
+            }
+            let level_path = device.join("power_dpm_force_performance_level");
+            if should_restore(read_trim(&level_path).as_deref(), written_level.as_deref()) {
+                let _ = write_value(&level_path, &level);
+            }
+        }
+        self.gpu_saved = false;
+    }
+
+    fn restore_watermark(&mut self) {
+        let written_watermark = self.written_watermark.take();
+        if let Some(value) = self.saved_watermark.take() {
+            if should_restore(
+                read_trim(Path::new(WATERMARK_PATH)).as_deref(),
+                written_watermark.as_deref(),
+            ) {
+                let _ = write_value(Path::new(WATERMARK_PATH), &value);
+            }
+        }
+        self.watermark_saved = false;
+    }
+
     fn restore_thp_defrag(&mut self) {
         if let Some(written) = self.written_thp_defrag.take() {
             let current =
@@ -278,6 +341,8 @@ impl HwBoostGuard {
                     Err(error) => note(Err(error)),
                 }
             }
+        } else if self.epp_saved {
+            self.restore_epp();
         }
 
         if req.flags & HW_FLAG_GPU_BOOST != 0 {
@@ -293,6 +358,8 @@ impl HwBoostGuard {
                     Err(error) => note(Err(error)),
                 }
             }
+        } else if self.gpu_saved {
+            self.restore_gpu();
         }
 
         if req.flags & HW_FLAG_WATERMARK != 0 {
@@ -306,6 +373,8 @@ impl HwBoostGuard {
             } else {
                 note(Err(io::Error::from(io::ErrorKind::NotFound)));
             }
+        } else if self.watermark_saved {
+            self.restore_watermark();
         }
 
         if req.flags & HW_FLAG_THP_DEFRAG != 0 {
@@ -328,12 +397,15 @@ impl HwBoostGuard {
 
         if req.flags & HW_FLAG_DMA_LATENCY != 0 {
             note(self.apply_dma_latency(req.dma_latency_us));
+        } else {
+            let _ = self.dma_latency_fd.take();
         }
 
         drop(note);
         self.finish_apply(previous_owner, first_error)
     }
 
+    #[cfg(test)]
     fn has_applied_state(&self) -> bool {
         self.dma_latency_fd.is_some()
             || self.written_watermark.is_some()
@@ -354,11 +426,10 @@ impl HwBoostGuard {
         first_error: Option<io::Error>,
     ) -> io::Result<()> {
         if let Some(error) = first_error {
-            // A first apply that changed nothing must not lock other users
-            // out until the heartbeat timeout. Partial success, or an
-            // error while refreshing an existing boost, keeps ownership so
-            // the applied values still have exactly one restorer.
-            if previous_owner.is_none() && !self.has_applied_state() {
+            // A failed first apply must remain atomic: roll back any partial
+            // changes and release ownership so the caller never has un-tracked
+            // hardware knobs stuck until heartbeat timeout.
+            if previous_owner.is_none() {
                 self.restore();
             }
             return Err(error);
@@ -370,43 +441,10 @@ impl HwBoostGuard {
         // Restore only values that still carry what syszen wrote. If an
         // administrator or another tool changed a knob after apply, that
         // newer value wins instead of being overwritten by our snapshot.
-        for (path, value, written) in std::mem::take(&mut self.saved_epp) {
-            if should_restore(read_trim(&path).as_deref(), written.as_deref()) {
-                let _ = write_value(&path, &value);
-            }
-        }
-        self.epp_saved = false;
-
-        for (device, level, active_index, written_level, written_profile) in
-            std::mem::take(&mut self.saved_gpu)
-        {
-            let profile_path = device.join("pp_power_profile_mode");
-            let current_profile = fs::read_to_string(&profile_path)
-                .ok()
-                .and_then(|text| parse_pp_active_index(&text));
-            if should_restore(current_profile.as_deref(), written_profile.as_deref()) {
-                let _ = write_value(&profile_path, &active_index);
-            }
-            let level_path = device.join("power_dpm_force_performance_level");
-            if should_restore(read_trim(&level_path).as_deref(), written_level.as_deref()) {
-                let _ = write_value(&level_path, &level);
-            }
-        }
-        self.gpu_saved = false;
-
-        let written_watermark = self.written_watermark.take();
-        if let Some(value) = self.saved_watermark.take() {
-            if should_restore(
-                read_trim(Path::new(WATERMARK_PATH)).as_deref(),
-                written_watermark.as_deref(),
-            ) {
-                let _ = write_value(Path::new(WATERMARK_PATH), &value);
-            }
-        }
-        self.watermark_saved = false;
-
+        self.restore_epp();
+        self.restore_gpu();
+        self.restore_watermark();
         self.restore_thp_defrag();
-
         let _ = self.dma_latency_fd.take();
         self.active_owner_uid = None;
     }
@@ -510,6 +548,9 @@ fn handle_madv(
     let Some(pidfd) = attached_fd else {
         return HelperResponse::err(req.cmd, EINVAL);
     };
+    if !pidfd_matches_pid(pidfd.as_raw_fd(), req.pid) {
+        return HelperResponse::err(req.cmd, EPERM);
+    }
     if cred_uid != 0 && read_pid_uid(req.pid) != Some(cred_uid) {
         return HelperResponse::err(req.cmd, EPERM);
     }
@@ -879,7 +920,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_first_apply_releases_ownership_only_without_changes() {
+    fn parse_fdinfo_pid_validates_target_identity() {
+        assert_eq!(
+            parse_fdinfo_pid("pos:\t0\nflags:\t02000002\nPid:\t4242\n"),
+            Some(4242)
+        );
+        assert_eq!(parse_fdinfo_pid("Pid:\t-1\nNSpid:\t0\n"), None);
+        assert_eq!(parse_fdinfo_pid("pos:\t0\nflags:\t02\n"), None);
+    }
+
+    #[test]
+    fn failed_first_apply_rolls_back_and_releases_ownership() {
         let mut guard = HwBoostGuard::new();
         guard.active_owner_uid = Some(1000);
         assert!(guard
@@ -896,7 +947,8 @@ mod tests {
         assert!(guard
             .finish_apply(None, Some(io::Error::other("partial")))
             .is_err());
-        assert_eq!(guard.active_owner_uid, Some(1000));
+        assert_eq!(guard.active_owner_uid, None);
+        assert!(!guard.has_applied_state());
 
         let mut existing = HwBoostGuard::new();
         existing.active_owner_uid = Some(1000);

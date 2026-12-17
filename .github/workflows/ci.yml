@@ -26,13 +26,13 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run tests (portable CPU target on my-pc overlay)
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/my-pc" ]; then
+          if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
             export RUSTFLAGS="-C target-cpu=x86-64"
           fi
           cargo test --all-targets --locked
       - name: Build release
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/my-pc" ]; then
+          if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
             export RUSTFLAGS="-C target-cpu=x86-64"
           fi
           cargo build --release --locked

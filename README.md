@@ -8,11 +8,11 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=60a5fa"></a>
-  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-2563eb?style=flat-square">
-  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-0891b2?style=flat-square">
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=38bdf8"></a>
+  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-0284c7?style=flat-square">
+  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-14b8a6?style=flat-square">
   <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-475569?style=flat-square">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7c3aed?style=flat-square"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-6366f1?style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -183,7 +183,11 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 ## Архитектура
 
 <p align="center">
-  <img alt="Архитектура замкнутого каузального контура syszen" src="assets/architecture.svg" width="920">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+    <img alt="Архитектура замкнутого каузального контура syszen" src="assets/architecture.svg" width="920">
+  </picture>
 </p>
 
 На Linux привилегии разделены между двумя процессами:
@@ -210,10 +214,21 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 ```bash
 syszen config init
 syszen config check
+syszen config show
 systemctl --user reload syszen.service
 ```
 
 Если новый конфиг нарушает инварианты, демон отвергнет его и продолжит работу на предыдущей рабочей конфигурации.
+
+### Профили агрессивности (`aggressiveness`)
+
+| Профиль | Автопороги памяти (`cold` / `pageout` / `pregame`) | Бюджет `madvise` (batch / pregame / max) | PSI `some10` | Возраст кэшей Janitor |
+| --- | --- | --- | --- | --- |
+| `balanced` | `34%` / `22%` / `44%` | `1x` / `1x` / `1x` | `1.0x` (базовый) | `clean_max_age_days` |
+| `aggressive` *(по умолчанию)* | `40%` / `28%` / `50%` | `2x` / `2x` / `2x` | `0.6x` | `<= 7` дней |
+| `extreme` *(opt-in)* | `46%` / `34%` / `56%` | `4x` / `3x` / `3x` | `0.3x` | `<= 3` дней |
+
+Ключевые опции `v1.2`: `aggressiveness`, `enable_thp_tuning`, `enable_ready_room`, `enable_janitor`, `deferrable_whitelist`. Фиксированные пороги (`low_mem_cold_mb`, `low_mem_pageout_mb`, `pregame_flush_avail_mb` > 0) перекрывают автошкалу профиля.
 
 ## Безопасность
 

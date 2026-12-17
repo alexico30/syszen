@@ -14,8 +14,12 @@ madv_pregame_mb = 256
 madv_max_mb = 512
 min_rss_kb = 204800
 
-# 0 = scale from MemTotal and aggressiveness, so the selected profile
-# controls reclaim/pageout/pregame timing instead of stale fixed values.
+# RAM availability thresholds (MiB)
+# 0 = scale from MemTotal & aggressiveness so the selected profile controls
+# reclaim/pageout/pregame timing instead of stale fixed values:
+#     balanced:   ~34% cold, ~22% pageout, ~44% pregame
+#     aggressive: ~40% cold, ~28% pageout, ~50% pregame (default)
+#     extreme:    ~46% cold, ~34% pageout, ~56% pregame
 low_mem_cold_mb = 0
 low_mem_pageout_mb = 0
 pregame_flush_avail_mb = 0
