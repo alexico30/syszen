@@ -239,6 +239,44 @@ struct IoGovernorApplied {
     next_retry_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetryState {
+    next_ms: u64,
+    attempts: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackoffState {
+    next_ms: u64,
+    last_ms: u64,
+    attempts: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StutterExpiry {
+    deadline_ms: u64,
+    attempts: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TopoScopeState {
+    applied_mask: Option<String>,
+    blocked_mask: Option<String>,
+    next_retry_ms: u64,
+    attempts: u8,
+    release_pending: bool,
+}
+
+fn retry_delay_ms(attempts: u8) -> u64 {
+    match attempts {
+        0 | 1 => 5_000,
+        2 => 10_000,
+        3 => 20_000,
+        4 => 40_000,
+        _ => 60_000,
+    }
+}
+
 pub struct PolicyEngine {
     cfg: Config,
     mode: Mode,
@@ -303,7 +341,14 @@ pub struct PolicyEngine {
     overhead_poll_floor_ms: u64,
     maintenance_deferred: bool,
     scope_counters: HashMap<String, ScopeCounterState>,
-    stutter_clamp_expiry: HashMap<String, (bool, u64)>,
+    stutter_clamp_expiry: HashMap<String, [Option<StutterExpiry>; 2]>,
+    pending_role_clear: HashMap<String, RetryState>,
+    pending_deferrable_clear: HashMap<String, RetryState>,
+    pending_shield_clear: Option<RetryState>,
+    pending_freeze_clear: Option<RetryState>,
+    action_backoff: HashMap<(String, String, String), BackoffState>,
+    reclaim_backoff: HashMap<(String, String), BackoffState>,
+    reclaim_context: (Mode, WorkloadPhase),
     ioprio_applied_ms: HashMap<(i32, u64), u64>,
     hardware_applied: bool,
     last_hw_heartbeat_ms: u64,
@@ -336,7 +381,8 @@ pub struct PolicyEngine {
     irq_mon: IrqMonitor,
     last_topo_ms: u64,
     active_bg_cpuset: String,
-    topo_steered_scopes: Vec<String>,
+    desired_bg_cpuset: String,
+    topo_steered_scopes: HashMap<String, TopoScopeState>,
     on_battery: bool,
     oomd_avoid_applied: HashSet<String>,
     stutter: StutterTracker,
@@ -412,6 +458,13 @@ impl PolicyEngine {
             maintenance_deferred: false,
             scope_counters: HashMap::new(),
             stutter_clamp_expiry: HashMap::new(),
+            pending_role_clear: HashMap::new(),
+            pending_deferrable_clear: HashMap::new(),
+            pending_shield_clear: None,
+            pending_freeze_clear: None,
+            action_backoff: HashMap::new(),
+            reclaim_backoff: HashMap::new(),
+            reclaim_context: (Mode::Desktop, WorkloadPhase::Desktop),
             ioprio_applied_ms: HashMap::new(),
             hardware_applied: false,
             last_hw_heartbeat_ms: 0,
@@ -444,7 +497,8 @@ impl PolicyEngine {
             irq_mon: IrqMonitor::default(),
             last_topo_ms: 0,
             active_bg_cpuset: String::new(),
-            topo_steered_scopes: Vec::new(),
+            desired_bg_cpuset: String::new(),
+            topo_steered_scopes: HashMap::new(),
             on_battery: false,
             oomd_avoid_applied: HashSet::new(),
             stutter: StutterTracker::default(),
@@ -473,6 +527,199 @@ impl PolicyEngine {
         self.thermal_throttled
     }
 
+    fn set_stutter_expiry(&mut self, cgroup: &str, cpu: bool, deadline_ms: u64) {
+        let index = if cpu { 0 } else { 1 };
+        let entry = self
+            .stutter_clamp_expiry
+            .entry(cgroup.to_string())
+            .or_insert([None, None]);
+        entry[index] = Some(StutterExpiry {
+            deadline_ms,
+            attempts: 0,
+        });
+    }
+
+    fn remove_stutter_expiry_field(&mut self, cgroup: &str, cpu: bool) {
+        let index = if cpu { 0 } else { 1 };
+        let empty = if let Some(entry) = self.stutter_clamp_expiry.get_mut(cgroup) {
+            entry[index] = None;
+            entry.iter().all(|value| value.is_none())
+        } else {
+            false
+        };
+        if empty {
+            self.stutter_clamp_expiry.remove(cgroup);
+        }
+    }
+
+    fn clear_stutter_field(&mut self, cgroup: &str, cpu: bool, now_ms: u64) -> bool {
+        if self.cfg.dry_run {
+            self.remove_stutter_expiry_field(cgroup, cpu);
+            return true;
+        }
+        if !self
+            .cgroup_mgr
+            .has_source_overlay_field(cgroup, ClampSource::Stutter, cpu)
+        {
+            // Already cleared by a blanket clear, role change or foreign
+            // takeover: do not write the base back over someone else's value
+            // and do not recreate a retry for a clamp that no longer exists.
+            self.remove_stutter_expiry_field(cgroup, cpu);
+            return true;
+        }
+        let result = if cpu {
+            self.cgroup_mgr
+                .set_cpu_weight(cgroup, ClampSource::Stutter, None)
+        } else {
+            self.cgroup_mgr
+                .set_io_weight(cgroup, ClampSource::Stutter, None)
+        };
+        match result {
+            Ok(()) => {
+                self.remove_stutter_expiry_field(cgroup, cpu);
+                true
+            }
+            Err(_) => {
+                let index = if cpu { 0 } else { 1 };
+                let entry = self
+                    .stutter_clamp_expiry
+                    .entry(cgroup.to_string())
+                    .or_insert([None, None]);
+                let attempts = entry[index].map_or(1, |expiry| expiry.attempts.saturating_add(1));
+                entry[index] = Some(StutterExpiry {
+                    deadline_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                    attempts,
+                });
+                false
+            }
+        }
+    }
+
+    /// Blanket-clear every Stutter clamp and reconcile expiry with what
+    /// actually remains: cleared fields lose their expiry, fields whose
+    /// clear failed keep (or regain) a bounded retry instead of being
+    /// forgotten until shutdown restore.
+    fn clear_all_stutter_clamps(&mut self, now_ms: u64) {
+        if self.cfg.dry_run {
+            self.stutter_clamp_expiry.clear();
+            return;
+        }
+        self.cgroup_mgr.clear_source(ClampSource::Stutter);
+        let mut scopes: HashMap<String, [bool; 2]> = self
+            .stutter_clamp_expiry
+            .keys()
+            .cloned()
+            .map(|scope| (scope, [false, false]))
+            .collect();
+        for (scope, remaining) in self
+            .cgroup_mgr
+            .source_weight_overlay_scopes(ClampSource::Stutter)
+        {
+            scopes.insert(scope, remaining);
+        }
+        for (scope, remaining) in scopes {
+            for (index, cpu) in [(0, true), (1, false)] {
+                if remaining[index] {
+                    let attempts = self
+                        .stutter_clamp_expiry
+                        .get(&scope)
+                        .and_then(|fields| fields[index])
+                        .map_or(1, |expiry| expiry.attempts.saturating_add(1));
+                    let entry = self
+                        .stutter_clamp_expiry
+                        .entry(scope.clone())
+                        .or_insert([None, None]);
+                    entry[index] = Some(StutterExpiry {
+                        deadline_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                        attempts,
+                    });
+                } else {
+                    self.remove_stutter_expiry_field(&scope, cpu);
+                }
+            }
+        }
+    }
+
+    fn action_backoff_active(&self, key: &(String, String, String), now_ms: u64) -> bool {
+        self.action_backoff
+            .get(key)
+            .is_some_and(|backoff| now_ms < backoff.next_ms)
+    }
+
+    fn reclaim_backoff_active(&self, key: &(String, String), now_ms: u64) -> bool {
+        self.reclaim_backoff
+            .get(key)
+            .is_some_and(|backoff| now_ms < backoff.next_ms)
+    }
+
+    fn record_suppressed_backoff(
+        &mut self,
+        key: (String, String, String),
+        now_ms: u64,
+        state: &str,
+    ) {
+        if state != "suppressed" {
+            return;
+        }
+        let attempts = self
+            .action_backoff
+            .get(&key)
+            .map_or(1, |backoff| backoff.attempts.saturating_add(1));
+        let delay = (60_000u64 << attempts.saturating_sub(1).min(4)).min(900_000);
+        self.action_backoff.insert(
+            key,
+            BackoffState {
+                next_ms: now_ms.saturating_add(delay),
+                last_ms: now_ms,
+                attempts,
+            },
+        );
+    }
+
+    fn record_reclaim_failure(&mut self, key: (String, String), now_ms: u64) {
+        let attempts = self
+            .reclaim_backoff
+            .get(&key)
+            .map_or(1, |backoff| backoff.attempts.saturating_add(1));
+        let next_ms = if attempts >= 6 {
+            u64::MAX
+        } else {
+            let delay = (10_000u64 << attempts.saturating_sub(1).min(5)).min(300_000);
+            now_ms.saturating_add(delay)
+        };
+        self.reclaim_backoff.insert(
+            key,
+            BackoffState {
+                next_ms,
+                last_ms: now_ms,
+                attempts,
+            },
+        );
+    }
+
+    fn refresh_active_bg_cpuset(&mut self) {
+        let desired = self.desired_bg_cpuset.clone();
+        if !desired.is_empty()
+            && self
+                .topo_steered_scopes
+                .values()
+                .any(|state| state.applied_mask.as_deref() == Some(desired.as_str()))
+        {
+            self.active_bg_cpuset = desired;
+            return;
+        }
+        if let Some(mask) = self
+            .topo_steered_scopes
+            .values()
+            .filter_map(|state| state.applied_mask.clone())
+            .next()
+        {
+            self.active_bg_cpuset = mask;
+        } else {
+            self.active_bg_cpuset.clear();
+        }
+    }
+
     pub fn update_config(&mut self, cfg: Config) {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
@@ -498,8 +745,18 @@ impl PolicyEngine {
             self.stutter_clamp_expiry.clear();
         } else if !freeze_enabled && !self.cfg.dry_run {
             self.cgroup_mgr.clear_source(ClampSource::Freeze);
-            self.io_frozen_scopes.clear();
+            if self.cgroup_mgr.has_source_overlay(ClampSource::Freeze) {
+                self.pending_freeze_clear = Some(RetryState {
+                    next_ms: now_monotonic_ms().saturating_add(retry_delay_ms(1)),
+                    attempts: 1,
+                });
+            } else {
+                self.pending_freeze_clear = None;
+                self.io_frozen_scopes.clear();
+            }
             self.io_governor_tier = self.io_governor_tier.min(2);
+        } else if freeze_enabled {
+            self.pending_freeze_clear = None;
         }
         if self.mode == Mode::Gaming && !self.cfg.dry_run {
             self.apply_hardware(true);
@@ -601,7 +858,7 @@ impl PolicyEngine {
         if old_mode != new_mode {
             self.stutter.cancel_pending_verify(now_ms);
             if !self.cfg.dry_run {
-                self.cgroup_mgr.clear_source(ClampSource::Stutter);
+                self.clear_all_stutter_clamps(now_ms);
                 if new_mode != Mode::Gaming {
                     self.cgroup_mgr.clear_source(ClampSource::Phase);
                     self.cgroup_mgr.clear_source(ClampSource::Thermal);
@@ -816,36 +1073,42 @@ impl PolicyEngine {
         self.expire_stutter_clamps(now_ms);
         let _shares = self.stutter.observe(sample, now_ms);
         if let Some(out) = self.stutter.take_outcome() {
-            let key = if out.app_key.is_empty() {
-                "system"
-            } else {
-                out.app_key.as_str()
-            };
-            self.profiles.record_policy_outcome(
-                key,
-                &out.cause,
-                out.action.as_str(),
-                out.reward_pct,
-                out.quality,
-                now_unix_secs(),
-            );
-        }
-        if let Some(rb) = self.stutter.take_rollback() {
-            self.stutter_clamp_expiry.remove(&rb.scope);
-            if !self.cfg.dry_run {
-                match rb.action {
+            if out.record_policy {
+                let key = if out.app_key.is_empty() {
+                    "system"
+                } else {
+                    out.app_key.as_str()
+                };
+                self.profiles.record_policy_outcome(
+                    key,
+                    &out.cause,
+                    out.action.as_str(),
+                    out.reward_pct,
+                    out.quality,
+                    now_unix_secs(),
+                );
+            }
+            if !out.effective && !out.rolled_back {
+                match out.action {
                     StutterActionKind::CpuClamp => {
-                        let _ =
-                            self.cgroup_mgr
-                                .set_cpu_weight(&rb.scope, ClampSource::Stutter, None);
+                        self.clear_stutter_field(&out.scope, true, now_ms);
                     }
                     StutterActionKind::IoClamp => {
-                        let _ =
-                            self.cgroup_mgr
-                                .set_io_weight(&rb.scope, ClampSource::Stutter, None);
+                        self.clear_stutter_field(&out.scope, false, now_ms);
                     }
                     StutterActionKind::DirectReclaim => {}
                 }
+            }
+        }
+        if let Some(rb) = self.stutter.take_rollback() {
+            match rb.action {
+                StutterActionKind::CpuClamp => {
+                    self.clear_stutter_field(&rb.scope, true, now_ms);
+                }
+                StutterActionKind::IoClamp => {
+                    self.clear_stutter_field(&rb.scope, false, now_ms);
+                }
+                StutterActionKind::DirectReclaim => {}
             }
             eprintln!(
                 "syszen stutter-verify: rolled back {} on {} ({} median stall {:.1}ms -> {:.1}ms)",
@@ -897,124 +1160,171 @@ impl PolicyEngine {
                                 match cause_idx {
                                     0 => {
                                         let act = StutterActionKind::CpuClamp;
-                                        let dec = self.profiles.policy_decision(
-                                            &fg_app_key,
-                                            cause,
-                                            act.as_str(),
-                                            now_unix,
+                                        let backoff_key = (
+                                            fg_app_key.clone(),
+                                            cause.to_string(),
+                                            act.as_str().to_string(),
                                         );
-                                        if dec.allow {
-                                            let cap = match dec.escalation_level {
-                                                0 => 20,
-                                                1 => 15,
-                                                _ => 10,
-                                            };
-                                            let dose = self
-                                                .cgroup_mgr
-                                                .effective_weight(&cg, true)
-                                                .and_then(|current| {
-                                                    stutter_weight_dose(current, cap)
+                                        if !self.action_backoff_active(&backoff_key, now_ms) {
+                                            let dec = self.profiles.policy_decision(
+                                                &fg_app_key,
+                                                cause,
+                                                act.as_str(),
+                                                now_unix,
+                                            );
+                                            if dec.allow {
+                                                self.action_backoff.remove(&backoff_key);
+                                                let cap = match dec.escalation_level {
+                                                    0 => 20,
+                                                    1 => 15,
+                                                    _ => 10,
+                                                };
+                                                let dose = self
+                                                    .cgroup_mgr
+                                                    .effective_weight(&cg, true)
+                                                    .and_then(|current| {
+                                                        stutter_weight_dose(current, cap)
+                                                    });
+                                                let applied = dose.is_some_and(|w| {
+                                                    self.cgroup_mgr
+                                                        .set_cpu_weight(
+                                                            &cg,
+                                                            ClampSource::Stutter,
+                                                            Some(w),
+                                                        )
+                                                        .is_ok()
                                                 });
-                                            let applied = dose.is_some_and(|w| {
-                                                self.cgroup_mgr
-                                                    .set_cpu_weight(
+                                                if applied {
+                                                    self.set_stutter_expiry(
                                                         &cg,
-                                                        ClampSource::Stutter,
-                                                        Some(w),
-                                                    )
-                                                    .is_ok()
-                                            });
-                                            if applied {
-                                                self.stutter_clamp_expiry.insert(
-                                                    cg.clone(),
-                                                    (
                                                         true,
                                                         now_ms.saturating_add(STUTTER_CLAMP_TTL_MS),
-                                                    ),
-                                                );
-                                                self.stutter.record_action_with_verify(
-                                                    &fg_app_key,
-                                                    &cg,
-                                                    cause,
-                                                    act,
-                                                    now_ms,
-                                                );
+                                                    );
+                                                    self.stutter.record_action_with_verify(
+                                                        &fg_app_key,
+                                                        &cg,
+                                                        cause,
+                                                        act,
+                                                        now_ms,
+                                                    );
+                                                } else {
+                                                    self.stutter.record_cooldown(&cg, now_ms);
+                                                }
                                             } else {
-                                                self.stutter.record_cooldown(&cg, now_ms);
+                                                self.record_suppressed_backoff(
+                                                    backoff_key,
+                                                    now_ms,
+                                                    dec.state,
+                                                );
                                             }
                                         }
                                     }
                                     1 => {
                                         let act = StutterActionKind::DirectReclaim;
-                                        let dec = self.profiles.policy_decision(
-                                            &fg_app_key,
-                                            cause,
-                                            act.as_str(),
-                                            now_unix,
+                                        let backoff_key = (
+                                            fg_app_key.clone(),
+                                            cause.to_string(),
+                                            act.as_str().to_string(),
                                         );
-                                        if dec.allow {
-                                            let mb = match dec.escalation_level {
-                                                0 => 64,
-                                                1 => 128,
-                                                _ => 192,
-                                            };
-                                            if self.try_reclaim(&cg, mb * MIB) {
-                                                self.stutter.record_action_with_verify(
-                                                    &fg_app_key,
-                                                    &cg,
-                                                    cause,
-                                                    act,
+                                        let reclaim_key = (cg.clone(), act.as_str().to_string());
+                                        if !self.action_backoff_active(&backoff_key, now_ms)
+                                            && !self.reclaim_backoff_active(&reclaim_key, now_ms)
+                                        {
+                                            let dec = self.profiles.policy_decision(
+                                                &fg_app_key,
+                                                cause,
+                                                act.as_str(),
+                                                now_unix,
+                                            );
+                                            if dec.allow {
+                                                self.action_backoff.remove(&backoff_key);
+                                                let mb = match dec.escalation_level {
+                                                    0 => 64,
+                                                    1 => 128,
+                                                    _ => 192,
+                                                };
+                                                if self.try_reclaim(&cg, mb * MIB) {
+                                                    self.reclaim_backoff.remove(&reclaim_key);
+                                                    self.stutter.record_action_with_verify(
+                                                        &fg_app_key,
+                                                        &cg,
+                                                        cause,
+                                                        act,
+                                                        now_ms,
+                                                    );
+                                                } else {
+                                                    self.record_reclaim_failure(
+                                                        reclaim_key,
+                                                        now_ms,
+                                                    );
+                                                }
+                                            } else {
+                                                self.record_suppressed_backoff(
+                                                    backoff_key,
                                                     now_ms,
+                                                    dec.state,
                                                 );
                                             }
                                         }
                                     }
                                     4 => {
                                         let act = StutterActionKind::IoClamp;
-                                        let dec = self.profiles.policy_decision(
-                                            &fg_app_key,
-                                            cause,
-                                            act.as_str(),
-                                            now_unix,
+                                        let backoff_key = (
+                                            fg_app_key.clone(),
+                                            cause.to_string(),
+                                            act.as_str().to_string(),
                                         );
-                                        if dec.allow {
-                                            let cap = match dec.escalation_level {
-                                                0 => 40,
-                                                1 => 20,
-                                                _ => 10,
-                                            };
-                                            let dose = self
-                                                .cgroup_mgr
-                                                .effective_weight(&cg, false)
-                                                .and_then(|current| {
-                                                    stutter_weight_dose(current, cap)
+                                        if !self.action_backoff_active(&backoff_key, now_ms) {
+                                            let dec = self.profiles.policy_decision(
+                                                &fg_app_key,
+                                                cause,
+                                                act.as_str(),
+                                                now_unix,
+                                            );
+                                            if dec.allow {
+                                                self.action_backoff.remove(&backoff_key);
+                                                let cap = match dec.escalation_level {
+                                                    0 => 40,
+                                                    1 => 20,
+                                                    _ => 10,
+                                                };
+                                                let dose = self
+                                                    .cgroup_mgr
+                                                    .effective_weight(&cg, false)
+                                                    .and_then(|current| {
+                                                        stutter_weight_dose(current, cap)
+                                                    });
+                                                let applied = dose.is_some_and(|w| {
+                                                    self.cgroup_mgr
+                                                        .set_io_weight(
+                                                            &cg,
+                                                            ClampSource::Stutter,
+                                                            Some(w),
+                                                        )
+                                                        .is_ok()
                                                 });
-                                            let applied = dose.is_some_and(|w| {
-                                                self.cgroup_mgr
-                                                    .set_io_weight(
+                                                if applied {
+                                                    self.set_stutter_expiry(
                                                         &cg,
-                                                        ClampSource::Stutter,
-                                                        Some(w),
-                                                    )
-                                                    .is_ok()
-                                            });
-                                            if applied {
-                                                self.stutter_clamp_expiry.insert(
-                                                    cg.clone(),
-                                                    (
                                                         false,
                                                         now_ms.saturating_add(STUTTER_CLAMP_TTL_MS),
-                                                    ),
-                                                );
-                                                self.stutter.record_action_with_verify(
-                                                    &fg_app_key,
-                                                    &cg,
-                                                    cause,
-                                                    act,
-                                                    now_ms,
-                                                );
+                                                    );
+                                                    self.stutter.record_action_with_verify(
+                                                        &fg_app_key,
+                                                        &cg,
+                                                        cause,
+                                                        act,
+                                                        now_ms,
+                                                    );
+                                                } else {
+                                                    self.stutter.record_cooldown(&cg, now_ms);
+                                                }
                                             } else {
-                                                self.stutter.record_cooldown(&cg, now_ms);
+                                                self.record_suppressed_backoff(
+                                                    backoff_key,
+                                                    now_ms,
+                                                    dec.state,
+                                                );
                                             }
                                         }
                                     }
@@ -1178,7 +1488,7 @@ impl PolicyEngine {
                     self.phase_cand = None;
                     self.stutter.bump_epoch(now_ms);
                     if !self.cfg.dry_run && prev_ph != cand {
-                        self.cgroup_mgr.clear_source(ClampSource::Stutter);
+                        self.clear_all_stutter_clamps(now_ms);
                         self.cgroup_mgr.clear_source(ClampSource::Phase);
                         let loading_io_w = match self.cfg.aggressiveness {
                             Aggressiveness::Balanced => 800,
@@ -1238,10 +1548,7 @@ impl PolicyEngine {
                         if now_ms >= self.refault_halt_until_ms {
                             self.predictive_gain_x1000 = (self.predictive_gain_x1000 / 2).max(250);
                             self.stutter.bump_epoch(now_ms);
-                            if !self.cfg.dry_run {
-                                self.cgroup_mgr.clear_source(ClampSource::Stutter);
-                            }
-                            self.stutter_clamp_expiry.clear();
+                            self.clear_all_stutter_clamps(now_ms);
                         }
                         self.refault_halt_until_ms = now_ms.saturating_add(45_000);
                     }
@@ -1380,55 +1687,122 @@ impl PolicyEngine {
         let want_steer = self.cfg.enable_topology_steering
             && !self.cfg.dry_run
             && (self.mode == Mode::Gaming || self.thermal_horizon_tier >= 1);
-        if !want_steer {
-            if !self.topo_steered_scopes.is_empty() {
-                let scopes = std::mem::take(&mut self.topo_steered_scopes);
-                for cg in scopes {
-                    let _ = self.cgroup_mgr.set_cpuset_cpus(&cg, None);
+        let desired_scopes: Vec<String> = if want_steer {
+            self.active_roles
+                .iter()
+                .filter(|(_, role)| matches!(role, Role::Background | Role::Indexer))
+                .map(|(cgroup, _)| cgroup.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let desired_set: HashSet<&str> = desired_scopes.iter().map(String::as_str).collect();
+        let tracked: Vec<String> = self.topo_steered_scopes.keys().cloned().collect();
+        for cgroup in tracked {
+            if desired_set.contains(cgroup.as_str()) {
+                continue;
+            }
+            let Some(state) = self.topo_steered_scopes.get(&cgroup).cloned() else {
+                continue;
+            };
+            if state.applied_mask.is_none() {
+                self.topo_steered_scopes.remove(&cgroup);
+                continue;
+            }
+            if state.release_pending && now_ms < state.next_retry_ms {
+                continue;
+            }
+            match self.cgroup_mgr.set_cpuset_cpus(&cgroup, None) {
+                Ok(_) => {
+                    self.topo_steered_scopes.remove(&cgroup);
                 }
-                self.active_bg_cpuset.clear();
+                Err(_) => {
+                    let attempts = state.attempts.saturating_add(1);
+                    self.topo_steered_scopes.insert(
+                        cgroup,
+                        TopoScopeState {
+                            release_pending: true,
+                            next_retry_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                            attempts,
+                            ..state
+                        },
+                    );
+                }
             }
+        }
+        if !want_steer || desired_scopes.is_empty() {
+            self.desired_bg_cpuset.clear();
+            self.refresh_active_bg_cpuset();
             return;
         }
-        if now_ms.saturating_sub(self.last_topo_ms) < 30_000 {
+        if self.desired_bg_cpuset.is_empty() || now_ms.saturating_sub(self.last_topo_ms) >= 30_000 {
+            self.last_topo_ms = now_ms;
+            let topo = cached_topology();
+            let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
+            let fg_hot = self.read_fg_hot_cpumask(procs);
+            let sample_cg = &desired_scopes[0];
+            let eff_mask = self
+                .cgroup_mgr
+                .effective_cpuset_str(sample_cg)
+                .map(|s| parse_cpulist_mask(&s))
+                .unwrap_or(topo.online_mask);
+            let (bg_mask, _) = pick_bg_cpumask(topo, eff_mask, fg_hot, irq_hot);
+            if bg_mask != 0 {
+                self.desired_bg_cpuset = format_cpulist(bg_mask);
+            }
+        }
+        if self.desired_bg_cpuset.is_empty() {
+            self.refresh_active_bg_cpuset();
             return;
         }
-        self.last_topo_ms = now_ms;
-        let topo = cached_topology();
-        let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
-        let fg_hot = self.read_fg_hot_cpumask(procs);
-
-        let bg_sample = self
-            .active_roles
-            .iter()
-            .find(|(_, r)| matches!(r, Role::Background | Role::Indexer))
-            .map(|(c, _)| c.clone());
-        let Some(sample_cg) = bg_sample else { return };
-        let eff_mask = self
-            .cgroup_mgr
-            .effective_cpuset_str(&sample_cg)
-            .map(|s| parse_cpulist_mask(&s))
-            .unwrap_or(topo.online_mask);
-        let (bg_mask, _) = pick_bg_cpumask(topo, eff_mask, fg_hot, irq_hot);
-        if bg_mask == 0 {
-            return;
-        }
-        let mask_str = format_cpulist(bg_mask);
-        if mask_str == self.active_bg_cpuset {
-            return;
-        }
-        self.active_bg_cpuset = mask_str.clone();
-        self.topo_steered_scopes.clear();
-        for (cg, role) in self.active_roles.clone() {
-            if matches!(role, Role::Background | Role::Indexer)
-                && self
-                    .cgroup_mgr
-                    .set_cpuset_cpus(&cg, Some(&mask_str))
-                    .is_ok()
+        let mask = self.desired_bg_cpuset.clone();
+        for cgroup in &desired_scopes {
+            let state = self
+                .topo_steered_scopes
+                .get(cgroup)
+                .cloned()
+                .unwrap_or_default();
+            if state.applied_mask.as_deref() == Some(mask.as_str())
+                || state.blocked_mask.as_deref() == Some(mask.as_str())
+                || now_ms < state.next_retry_ms
             {
-                self.topo_steered_scopes.push(cg);
+                continue;
+            }
+            match self.cgroup_mgr.set_cpuset_cpus(cgroup, Some(&mask)) {
+                Ok(true) => {
+                    self.topo_steered_scopes.insert(
+                        cgroup.clone(),
+                        TopoScopeState {
+                            applied_mask: Some(mask.clone()),
+                            ..TopoScopeState::default()
+                        },
+                    );
+                }
+                Ok(false) => {
+                    self.topo_steered_scopes.insert(
+                        cgroup.clone(),
+                        TopoScopeState {
+                            blocked_mask: Some(mask.clone()),
+                            ..TopoScopeState::default()
+                        },
+                    );
+                }
+                Err(_) => {
+                    let attempts = state.attempts.saturating_add(1);
+                    self.topo_steered_scopes.insert(
+                        cgroup.clone(),
+                        TopoScopeState {
+                            blocked_mask: None,
+                            release_pending: false,
+                            next_retry_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                            attempts,
+                            ..state
+                        },
+                    );
+                }
             }
         }
+        self.refresh_active_bg_cpuset();
     }
 
     pub fn shutdown(&mut self) {
@@ -1688,7 +2062,24 @@ impl PolicyEngine {
         self.last_role_apply_ms = Some(now_ms);
         self.ioprio_applied_ms
             .retain(|_, applied_ms| now_ms.saturating_sub(*applied_ms) < 600_000);
-        let mut by_cgroup: HashMap<String, (Role, bool)> = HashMap::new();
+        if self.cfg.enable_cgroup_freeze {
+            self.pending_freeze_clear = None;
+        } else if let Some(retry) = self.pending_freeze_clear {
+            if now_ms >= retry.next_ms {
+                self.cgroup_mgr.clear_source(ClampSource::Freeze);
+                if self.cgroup_mgr.has_source_overlay(ClampSource::Freeze) {
+                    let attempts = retry.attempts.saturating_add(1);
+                    self.pending_freeze_clear = Some(RetryState {
+                        next_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                        attempts,
+                    });
+                } else {
+                    self.pending_freeze_clear = None;
+                    self.io_frozen_scopes.clear();
+                }
+            }
+        }
+        let mut by_cgroup: HashMap<String, (Role, bool, bool)> = HashMap::new();
         for proc_entry in procs {
             if proc_entry.cgroup.is_empty() {
                 continue;
@@ -1697,14 +2088,18 @@ impl PolicyEngine {
             let deferrable = matches!(role, Role::Background | Role::Indexer)
                 && is_deferrable_process(proc_entry, &self.cfg);
             match by_cgroup.get_mut(&proc_entry.cgroup) {
-                Some((old_role, all_deferrable)) => {
+                Some((old_role, all_deferrable, has_background)) => {
                     if role.priority() > old_role.priority() {
                         *old_role = role;
                     }
                     *all_deferrable &= deferrable;
+                    *has_background |= role == Role::Background;
                 }
                 None => {
-                    by_cgroup.insert(proc_entry.cgroup.clone(), (role, deferrable));
+                    by_cgroup.insert(
+                        proc_entry.cgroup.clone(),
+                        (role, deferrable, role == Role::Background),
+                    );
                 }
             }
             if role == Role::Indexer {
@@ -1727,25 +2122,73 @@ impl PolicyEngine {
                     self.deferrable_scopes.remove(&cgroup);
                     self.scope_counters.remove(&cgroup);
                     self.stutter_clamp_expiry.remove(&cgroup);
+                    self.pending_role_clear.remove(&cgroup);
+                    self.pending_deferrable_clear.remove(&cgroup);
+                    let reclaim_keys: Vec<(String, String)> = self
+                        .reclaim_backoff
+                        .keys()
+                        .filter(|(scope, _)| scope == &cgroup)
+                        .cloned()
+                        .collect();
+                    for key in reclaim_keys {
+                        self.reclaim_backoff.remove(&key);
+                    }
                 }
-                Some((role, _)) if *role != old_role => {
-                    let _ = self.cgroup_mgr.clear_overlays(&cgroup);
-                    self.deferrable_scopes.remove(&cgroup);
-                    self.scope_counters.remove(&cgroup);
-                    self.stutter_clamp_expiry.remove(&cgroup);
+                Some((role, _, _))
+                    if *role != old_role || self.pending_role_clear.contains_key(&cgroup) =>
+                {
+                    let current_role = *role;
+                    if current_role != old_role {
+                        let reclaim_keys: Vec<(String, String)> = self
+                            .reclaim_backoff
+                            .keys()
+                            .filter(|(scope, _)| scope == &cgroup)
+                            .cloned()
+                            .collect();
+                        for key in reclaim_keys {
+                            self.reclaim_backoff.remove(&key);
+                        }
+                    }
+                    let pending = self.pending_role_clear.get(&cgroup).copied();
+                    if pending.is_none_or(|retry| now_ms >= retry.next_ms) {
+                        match self.cgroup_mgr.clear_overlays(&cgroup) {
+                            Ok(()) => {
+                                self.pending_role_clear.remove(&cgroup);
+                                self.deferrable_scopes.remove(&cgroup);
+                                if current_role != Role::Background {
+                                    self.scope_counters.remove(&cgroup);
+                                }
+                                self.stutter_clamp_expiry.remove(&cgroup);
+                            }
+                            Err(_) => {
+                                let attempts =
+                                    pending.map_or(1, |retry| retry.attempts.saturating_add(1));
+                                self.pending_role_clear.insert(
+                                    cgroup.clone(),
+                                    RetryState {
+                                        next_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                                        attempts,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
         }
+        let pending_role_scopes: HashSet<String> =
+            self.pending_role_clear.keys().cloned().collect();
         self.scope_counters.retain(|cgroup, _| {
-            by_cgroup.get(cgroup).map(|(role, _)| role) == Some(&Role::Background)
+            by_cgroup.get(cgroup).map(|(role, _, _)| role) == Some(&Role::Background)
+                || pending_role_scopes.contains(cgroup)
         });
         let total_ram_bytes = metrics.mem.total_kb.saturating_mul(1024);
         let gaming_active = self.mode == Mode::Gaming;
         let allow_freeze = self.cfg.enable_cgroup_freeze && gaming_active;
         let mut active: Vec<(String, Role)> = Vec::with_capacity(by_cgroup.len());
         let mut deferrable_scopes = HashSet::new();
-        for (cgroup, (role, all_deferrable)) in by_cgroup {
+        for (cgroup, (role, all_deferrable, has_background)) in by_cgroup {
             let game_low = if role == Role::Game {
                 let key = normalize_app_key(&cgroup);
                 self.profiles
@@ -1769,9 +2212,11 @@ impl PolicyEngine {
                 &cgroup,
                 role.scope(),
                 gaming_active,
-                // Deferrable indexers are frozen by the governor's duty
-                // cycle instead of the role base, so thaw windows exist.
-                allow_freeze && !(role == Role::Indexer && all_deferrable),
+                // Only a pure non-deferrable Indexer gets base freeze.
+                // Deferrable scopes use the governor duty cycle, and a
+                // mixed Indexer+Background scope must not freeze the
+                // ordinary application sharing the cgroup.
+                allow_freeze && !(role == Role::Indexer && (all_deferrable || has_background)),
                 total_ram_bytes,
                 game_low,
                 self.thermal_throttled,
@@ -1798,27 +2243,66 @@ impl PolicyEngine {
                 }
                 active.push((cgroup, role));
             } else {
-                self.scope_counters.remove(&cgroup);
+                if role != Role::Background {
+                    self.scope_counters.remove(&cgroup);
+                }
             }
         }
         self.active_roles = active;
         // Losing deferrable unanimity at the same role must release the
         // governor's clamps immediately; other overlay owners stay.
-        let lost: Vec<String> = self
+        let mut lost: Vec<String> = self
             .deferrable_scopes
             .difference(&deferrable_scopes)
             .cloned()
             .collect();
+        for cgroup in self.pending_deferrable_clear.keys() {
+            if !deferrable_scopes.contains(cgroup) && !lost.contains(cgroup) {
+                lost.push(cgroup.clone());
+            }
+        }
         self.deferrable_scopes = deferrable_scopes;
+        let cancelled: Vec<String> = self
+            .pending_deferrable_clear
+            .keys()
+            .filter(|cgroup| self.deferrable_scopes.contains(*cgroup))
+            .cloned()
+            .collect();
+        for cgroup in cancelled {
+            self.pending_deferrable_clear.remove(&cgroup);
+        }
         for cgroup in lost {
-            let _ = self
+            let pending = self.pending_deferrable_clear.get(&cgroup).copied();
+            if pending.is_some_and(|retry| now_ms < retry.next_ms) {
+                continue;
+            }
+            let deferrable_result = self
                 .cgroup_mgr
                 .clear_source_scope(&cgroup, ClampSource::Deferrable);
-            let _ = self
+            let freeze_result = self
                 .cgroup_mgr
                 .clear_source_scope(&cgroup, ClampSource::Freeze);
-            self.io_frozen_scopes.remove(&cgroup);
-            self.io_governor_applied.remove(&cgroup);
+            let cleared = |result: &std::io::Result<()>| {
+                result.is_ok()
+                    || result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            };
+            if cleared(&deferrable_result) && cleared(&freeze_result) {
+                self.pending_deferrable_clear.remove(&cgroup);
+                self.io_frozen_scopes.remove(&cgroup);
+                self.io_governor_applied.remove(&cgroup);
+            } else {
+                let attempts = pending.map_or(1, |retry| retry.attempts.saturating_add(1));
+                self.pending_deferrable_clear.insert(
+                    cgroup.clone(),
+                    RetryState {
+                        next_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                        attempts,
+                    },
+                );
+            }
             self.io_resume_queue.retain(|queued| queued != &cgroup);
         }
     }
@@ -1838,10 +2322,32 @@ impl PolicyEngine {
                 self.workload_phase,
                 WorkloadPhase::Gameplay | WorkloadPhase::Loading
             );
+        if shield {
+            self.pending_shield_clear = None;
+        }
         if !shield {
             if self.io_shield_active {
+                if self
+                    .pending_shield_clear
+                    .is_some_and(|retry| now_ms < retry.next_ms)
+                {
+                    return;
+                }
                 self.cgroup_mgr.clear_io_latency_source(ClampSource::Phase);
                 self.cgroup_mgr.clear_source(ClampSource::Freeze);
+                if self.cgroup_mgr.has_io_latency_overlay(ClampSource::Phase)
+                    || self.cgroup_mgr.has_source_overlay(ClampSource::Freeze)
+                {
+                    let attempts = self
+                        .pending_shield_clear
+                        .map_or(1, |retry| retry.attempts.saturating_add(1));
+                    self.pending_shield_clear = Some(RetryState {
+                        next_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+                        attempts,
+                    });
+                    return;
+                }
+                self.pending_shield_clear = None;
                 self.io_frozen_scopes.clear();
                 let mut queue: Vec<String> = self.deferrable_scopes.iter().cloned().collect();
                 queue.sort();
@@ -2178,33 +2684,28 @@ impl PolicyEngine {
             self.stutter_clamp_expiry.clear();
             return;
         }
-        let due: Vec<(String, bool)> = self
-            .stutter_clamp_expiry
-            .iter()
-            .filter(|(_, (_, expiry_ms))| *expiry_ms <= now_ms)
-            .map(|(cgroup, (cpu, _))| (cgroup.clone(), *cpu))
-            .collect();
-        for (cgroup, cpu) in due {
-            let result = if cpu {
-                self.cgroup_mgr
-                    .set_cpu_weight(&cgroup, ClampSource::Stutter, None)
-            } else {
-                self.cgroup_mgr
-                    .set_io_weight(&cgroup, ClampSource::Stutter, None)
-            };
-            match result {
-                Ok(()) => {
-                    self.stutter_clamp_expiry.remove(&cgroup);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    self.stutter_clamp_expiry.remove(&cgroup);
-                }
-                Err(_) => {
-                    if let Some(entry) = self.stutter_clamp_expiry.get_mut(&cgroup) {
-                        entry.1 = now_ms.saturating_add(5_000);
-                    }
+        if self.reclaim_context != (self.mode, self.workload_phase) {
+            self.reclaim_backoff.clear();
+            self.reclaim_context = (self.mode, self.workload_phase);
+        }
+        self.action_backoff.retain(|_, backoff| {
+            backoff.next_ms > now_ms || now_ms.saturating_sub(backoff.last_ms) < 1_800_000
+        });
+        self.reclaim_backoff.retain(|_, backoff| {
+            backoff.next_ms == u64::MAX
+                || backoff.next_ms > now_ms
+                || now_ms.saturating_sub(backoff.last_ms) < 1_800_000
+        });
+        let mut due: Vec<(String, bool)> = Vec::new();
+        for (cgroup, fields) in &self.stutter_clamp_expiry {
+            for (index, expiry) in fields.iter().enumerate() {
+                if expiry.is_some_and(|expiry| expiry.deadline_ms <= now_ms) {
+                    due.push((cgroup.clone(), index == 0));
                 }
             }
+        }
+        for (cgroup, cpu) in due {
+            self.clear_stutter_field(&cgroup, cpu, now_ms);
         }
     }
 
@@ -2623,7 +3124,7 @@ impl PolicyEngine {
         }
         if prev_tier != self.thermal_horizon_tier && !self.cfg.dry_run {
             self.stutter.bump_epoch(now_ms);
-            self.cgroup_mgr.clear_source(ClampSource::Stutter);
+            self.clear_all_stutter_clamps(now_ms);
             let cap_w = match self.thermal_horizon_tier {
                 3 => 10,
                 2 => 15,
@@ -4067,6 +4568,167 @@ mod tests {
         .unwrap();
         fs::write(scope.join("io.latency"), "").unwrap();
         fs::write(scope.join("io.max"), "").unwrap();
+    }
+
+    #[test]
+    fn mixed_indexer_scope_is_not_base_frozen() {
+        let root = std::env::temp_dir().join(format!("syszen-policy-mixed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in [
+            "app.slice/mixed.scope",
+            "app.slice/pure.scope",
+            "app.slice/deferrable.scope",
+        ] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.enable_cgroup_freeze = true;
+        cfg.aggressiveness = Aggressiveness::Aggressive;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.mode = Mode::Gaming;
+        let procs = vec![
+            proc_entry(301, "gvfsd", "app.slice/mixed.scope", 100_000),
+            proc_entry(302, "customapp", "app.slice/mixed.scope", 100_000),
+            proc_entry(303, "gvfsd", "app.slice/pure.scope", 100_000),
+            proc_entry(304, "baloo_file", "app.slice/deferrable.scope", 100_000),
+            proc_entry(305, "rsync", "app.slice/deferrable.scope", 100_000),
+        ];
+        engine.apply_roles(10_000, &metrics(16_384), &procs, true);
+        let freeze = |rel: &str| fs::read_to_string(root.join(rel).join("cgroup.freeze")).unwrap();
+        // Mixed Indexer+Background: no base freeze, aggressive weights stay.
+        assert_eq!(freeze("app.slice/mixed.scope"), "0");
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/mixed.scope/cpu.weight")).unwrap(),
+            "5"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/mixed.scope/io.weight")).unwrap(),
+            "5"
+        );
+        assert!(!engine.deferrable_scopes.contains("app.slice/mixed.scope"));
+        // Pure non-deferrable Indexer keeps base freeze.
+        assert_eq!(freeze("app.slice/pure.scope"), "1");
+        // All-deferrable mixed scope uses the governor duty cycle instead.
+        assert_eq!(freeze("app.slice/deferrable.scope"), "0");
+        assert!(engine
+            .deferrable_scopes
+            .contains("app.slice/deferrable.scope"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stutter_expiry_and_blanket_clear_reconcile_per_field() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-reconcile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_io_scope(&root, "app.slice/bg.scope");
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        let scope = "app.slice/bg.scope";
+        engine
+            .cgroup_mgr
+            .set_cpu_weight(scope, ClampSource::Stutter, Some(2))
+            .unwrap();
+        engine
+            .cgroup_mgr
+            .set_io_weight(scope, ClampSource::Stutter, Some(3))
+            .unwrap();
+        engine.set_stutter_expiry(scope, true, 10_000);
+        engine.set_stutter_expiry(scope, false, 20_000);
+        // CPU deadline removes only the CPU clamp; IO clamp and expiry stay.
+        engine.expire_stutter_clamps(10_000);
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.weight")).unwrap(),
+            "3"
+        );
+        let fields = engine.stutter_clamp_expiry[scope];
+        assert!(fields[0].is_none() && fields[1].is_some());
+        // Blanket clear with a failing CPU field keeps only its retry.
+        engine
+            .cgroup_mgr
+            .set_cpu_weight(scope, ClampSource::Stutter, Some(2))
+            .unwrap();
+        engine.set_stutter_expiry(scope, true, 30_000);
+        fs::set_permissions(
+            root.join(scope).join("cpu.weight"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        engine.clear_all_stutter_clamps(25_000);
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("cpu.weight")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.weight")).unwrap(),
+            "default 100"
+        );
+        let fields = engine.stutter_clamp_expiry[scope];
+        assert_eq!(fields[0].map(|expiry| expiry.deadline_ms), Some(30_000));
+        assert_eq!(fields[0].map(|expiry| expiry.attempts), Some(1));
+        assert!(fields[1].is_none());
+        // Clearing an already-cleared field must not recreate a retry.
+        assert!(engine.clear_stutter_field(scope, false, 26_000));
+        assert!(engine.stutter_clamp_expiry[scope][1].is_none());
+        fs::set_permissions(
+            root.join(scope).join("cpu.weight"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        engine.expire_stutter_clamps(30_000);
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("cpu.weight")).unwrap(),
+            "100"
+        );
+        assert!(engine.stutter_clamp_expiry.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn suppressed_and_reclaim_backoff_are_bounded() {
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        let mut engine = PolicyEngine::new(cfg);
+        let key = (
+            "game".to_string(),
+            "cpu_runqueue_contention".to_string(),
+            "cpu_clamp".to_string(),
+        );
+        engine.record_suppressed_backoff(key.clone(), 1_000, "learning");
+        assert!(!engine.action_backoff_active(&key, 1_000));
+        engine.record_suppressed_backoff(key.clone(), 1_000, "suppressed");
+        assert!(engine.action_backoff_active(&key, 60_999));
+        assert!(!engine.action_backoff_active(&key, 61_000));
+        engine.record_suppressed_backoff(key.clone(), 61_000, "suppressed");
+        assert_eq!(engine.action_backoff[&key].attempts, 2);
+        assert_eq!(engine.action_backoff[&key].next_ms, 181_000);
+
+        let reclaim_key = (
+            "app.slice/bg.scope".to_string(),
+            "direct_reclaim_trim".to_string(),
+        );
+        for attempt in 0..5 {
+            engine.record_reclaim_failure(reclaim_key.clone(), attempt * 10_000);
+        }
+        assert!(engine.reclaim_backoff[&reclaim_key].next_ms < u64::MAX);
+        engine.record_reclaim_failure(reclaim_key.clone(), 50_000);
+        assert_eq!(engine.reclaim_backoff[&reclaim_key].next_ms, u64::MAX);
+        // Terminal until the mode/phase context changes.
+        engine.expire_stutter_clamps(60_000);
+        assert!(engine.reclaim_backoff.contains_key(&reclaim_key));
+        engine.mode = Mode::Gaming;
+        engine.expire_stutter_clamps(61_000);
+        assert!(!engine.reclaim_backoff.contains_key(&reclaim_key));
     }
 
     #[test]
