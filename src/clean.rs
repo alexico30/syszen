@@ -14,6 +14,7 @@ pub struct CleanStats {
     pub bytes_freed: u64,
     pub dirs_removed: u64,
     pub errors: u64,
+    pub truncated: bool,
 }
 
 impl CleanStats {
@@ -22,6 +23,7 @@ impl CleanStats {
         self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
         self.dirs_removed = self.dirs_removed.saturating_add(other.dirs_removed);
         self.errors = self.errors.saturating_add(other.errors);
+        self.truncated |= other.truncated;
     }
 }
 
@@ -30,12 +32,17 @@ struct FileEntry {
     rel: PathBuf,
     size: u64,
     mtime: u64,
+    mtime_nsec: i64,
+    dev: u64,
+    ino: u64,
 }
 
 #[derive(Clone, Debug)]
 struct DirEntry {
     rel: PathBuf,
     mtime: u64,
+    dev: u64,
+    ino: u64,
 }
 
 struct Collected {
@@ -43,6 +50,79 @@ struct Collected {
     files: Vec<FileEntry>,
     dirs: Vec<DirEntry>,
     errors: u64,
+    truncated: bool,
+}
+
+pub const DEFAULT_CLEAN_ENTRIES: usize = 250_000;
+pub const DEFAULT_CLEAN_DELETES: usize = 50_000;
+const MAX_CLEAN_DEPTH: usize = 64;
+
+/// Hard bound on one maintenance pass: entries scanned and deletions
+/// attempted. Exhaustion is reported as truncation instead of letting a
+/// pathological cache tree block the daemon or grow memory without limit.
+#[derive(Clone, Debug)]
+pub struct CleanBudget {
+    entries_left: usize,
+    deletes_left: usize,
+    truncated: bool,
+}
+
+impl CleanBudget {
+    pub const fn new(entries: usize, deletes: usize) -> Self {
+        Self {
+            entries_left: entries,
+            deletes_left: deletes,
+            truncated: false,
+        }
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn take_scan_entry(&mut self) -> bool {
+        self.take_entry()
+    }
+
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    /// Reserve a per-root slice of a shared budget. The caller must return
+    /// it with `merge_slice` so unused capacity reaches later roots.
+    pub fn slice(&mut self, entries: usize, deletes: usize) -> Self {
+        let entries = entries.min(self.entries_left);
+        let deletes = deletes.min(self.deletes_left);
+        self.entries_left -= entries;
+        self.deletes_left -= deletes;
+        Self::new(entries, deletes)
+    }
+
+    pub fn merge_slice(&mut self, slice: Self) {
+        self.entries_left = self.entries_left.saturating_add(slice.entries_left);
+        self.deletes_left = self.deletes_left.saturating_add(slice.deletes_left);
+        self.truncated |= slice.truncated;
+    }
+
+    fn take_entry(&mut self) -> bool {
+        if self.entries_left == 0 {
+            self.truncated = true;
+            false
+        } else {
+            self.entries_left -= 1;
+            true
+        }
+    }
+
+    fn take_delete(&mut self) -> bool {
+        if self.deletes_left == 0 {
+            self.truncated = true;
+            false
+        } else {
+            self.deletes_left -= 1;
+            true
+        }
+    }
 }
 
 const DIR_FLAGS: i32 = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
@@ -54,14 +134,43 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     open_raw_fd(s, DIR_FLAGS, 0)
 }
 
-fn collect(root: &Path) -> io::Result<Collected> {
+fn open_rel_dir(root_fd: &OwnedFd, rel: &Path) -> io::Result<OwnedFd> {
+    if rel.as_os_str().is_empty() {
+        openat2_beneath(root_fd.as_raw_fd(), ".", DIR_FLAGS)
+    } else {
+        let s = rel
+            .to_str()
+            .ok_or_else(|| io::Error::from_raw_os_error(22))?;
+        openat2_beneath(root_fd.as_raw_fd(), s, DIR_FLAGS)
+    }
+}
+
+fn collect(root: &Path, budget: &mut CleanBudget) -> io::Result<Collected> {
     let root_fd = open_dir(root)?;
-    let first = open_dir(root)?;
-    let mut stack: Vec<(OwnedFd, PathBuf)> = vec![(first, PathBuf::new())];
+    // Pending directories are paths plus identity, not open fds: a wide
+    // tree must not exhaust the descriptor limit before the entry budget.
+    let mut stack: Vec<(PathBuf, Option<(u64, u64)>)> = vec![(PathBuf::new(), None)];
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut errors = 0u64;
-    while let Some((dir_fd, rel_dir)) = stack.pop() {
+    let mut truncated = false;
+    'outer: while let Some((rel_dir, identity)) = stack.pop() {
+        let dir_fd = match open_rel_dir(&root_fd, &rel_dir) {
+            Ok(fd) => fd,
+            Err(_) => {
+                errors = errors.saturating_add(1);
+                continue;
+            }
+        };
+        if let Some((dev, ino)) = identity {
+            match fstatat_nofollow(dir_fd.as_raw_fd(), ".") {
+                Ok(metadata) if metadata.dev() == dev && metadata.ino() == ino => {}
+                _ => {
+                    errors = errors.saturating_add(1);
+                    continue;
+                }
+            }
+        }
         let proc_path = format!("/proc/self/fd/{}", dir_fd.as_raw_fd());
         let entries = match fs::read_dir(proc_path) {
             Ok(entries) => entries,
@@ -71,6 +180,10 @@ fn collect(root: &Path) -> io::Result<Collected> {
             }
         };
         for item in entries {
+            if !budget.take_entry() {
+                truncated = true;
+                break 'outer;
+            }
             let entry = match item {
                 Ok(entry) => entry,
                 Err(_) => {
@@ -101,13 +214,24 @@ fn collect(root: &Path) -> io::Result<Collected> {
                 dirs.push(DirEntry {
                     rel: rel.clone(),
                     mtime,
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
                 });
-                match openat2_beneath(dir_fd.as_raw_fd(), name_str, DIR_FLAGS) {
-                    Ok(child) => stack.push((child, rel)),
-                    Err(_) => errors = errors.saturating_add(1),
+                if rel.components().count() >= MAX_CLEAN_DEPTH {
+                    truncated = true;
+                    budget.truncated = true;
+                } else {
+                    stack.push((rel, Some((metadata.dev(), metadata.ino()))));
                 }
             } else if kind == 0o100000 {
-                files.push(FileEntry { rel, size, mtime });
+                files.push(FileEntry {
+                    rel,
+                    size,
+                    mtime,
+                    mtime_nsec: metadata.mtime_nsec(),
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                });
             }
         }
     }
@@ -116,6 +240,7 @@ fn collect(root: &Path) -> io::Result<Collected> {
         files,
         dirs,
         errors,
+        truncated,
     })
 }
 
@@ -138,7 +263,11 @@ fn delete_file(root_fd: &OwnedFd, entry: &FileEntry, dry_run: bool) -> io::Resul
     let parent = parent_fd(root_fd, &entry.rel)?;
     let metadata = fstatat_nofollow(parent.as_raw_fd(), name_str)?;
     let size = metadata.size().max(0) as u64;
-    if metadata.mode() & 0o170000 != 0o100000 || size != entry.size {
+    if metadata.mode() & 0o170000 != 0o100000
+        || metadata.dev() != entry.dev
+        || metadata.ino() != entry.ino
+        || size != entry.size
+    {
         return Ok(false);
     }
     let mtime = if metadata.mtime_sec() < 0 {
@@ -146,7 +275,7 @@ fn delete_file(root_fd: &OwnedFd, entry: &FileEntry, dry_run: bool) -> io::Resul
     } else {
         metadata.mtime_sec() as u64
     };
-    if mtime != entry.mtime {
+    if mtime != entry.mtime || metadata.mtime_nsec() != entry.mtime_nsec {
         return Ok(false);
     }
     if dry_run {
@@ -162,7 +291,10 @@ fn delete_dir(root_fd: &OwnedFd, entry: &DirEntry) -> io::Result<bool> {
     };
     let parent = parent_fd(root_fd, &entry.rel)?;
     let metadata = fstatat_nofollow(parent.as_raw_fd(), name_str)?;
-    if metadata.mode() & 0o170000 != 0o040000 {
+    if metadata.mode() & 0o170000 != 0o040000
+        || metadata.dev() != entry.dev
+        || metadata.ino() != entry.ino
+    {
         return Ok(false);
     }
     match unlinkat_name(parent.as_raw_fd(), name_str, 0x200) {
@@ -173,25 +305,48 @@ fn delete_dir(root_fd: &OwnedFd, entry: &DirEntry) -> io::Result<bool> {
 }
 
 pub fn dir_usage_bytes(path: &Path) -> u64 {
-    match collect(path) {
-        Ok(collected) => collected
-            .files
-            .iter()
-            .fold(0u64, |sum, file| sum.saturating_add(file.size)),
-        Err(_) => 0,
+    let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+    dir_usage_bytes_budgeted(path, &mut budget).0
+}
+
+pub fn dir_usage_bytes_budgeted(path: &Path, budget: &mut CleanBudget) -> (u64, bool) {
+    match collect(path, budget) {
+        Ok(collected) => (
+            collected
+                .files
+                .iter()
+                .fold(0u64, |sum, file| sum.saturating_add(file.size)),
+            collected.truncated,
+        ),
+        Err(_) => (0, budget.truncated()),
     }
 }
 
 pub fn clean_dir_safe(path: &Path, max_age_sec: u64, dry_run: bool) -> io::Result<CleanStats> {
-    let collected = collect(path)?;
+    let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+    clean_dir_safe_budgeted(path, max_age_sec, dry_run, &mut budget)
+}
+
+pub fn clean_dir_safe_budgeted(
+    path: &Path,
+    max_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> io::Result<CleanStats> {
+    let collected = collect(path, budget)?;
     let now = now_unix_secs();
     let mut stats = CleanStats {
         errors: collected.errors,
+        truncated: collected.truncated,
         ..CleanStats::default()
     };
     for file in &collected.files {
         if now.saturating_sub(file.mtime) < max_age_sec {
             continue;
+        }
+        if !budget.take_delete() {
+            stats.truncated = true;
+            break;
         }
         match delete_file(&collected.root_fd, file, dry_run) {
             Ok(true) => {
@@ -209,6 +364,10 @@ pub fn clean_dir_safe(path: &Path, max_age_sec: u64, dry_run: bool) -> io::Resul
             if now.saturating_sub(dir.mtime) < max_age_sec {
                 continue;
             }
+            if !budget.take_delete() {
+                stats.truncated = true;
+                break;
+            }
             match delete_dir(&collected.root_fd, dir) {
                 Ok(true) => stats.dirs_removed = stats.dirs_removed.saturating_add(1),
                 Ok(false) => {}
@@ -225,7 +384,18 @@ pub fn clean_dir_max_bytes(
     min_age_sec: u64,
     dry_run: bool,
 ) -> io::Result<CleanStats> {
-    let collected = collect(path)?;
+    let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+    clean_dir_max_bytes_budgeted(path, max_bytes, min_age_sec, dry_run, &mut budget)
+}
+
+pub fn clean_dir_max_bytes_budgeted(
+    path: &Path,
+    max_bytes: u64,
+    min_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> io::Result<CleanStats> {
+    let collected = collect(path, budget)?;
     let now = now_unix_secs();
     let mut total = collected
         .files
@@ -233,6 +403,7 @@ pub fn clean_dir_max_bytes(
         .fold(0u64, |sum, file| sum.saturating_add(file.size));
     let mut stats = CleanStats {
         errors: collected.errors,
+        truncated: collected.truncated,
         ..CleanStats::default()
     };
     if total <= max_bytes {
@@ -246,6 +417,10 @@ pub fn clean_dir_max_bytes(
         }
         if now.saturating_sub(file.mtime) < min_age_sec {
             continue;
+        }
+        if !budget.take_delete() {
+            stats.truncated = true;
+            break;
         }
         match delete_file(&collected.root_fd, file, dry_run) {
             Ok(true) => {
@@ -261,6 +436,16 @@ pub fn clean_dir_max_bytes(
 }
 
 pub fn clean_user_tmp_top(uid: u32, max_age_sec: u64, dry_run: bool) -> CleanStats {
+    let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+    clean_user_tmp_top_budgeted(uid, max_age_sec, dry_run, &mut budget)
+}
+
+pub fn clean_user_tmp_top_budgeted(
+    uid: u32,
+    max_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> CleanStats {
     let mut stats = CleanStats::default();
     let root = Path::new("/tmp");
     let Ok(root_fd) = open_dir(root) else {
@@ -270,7 +455,14 @@ pub fn clean_user_tmp_top(uid: u32, max_age_sec: u64, dry_run: bool) -> CleanSta
     let Ok(entries) = fs::read_dir(format!("/proc/self/fd/{}", root_fd.as_raw_fd())) else {
         return stats;
     };
-    for item in entries.flatten() {
+    for item in entries {
+        if !budget.take_entry() {
+            stats.truncated = true;
+            break;
+        }
+        let Ok(item) = item else {
+            continue;
+        };
         let name = item.file_name();
         let Some(nm) = name.to_str() else { continue };
         if nm.starts_with('.')
@@ -303,7 +495,14 @@ pub fn clean_user_tmp_top(uid: u32, max_age_sec: u64, dry_run: bool) -> CleanSta
             rel: PathBuf::from(&name),
             size,
             mtime,
+            mtime_nsec: metadata.mtime_nsec(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
         };
+        if !budget.take_delete() {
+            stats.truncated = true;
+            break;
+        }
         match delete_file(&root_fd, &file, dry_run) {
             Ok(true) => {
                 stats.files_removed = stats.files_removed.saturating_add(1);
@@ -371,17 +570,20 @@ mod tests {
             bytes_freed: 10,
             dirs_removed: 1,
             errors: 2,
+            truncated: false,
         };
         stats.absorb(CleanStats {
             files_removed: 1,
             bytes_freed: 5,
             dirs_removed: 3,
             errors: 4,
+            truncated: true,
         });
         assert_eq!(stats.files_removed, u64::MAX);
         assert_eq!(stats.bytes_freed, 15);
         assert_eq!(stats.dirs_removed, 4);
         assert_eq!(stats.errors, 6);
+        assert!(stats.truncated);
     }
 
     #[test]
@@ -405,6 +607,42 @@ mod tests {
         let stats = clean_dir_max_bytes(&dir, 10, 0, true).unwrap_or_default();
         assert_eq!(stats.files_removed, 1);
         assert_eq!(dir_usage_bytes(&dir), 100);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn budget_bounds_scan_and_deletes() {
+        let dir = temp_dir();
+        for i in 0..8 {
+            assert!(fs::write(dir.join(format!("f{i}.bin")), b"x").is_ok());
+        }
+        let mut budget = CleanBudget::new(3, 1);
+        let stats = clean_dir_safe_budgeted(&dir, 0, false, &mut budget).unwrap_or_default();
+        assert!(stats.truncated);
+        assert!(budget.truncated());
+        assert!(stats.files_removed <= 1);
+        assert!(dir_usage_bytes(&dir) > 0);
+        let mut usage_budget = CleanBudget::new(2, 0);
+        let (_, truncated) = dir_usage_bytes_budgeted(&dir, &mut usage_budget);
+        assert!(truncated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_rejects_replaced_file_identity() {
+        let dir = temp_dir();
+        assert!(fs::write(dir.join("a.bin"), b"data").is_ok());
+        let mut budget = CleanBudget::new(100, 10);
+        let collected = collect(&dir, &mut budget).unwrap();
+        let mut entry = collected
+            .files
+            .iter()
+            .find(|file| file.rel == Path::new("a.bin"))
+            .unwrap()
+            .clone();
+        entry.ino ^= 1;
+        assert!(!delete_file(&collected.root_fd, &entry, false).unwrap());
+        assert!(dir.join("a.bin").exists());
         let _ = fs::remove_dir_all(dir);
     }
 }
