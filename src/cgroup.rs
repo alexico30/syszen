@@ -1,6 +1,6 @@
 use crate::config::Aggressiveness;
 use crate::metrics::{parse_psi_str, PsiStats};
-use crate::sys::{current_uid, O_NOFOLLOW};
+use crate::sys::{current_uid, page_size_bytes, O_NOFOLLOW};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -606,7 +606,8 @@ impl CgroupManager {
                 ));
                 writes.push(("cgroup.freeze", "0".to_string()));
                 if gaming_active {
-                    let mem_high_bytes = ((total / memory_divisor) / 4096).max(1) * 4096;
+                    let page_size = page_size_bytes();
+                    let mem_high_bytes = ((total / memory_divisor) / page_size).max(1) * page_size;
                     writes.push(("cpu.weight", cpu_weight.to_string()));
                     writes.push(("io.weight", io_weight.to_string()));
                     writes.push(("cpu.uclamp.max", uclamp_max.to_string()));
@@ -2752,7 +2753,8 @@ fn values_equal(name: &str, left: &str, right: &str) -> bool {
     }
     if matches!(name, "memory.low" | "memory.high") {
         if let (Ok(left), Ok(right)) = (left.parse::<u64>(), right.parse::<u64>()) {
-            return left.abs_diff(right) < 4096;
+            // The kernel rounds memory.low/high down to a page boundary.
+            return left.abs_diff(right) < page_size_bytes();
         }
     }
     left == right
@@ -3315,9 +3317,11 @@ mod tests {
             fs::read_to_string(aggressive.join("cpu.idle")).unwrap(),
             "0"
         );
+        let page_size = page_size_bytes();
+        let expected_memory_high = ((8 * 1024 * 1024 * 1024 / 6) / page_size) * page_size;
         assert_eq!(
             fs::read_to_string(aggressive.join("memory.high")).unwrap(),
-            "1431654400"
+            expected_memory_high.to_string()
         );
 
         manager
@@ -3404,6 +3408,16 @@ mod tests {
         assert!(values_equal("cpu.uclamp.min", "40.04", "40.00"));
         assert!(values_equal("cpu.uclamp.max", "9.96", "10.00"));
         assert!(!values_equal("cpu.uclamp.min", "15.00", "25.00"));
+        assert!(values_equal(
+            "memory.high",
+            "1048576",
+            &(1048576 + page_size - 1).to_string()
+        ));
+        assert!(!values_equal(
+            "memory.high",
+            "1048576",
+            &(1048576 + page_size).to_string()
+        ));
         manager
             .apply_role("game.scope", ScopeRole::Background, false, false, 0)
             .unwrap();

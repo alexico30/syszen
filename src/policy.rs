@@ -25,8 +25,8 @@ use crate::stutter::{
 };
 use crate::sys::{
     current_pid, current_uid, disk_free_bytes, fadvise_willneed_path, ioprio_set_tid,
-    notify_desktop, now_monotonic_ms, now_unix_secs, pidfd_open, seqpacket_connect,
-    seqpacket_recv_fd, seqpacket_send_fd,
+    notify_desktop, now_monotonic_ms, now_unix_secs, page_size_bytes, pidfd_open,
+    seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
 };
 use crate::topology::{
     cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask, IrqMonitor,
@@ -1116,8 +1116,8 @@ impl PolicyEngine {
             allocstall,
             refault_anon: metrics.vmstat.workingset_refault_anon,
             fg_pgmajfault: fg_majflt,
-            writeback_bytes: nr_writeback.saturating_mul(4096),
-            file_dirty_bytes: nr_dirty.saturating_mul(4096),
+            writeback_bytes: nr_writeback.saturating_mul(page_size_bytes()),
+            file_dirty_bytes: nr_dirty.saturating_mul(page_size_bytes()),
             vram_used,
             vram_total,
             gtt_used,
@@ -2506,8 +2506,12 @@ impl PolicyEngine {
                 let corroborated = fresh_fg_rate.is_some_and(|rate| rate >= 5)
                     || (disk_io_bytes - prev_disk_bytes).saturating_mul(1_000) / dt_ms >= MIB
                     || (disk_io_ticks_ms - prev_disk_ticks).saturating_mul(1_000) / dt_ms >= 50
-                    || metrics.vmstat.nr_writeback.saturating_mul(4096) >= 16 * MIB
-                    || metrics.vmstat.nr_dirty.saturating_mul(4096) >= 256 * MIB
+                    || metrics
+                        .vmstat
+                        .nr_writeback
+                        .saturating_mul(page_size_bytes())
+                        >= 16 * MIB
+                    || metrics.vmstat.nr_dirty.saturating_mul(page_size_bytes()) >= 256 * MIB
                     || (metrics.nvmes.is_empty() && fresh_fg_rate.is_none());
                 let hot = full_ms_s >= 10 || (full_ms_s >= 5 && some_ms_s >= 100);
                 let signal = if hot && corroborated {
@@ -3326,7 +3330,7 @@ impl PolicyEngine {
                 .saturating_sub(old.1)
                 .saturating_add(cur.2.saturating_sub(old.2));
             let refault_pages_5m = cur.3.saturating_sub(old.3);
-            let refault_bytes_5m = refault_pages_5m.saturating_mul(4096);
+            let refault_bytes_5m = refault_pages_5m.saturating_mul(page_size_bytes());
             self.refault_per_gib_x1000 = if advised_5m >= MIB {
                 refault_bytes_5m
                     .saturating_mul(GIB)

@@ -157,7 +157,7 @@ sudo make uninstall-system
 | `syszen explain [last\|live\|policy\|<ts>]` | Причинный разбор инцидента, текущего состояния или Policy Memory |
 | `syszen watch` | Живой TUI со спарклайнами и Stutter DNA |
 | `syszen ui [--port=7878]` | Локальный Web Cockpit и Mini-HUD |
-| `syszen doctor [--json]` | Проверка ядра, сокета, ZRAM, PSI, топологии и конфигурации |
+| `syszen doctor [--json]` | Проверка ядра, сокета, ZRAM, PSI, топологии, конфигурации и фактической доступности `memory.low`/`io.weight` |
 | `syszen history [--json]` | Хронология инцидентов, режимов и фаз нагрузки |
 | `syszen bench [--json]` | Воспроизводимый ABBA-бенчмарк задержек планировщика |
 | `syszen latency [--json]` | Точность `clock_nanosleep` и дельта IRQ PSI |
