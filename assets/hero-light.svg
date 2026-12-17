@@ -1,87 +1,102 @@
-<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 420' width='1200' height='420' role='img' aria-label='syszen — автономный оптимизатор задержек и памяти'>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-label="syszen — автономный каузальный контроллер задержек и памяти">
   <defs>
-    <linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'>
-      <stop offset='0' stop-color='#02040a'/>
-      <stop offset='.55' stop-color='#050d1d'/>
-      <stop offset='1' stop-color='#0a1026'/>
+    <linearGradient id="bgL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="0.55" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f1f5f9"/>
     </linearGradient>
-    <linearGradient id='accent' x1='0' y1='0' x2='1' y2='1'>
-      <stop offset='0' stop-color='#67e8f9'/>
-      <stop offset='.52' stop-color='#60a5fa'/>
-      <stop offset='1' stop-color='#a78bfa'/>
+    <linearGradient id="accentL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0284c7"/>
+      <stop offset="1" stop-color="#059669"/>
     </linearGradient>
-    <radialGradient id='planet' cx='.35' cy='.3' r='.85'>
-      <stop offset='0' stop-color='#164e7a'/>
-      <stop offset='.62' stop-color='#08182f'/>
-      <stop offset='1' stop-color='#030712'/>
+    <radialGradient id="glowL" cx="0.22" cy="0.25" r="0.65">
+      <stop offset="0" stop-color="#0284c7" stop-opacity="0.08"/>
+      <stop offset="0.5" stop-color="#059669" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </radialGradient>
-    <pattern id='stars' width='180' height='140' patternUnits='userSpaceOnUse'>
-      <circle cx='18' cy='24' r='1' fill='#dbeafe'/>
-      <circle cx='64' cy='82' r='.8' fill='#93c5fd'/>
-      <circle cx='112' cy='36' r='1.2' fill='#f8fafc'/>
-      <circle cx='148' cy='104' r='.7' fill='#c4b5fd'/>
-      <circle cx='88' cy='122' r='.6' fill='#67e8f9'/>
-      <circle cx='164' cy='18' r='.5' fill='#e2e8f0'/>
+    <pattern id="gridL" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#e2e8f0" stroke-opacity="0.65" stroke-width="1"/>
     </pattern>
-    <path id='spark' d='M0 -10 L2.5 -2.5 L10 0 L2.5 2.5 L0 10 L-2.5 2.5 L-10 0 L-2.5 -2.5 Z'/>
-    <clipPath id='frame'><rect width='1200' height='420' rx='28'/></clipPath>
-    <clipPath id='planetClip'><circle cx='1002' cy='190' r='46'/></clipPath>
+    <clipPath id="frameL"><rect width="1200" height="400" rx="22"/></clipPath>
   </defs>
-  <g clip-path='url(#frame)'>
-    <rect width='1200' height='420' fill='url(#bg)'/>
-    <rect width='1200' height='420' fill='url(#stars)' opacity='.55'/>
-    <rect x='-90' y='-54' width='1290' height='474' fill='url(#stars)' opacity='.28'/>
-    <polyline points='842,64 896,92 946,58 1012,88 1078,52' fill='none' stroke='#2a4a73' stroke-width='1' stroke-dasharray='3 6'/>
-    <g fill='#dbeafe'>
-      <circle cx='842' cy='64' r='2'/><circle cx='896' cy='92' r='1.6'/><circle cx='946' cy='58' r='2.2'/>
-      <circle cx='1012' cy='88' r='1.6'/><circle cx='1078' cy='52' r='2'/>
+
+  <g clip-path="url(#frameL)">
+    <rect width="1200" height="400" fill="url(#bgL)"/>
+    <rect width="1200" height="400" fill="url(#gridL)"/>
+    <rect width="1200" height="400" fill="url(#glowL)"/>
+
+    <!-- Left Brand Lockup -->
+    <g transform="translate(88 124)">
+      <circle r="44" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+      <path d="M 28 -25 A 37 37 0 1 0 37 7" fill="none" stroke="url(#accentL)" stroke-width="6.5" stroke-linecap="round"/>
+      <circle cx="31" cy="-24" r="4.5" fill="#059669"/>
+      <path d="M -22 3 L -12 3 L -6 -12 L 2 14 L 9 -2 L 24 -2" fill="none" stroke="#0f172a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
-    <use href='#spark' transform='translate(1128 104) scale(.7)' fill='#f8fafc' opacity='.9'/>
-    <use href='#spark' transform='translate(796 338) scale(.55)' fill='#67e8f9' opacity='.75'/>
-    <g fill='none'>
-      <ellipse cx='1002' cy='190' rx='168' ry='62' transform='rotate(-18 1002 190)' stroke='#2a4a73' stroke-width='1.2'/>
-      <ellipse cx='1002' cy='190' rx='132' ry='48' transform='rotate(24 1002 190)' stroke='#3b2f63' stroke-width='1.2' stroke-dasharray='4 7'/>
-      <circle cx='1002' cy='190' r='72' stroke='#16324f' stroke-width='1' stroke-dasharray='2 8'/>
+
+    <text x="158" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="3.2" fill="#0284c7">PURE-STD RUST SYSTEM GOVERNOR</text>
+    <text x="154" y="152" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="78" font-weight="800" letter-spacing="-2.6" fill="#0f172a">sys<tspan fill="url(#accentL)">zen</tspan></text>
+    <text x="158" y="198" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="27" font-weight="700" fill="#0f172a">Тише фон. Ровнее кадры.</text>
+    <text x="158" y="232" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" fill="#475569">Каузальный контроль задержек, PSI и памяти с RAII-откатом</text>
+
+    <!-- Crisp spec chips -->
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">
+      <rect x="158" y="264" width="142" height="32" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+      <text x="229" y="284" text-anchor="middle" fill="#0284c7">0 EXTERNAL CRATES</text>
+
+      <rect x="310" y="264" width="106" height="32" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+      <text x="363" y="284" text-anchor="middle" fill="#059669">~4 MiB RSS</text>
+
+      <rect x="426" y="264" width="128" height="32" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+      <text x="490" y="284" text-anchor="middle" fill="#334155">LINUX + WIN32</text>
+
+      <rect x="564" y="264" width="118" height="32" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+      <text x="623" y="284" text-anchor="middle" fill="#d97706">v1.2 ARBITER</text>
     </g>
-    <circle cx='1002' cy='190' r='46' fill='url(#planet)' stroke='#67e8f9' stroke-opacity='.65'/>
-    <g clip-path='url(#planetClip)'>
-      <circle cx='1027' cy='174' r='39' fill='#02040a' opacity='.52'/>
-      <path d='M956 178 Q1002 192 1048 178' fill='none' stroke='#67e8f9' stroke-opacity='.35'/>
-      <path d='M956 204 Q1002 218 1048 204' fill='none' stroke='#a78bfa' stroke-opacity='.3'/>
+
+    <text x="158" y="344" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="1.2" fill="#64748b">OBSERVE  ·  DIAGNOSE (STUTTER DNA)  ·  ARBITRATE  ·  VERIFY (DiD)  ·  ROLL BACK</text>
+
+    <!-- Right Telemetry Card: Before vs After Frame Pacing & Stutter DNA -->
+    <g transform="translate(724 44)">
+      <rect width="424" height="312" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+      <rect width="424" height="40" rx="16" fill="#f8fafc"/>
+      <rect y="24" width="424" height="16" fill="#f8fafc"/>
+      <line x1="0" y1="40" x2="424" y2="40" stroke="#e2e8f0"/>
+
+      <circle cx="22" cy="20" r="4.5" fill="#059669"/>
+      <text x="36" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0f172a">TELEMETRY SCOPE</text>
+      <text x="404" y="24" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0284c7">127.0.0.1 COCKPIT</text>
+
+      <!-- Track 1: Unmanaged -->
+      <text x="20" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#e11d48">UNMANAGED</text>
+      <text x="404" y="68" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#64748b">peak 38.4 ms · bg thrash</text>
+      <rect x="20" y="78" width="384" height="62" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <line x1="28" y1="118" x2="396" y2="118" stroke="#cbd5e1" stroke-dasharray="3 4"/>
+      <polyline points="28,122 52,118 70,121 86,90 96,124 126,117 148,120 166,85 178,126 212,115 240,119 258,82 268,122 298,118 328,96 340,122 368,114 396,118"
+                fill="none" stroke="#e11d48" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Track 2: syszen Active -->
+      <text x="20" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#059669">SYSZEN ACTIVE</text>
+      <text x="404" y="168" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#64748b">steady 8.3 ms · owner lock</text>
+      <rect x="20" y="178" width="384" height="62" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <line x1="28" y1="210" x2="396" y2="210" stroke="#cbd5e1" stroke-dasharray="3 4"/>
+      <polyline points="28,210 68,209 108,211 148,208 188,210 228,211 268,209 308,210 348,209 396,210"
+                fill="none" stroke="url(#accentL)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Footer: 7-axis Stutter DNA bar -->
+      <text x="20" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#475569">STUTTER DNA (7 CAUSAL AXES)</text>
+      <text x="404" y="264" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#059669">VERIFIED DiD</text>
+      <g transform="translate(20 274)">
+        <rect x="0" y="0" width="96" height="9" rx="4" fill="#0284c7"/>
+        <rect x="100" y="0" width="64" height="9" rx="4" fill="#d97706"/>
+        <rect x="168" y="0" width="44" height="9" rx="4" fill="#9333ea"/>
+        <rect x="216" y="0" width="46" height="9" rx="4" fill="#2563eb"/>
+        <rect x="266" y="0" width="64" height="9" rx="4" fill="#e11d48"/>
+        <rect x="334" y="0" width="28" height="9" rx="4" fill="#ea580c"/>
+        <rect x="366" y="0" width="18" height="9" rx="4" fill="#dc2626"/>
+      </g>
+      <text x="20" y="299" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#64748b">CPU · RECLAIM · SWAP · VRAM · IO · IRQ · THERMAL</text>
     </g>
-    <use href='#spark' transform='translate(1002 190) scale(.85)' fill='#f8fafc'/>
-    <circle cx='884' cy='238' r='5' fill='#67e8f9'/>
-    <circle cx='1118' cy='142' r='4' fill='#a78bfa'/>
-    <circle cx='930' cy='128' r='3' fill='#f8fafc'/>
-    <circle cx='1076' cy='252' r='3' fill='#5eead4'/>
-    <g font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='11' letter-spacing='2' fill='#7c93b2'>
-      <text x='1002' y='102' text-anchor='middle'>OBSERVE</text>
-      <text x='868' y='194' text-anchor='end'>DIAGNOSE</text>
-      <text x='1136' y='194'>ACT</text>
-      <text x='1002' y='296' text-anchor='middle'>VERIFY</text>
-    </g>
-    <g transform='translate(132 142)'>
-      <circle r='58' fill='#050d1d' fill-opacity='.72' stroke='url(#accent)' stroke-width='7'/>
-      <circle r='43' fill='none' stroke='#23405f' stroke-width='1.2' stroke-dasharray='3 7'/>
-      <use href='#spark' transform='scale(2.2)' fill='#f4f7ff'/>
-      <circle cx='41' cy='-41' r='7' fill='#67e8f9' stroke='#050d1d' stroke-width='3'/>
-      <path d='M-58 0 H-43 M43 0 H58 M0 -58 V-43 M0 43 V58' stroke='#2a4a73' stroke-width='1'/>
-    </g>
-    <text x='226' y='92' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='13' font-weight='700' letter-spacing='4' fill='#67e8f9'>CAUSAL LATENCY GOVERNOR</text>
-    <text x='222' y='166' font-family='Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif' font-size='92' font-weight='800' letter-spacing='-3' fill='#f4f7ff'>sys<tspan fill='url(#accent)'>zen</tspan></text>
-    <text x='226' y='218' font-family='Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif' font-size='32' font-weight='650' fill='#dbeafe'>Тише фон. Ровнее кадры.</text>
-    <text x='226' y='256' font-family='Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif' font-size='20' fill='#9fb3c8'>Автономный каузальный оптимизатор задержек и памяти</text>
-    <g font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='13' font-weight='700'>
-      <rect x='226' y='292' width='150' height='38' rx='19' fill='#071426' stroke='#23405f'/>
-      <text x='301' y='316' text-anchor='middle' fill='#7dd3fc'>PURE STD RUST</text>
-      <rect x='388' y='292' width='176' height='38' rx='19' fill='#071426' stroke='#23405f'/>
-      <text x='476' y='316' text-anchor='middle' fill='#5eead4'>0 EXTERNAL CRATES</text>
-      <rect x='576' y='292' width='124' height='38' rx='19' fill='#071426' stroke='#23405f'/>
-      <text x='638' y='316' text-anchor='middle' fill='#cbd5e1'>~4 MiB RSS</text>
-      <rect x='712' y='292' width='164' height='38' rx='19' fill='#071426' stroke='#3b2f63'/>
-      <text x='794' y='316' text-anchor='middle' fill='#c4b5fd'>LINUX + WINDOWS</text>
-    </g>
-    <text x='226' y='370' font-family='ui-monospace, SFMono-Regular, Menlo, monospace' font-size='12' letter-spacing='1.5' fill='#64748b'>OBSERVE → DIAGNOSE → ACT → VERIFY → LEARN OR ROLL BACK</text>
-    <rect width='1200' height='420' rx='28' fill='none' stroke='#2a4a73' stroke-width='1.5'/>
+
+    <rect width="1200" height="400" rx="22" fill="none" stroke="#cbd5e1" stroke-width="1.5"/>
   </g>
 </svg>
