@@ -1,4 +1,7 @@
-use super::clean::{candidate_roots, clean_dir_safe};
+use super::clean::{
+    candidate_roots, clean_dir_safe_budgeted, CleanBudget, CleanStats, DEFAULT_CLEAN_DELETES,
+    DEFAULT_CLEAN_ENTRIES,
+};
 use super::ffi::*;
 use super::power::{ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
@@ -73,8 +76,33 @@ fn windows_clean_due(
     gaming_mode: bool,
     now_ms: u64,
     last_clean_ms: u64,
+    pending_clean_at_ms: Option<u64>,
 ) -> bool {
-    enable_janitor && !gaming_mode && now_ms.saturating_sub(last_clean_ms) >= 6 * 60 * 60 * 1000
+    enable_janitor
+        && !gaming_mode
+        && match pending_clean_at_ms {
+            Some(due_ms) => now_ms >= due_ms,
+            None => now_ms.saturating_sub(last_clean_ms) >= 6 * 60 * 60 * 1000,
+        }
+}
+
+fn windows_clean_continuation_at(stats: CleanStats, now_ms: u64) -> Option<u64> {
+    // Continue a truncated pass soon only when it made progress; a tree
+    // that is merely too deep or has nothing old must not be rescanned
+    // every minute.
+    (stats.truncated && stats.files_removed.saturating_add(stats.dirs_removed) > 0)
+        .then_some(now_ms.saturating_add(60_000))
+}
+
+fn trim_attempt_budget(profile: Aggressiveness) -> usize {
+    // Thresholds and cooldowns are unchanged; this only spreads the
+    // EmptyWorkingSet calls across ticks instead of trimming every
+    // eligible process in one pass.
+    match profile {
+        Aggressiveness::Balanced => 4,
+        Aggressiveness::Aggressive => 8,
+        Aggressiveness::Extreme => 16,
+    }
 }
 
 fn background_priority(
@@ -256,6 +284,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut timer_guard: Option<TimerResolutionGuard> = None;
     let mut power_active = false;
     let mut last_clean_ms = mode_since_ms;
+    let mut pending_clean_at_ms: Option<u64> = None;
     let mut last_profile_observe_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_profile_save_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_runtime_write_ms = mode_since_ms.saturating_sub(60_000);
@@ -380,6 +409,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 Aggressiveness::Aggressive => (128 * 1024, 30_000, 60_000),
                 Aggressiveness::Extreme => (64 * 1024, 15_000, 30_000),
             };
+            let mut candidates: Vec<&WinProc> = Vec::new();
             for p in &procs {
                 if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
                     || is_game_process_cfg(p, &cfg.game_whitelist)
@@ -397,23 +427,65 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 let cooled_down = trim_cooldown
                     .get(&key)
                     .is_none_or(|&t| now_ms.saturating_sub(t) >= cooldown_ms);
-                if idle_ms >= min_idle_ms
-                    && cooled_down
-                    && ProcessTweaks::trim_working_set(p.pid, p.creation_100ns).is_ok()
-                {
-                    trim_cooldown.insert(key, now_ms);
-                    let trimmed = p.working_set_kb.saturating_mul(1024) / 4;
-                    cold_bytes_total = cold_bytes_total.saturating_add(trimmed);
-                    trimmed_events.push_back((now_ms, trimmed));
+                if idle_ms >= min_idle_ms && cooled_down {
+                    candidates.push(p);
+                }
+            }
+            candidates.sort_by_key(|p| std::cmp::Reverse(p.working_set_kb));
+            for p in candidates
+                .into_iter()
+                .take(trim_attempt_budget(cfg.aggressiveness))
+            {
+                let key = (p.pid, p.creation_100ns);
+                match ProcessTweaks::trim_working_set(p.pid, p.creation_100ns) {
+                    Ok(()) => {
+                        trim_cooldown.insert(key, now_ms);
+                        let trimmed = p.working_set_kb.saturating_mul(1024) / 4;
+                        cold_bytes_total = cold_bytes_total.saturating_add(trimmed);
+                        trimmed_events.push_back((now_ms, trimmed));
+                    }
+                    Err(_) => {
+                        // A failing trim must not be retried every tick or
+                        // starve the remaining candidates behind it.
+                        trim_cooldown.insert(key, now_ms);
+                    }
                 }
             }
         }
 
-        if windows_clean_due(cfg.enable_janitor, gaming_mode, now_ms, last_clean_ms) {
+        if windows_clean_due(
+            cfg.enable_janitor,
+            gaming_mode,
+            now_ms,
+            last_clean_ms,
+            pending_clean_at_ms,
+        ) {
             last_clean_ms = now_ms;
             let age = cfg.effective_clean_max_age_days().saturating_mul(86_400);
+            let mut budget = CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES);
+            let mut stats = CleanStats::default();
             for (_, path) in candidate_roots() {
-                let _ = clean_dir_safe(&path, age, cfg.dry_run);
+                let mut slice = budget.slice(100_000, 20_000);
+                if let Ok(s) = clean_dir_safe_budgeted(&path, age, cfg.dry_run, &mut slice) {
+                    stats.absorb(s);
+                }
+                budget.merge_slice(slice);
+            }
+            pending_clean_at_ms = windows_clean_continuation_at(stats, now_ms);
+            if stats.files_removed > 0
+                || stats.dirs_removed > 0
+                || stats.errors > 0
+                || stats.truncated
+            {
+                eprintln!(
+                    "syszen janitor: {} files, {} dirs, {} bytes, {} errors, truncated={} (dry_run={})",
+                    stats.files_removed,
+                    stats.dirs_removed,
+                    stats.bytes_freed,
+                    stats.errors,
+                    stats.truncated,
+                    cfg.dry_run
+                );
             }
         }
 
@@ -746,14 +818,42 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_clean_due;
+    use super::super::clean::CleanStats;
+    use super::{trim_attempt_budget, windows_clean_continuation_at, windows_clean_due};
+    use crate::config::Aggressiveness;
 
     #[test]
     fn windows_clean_respects_janitor_and_gaming() {
         let due_ms = 6 * 60 * 60 * 1000;
-        assert!(windows_clean_due(true, false, due_ms, 0));
-        assert!(!windows_clean_due(false, false, due_ms, 0));
-        assert!(!windows_clean_due(true, true, due_ms, 0));
-        assert!(!windows_clean_due(true, false, due_ms - 1, 0));
+        assert!(windows_clean_due(true, false, due_ms, 0, None));
+        assert!(!windows_clean_due(false, false, due_ms, 0, None));
+        assert!(!windows_clean_due(true, true, due_ms, 0, None));
+        assert!(!windows_clean_due(true, false, due_ms - 1, 0, None));
+        assert!(windows_clean_due(true, false, 61_000, due_ms, Some(61_000)));
+        assert!(!windows_clean_due(true, true, 61_000, due_ms, Some(61_000)));
+        assert_eq!(
+            windows_clean_continuation_at(
+                CleanStats {
+                    files_removed: 1,
+                    truncated: true,
+                    ..CleanStats::default()
+                },
+                1_000
+            ),
+            Some(61_000)
+        );
+        assert_eq!(
+            windows_clean_continuation_at(
+                CleanStats {
+                    truncated: true,
+                    ..CleanStats::default()
+                },
+                1_000
+            ),
+            None
+        );
+        assert_eq!(trim_attempt_budget(Aggressiveness::Balanced), 4);
+        assert_eq!(trim_attempt_budget(Aggressiveness::Aggressive), 8);
+        assert_eq!(trim_attempt_budget(Aggressiveness::Extreme), 16);
     }
 }

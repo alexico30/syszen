@@ -1,4 +1,6 @@
-use super::clean::{candidate_roots, clean_dir_safe, dir_usage_bytes};
+use super::clean::{
+    candidate_roots, clean_dir_safe_budgeted, dir_usage_bytes_budgeted, CleanBudget,
+};
 use super::daemon;
 use super::ffi::{
     GetConsoleMode, GetCurrentProcessId, GetCurrentThread, GetStdHandle, PeekConsoleInputW,
@@ -781,35 +783,69 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut skipped = 0u64;
-    for (label, root) in candidate_roots() {
-        let used = dir_usage_bytes(&root);
-        match clean_dir_safe(&root, age, effective_dry) {
+    let mut errors = 0u64;
+    let mut truncated = false;
+    let roots = candidate_roots();
+    if roots.is_empty() {
+        eprintln!(
+            "syszen clean: LOCALAPPDATA is empty, relative, missing, or invalid; nothing cleaned"
+        );
+        return 2;
+    }
+    let mut budget = CleanBudget::new(1_000_000, 200_000);
+    for (label, root) in roots {
+        let mut usage_budget = budget.slice(100_000, 0);
+        let (used, usage_truncated) = dir_usage_bytes_budgeted(&root, &mut usage_budget);
+        budget.merge_slice(usage_budget);
+        truncated |= usage_truncated;
+        let used_prefix = if usage_truncated { ">=" } else { "" };
+        let mut slice = budget.slice(100_000, 20_000);
+        let result = clean_dir_safe_budgeted(&root, age, effective_dry, &mut slice);
+        budget.merge_slice(slice);
+        match result {
             Ok(s) => {
                 println!(
-                    "{label:<12} {} (used {:.1} MiB): {} files, {} bytes, {} skipped",
+                    "{label:<12} {} (used {}{:.1} MiB): {} files, {} bytes, {} dirs, {} skipped, truncated={}",
                     root.display(),
+                    used_prefix,
                     used as f64 / 1_048_576.0,
                     s.files_removed,
                     s.bytes_freed,
-                    s.skipped
+                    s.dirs_removed,
+                    s.skipped,
+                    s.truncated
                 );
                 files += s.files_removed;
                 bytes += s.bytes_freed;
                 skipped += s.skipped;
+                errors += s.errors;
+                truncated |= s.truncated;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("{label} {}: {e}", root.display()),
+            Err(e) => {
+                eprintln!("{label} {}: {e}", root.display());
+                errors += 1;
+            }
         }
     }
     println!(
-        "total: {files} files, {bytes} bytes, {skipped} skipped{}",
+        "total: {files} files, {bytes} bytes, {skipped} skipped, {errors} errors{}{}",
         if effective_dry {
             " (nothing deleted)"
         } else {
             ""
+        },
+        if truncated {
+            " (truncated by clean budget; rerun to continue)"
+        } else {
+            ""
         }
     );
-    0
+    if errors == 0 && !truncated {
+        0
+    } else {
+        1
+    }
 }
 
 pub fn cmd_completions(shell: &str) -> i32 {
