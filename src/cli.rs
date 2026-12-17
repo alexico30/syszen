@@ -4,7 +4,10 @@ use crate::clean::{
 };
 use crate::config::{user_config_path, Config};
 use crate::daemon;
-use crate::metrics::{collect_metrics, has_mount_opt, read_cpu_totals, PsiStats, SystemMetrics};
+use crate::metrics::{
+    collect_metrics, has_mount_opt, iocost_enabled, memory_low_cap, read_cpu_totals, PsiStats,
+    SystemMetrics,
+};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
@@ -25,7 +28,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn esc(s: &str) -> String {
@@ -657,6 +660,52 @@ struct Check {
     detail: String,
 }
 
+fn read_cgroup_bytes(path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    if text == "max" {
+        Some(u64::MAX)
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn memory_low_ancestor_cap(uid: u32) -> Option<(u64, String, u64, bool)> {
+    let user_slice = format!("user.slice/user-{uid}.slice");
+    let user_service = format!("{user_slice}/user@{uid}.service");
+    let rels = [
+        "user.slice".to_string(),
+        user_slice,
+        user_service.clone(),
+        format!("{user_service}/app.slice"),
+    ];
+    let mut low_ancestors = Vec::with_capacity(rels.len());
+    let mut min_cap = u64::MAX;
+    for rel in rels {
+        let dir = Path::new("/sys/fs/cgroup").join(&rel);
+        let low = read_cgroup_bytes(&dir.join("memory.low"))?;
+        let min = read_cgroup_bytes(&dir.join("memory.min")).unwrap_or(0);
+        min_cap = min_cap.min(min);
+        low_ancestors.push((rel, low));
+    }
+    let (low_cap, ancestor) = memory_low_cap(&low_ancestors)?;
+    Some((
+        low_cap,
+        ancestor,
+        min_cap,
+        has_mount_opt("/sys/fs/cgroup", "memory_recursiveprot"),
+    ))
+}
+
+fn bfq_scheduler_present() -> bool {
+    fs::read_dir("/sys/block").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            fs::read_to_string(entry.path().join("queue/scheduler"))
+                .is_ok_and(|scheduler| scheduler.contains("[bfq]"))
+        })
+    })
+}
+
 pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     let m: SystemMetrics = collect_metrics();
     let mut checks: Vec<Check> = Vec::new();
@@ -730,6 +779,47 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
                 CheckStatus::Fail
             },
             format!("missing {}", state_path().display()),
+        ),
+    }
+    let format_cgroup_bytes = |bytes: u64| {
+        if bytes == u64::MAX {
+            "unlimited".to_string()
+        } else {
+            format!("{:.0} MiB", bytes as f64 / 1_048_576.0)
+        }
+    };
+    match memory_low_ancestor_cap(current_uid()) {
+        Some((0, ancestor, min_cap, recursive_prot)) => add(
+            "memory_low_hierarchy",
+            CheckStatus::Warn,
+            format!(
+                "ancestor {ancestor} memory.low=0 caps leaf memory.low at 0; ancestor memory.min cap={}{}; systemd/admin MemoryLow on ancestors is required for leaf protection",
+                format_cgroup_bytes(min_cap),
+                if recursive_prot {
+                    "; memory_recursiveprot shares ancestor protection across the subtree"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        Some((cap, ancestor, min_cap, recursive_prot)) => add(
+            "memory_low_hierarchy",
+            CheckStatus::Ok,
+            format!(
+                "ancestor memory.low budget={} at {ancestor} is shared by the subtree{}; ancestor memory.min cap={}",
+                format_cgroup_bytes(cap),
+                if recursive_prot {
+                    " with memory_recursiveprot"
+                } else {
+                    ""
+                },
+                format_cgroup_bytes(min_cap)
+            ),
+        ),
+        None => add(
+            "memory_low_hierarchy",
+            CheckStatus::Skip,
+            "systemd user cgroup hierarchy unavailable".into(),
         ),
     }
     let cfg_errs = cfg.validate();
@@ -952,6 +1042,21 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             );
         }
     }
+    let iocost = fs::read_to_string("/sys/fs/cgroup/io.cost.qos")
+        .map(|text| iocost_enabled(&text))
+        .unwrap_or(false);
+    let bfq = bfq_scheduler_present();
+    add(
+        "io_weight_control",
+        if iocost || bfq {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "iocost_enabled={iocost} bfq_scheduler={bfq}; io.weight proportional control requires iocost or BFQ"
+        ),
+    );
     match disk_free_bytes("/") {
         Ok((total, free)) => add(
             "root_free",

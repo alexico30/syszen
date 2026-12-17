@@ -154,10 +154,7 @@ fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
 }
 
 pub fn parse_psi_str(text: &str) -> PsiStats {
-    let mut out = PsiStats {
-        present: true,
-        ..PsiStats::default()
-    };
+    let mut out = PsiStats::default();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(kind) = parts.next() else {
@@ -168,6 +165,7 @@ pub fn parse_psi_str(text: &str) -> PsiStats {
         if !is_some && !is_full {
             continue;
         }
+        out.present = true;
         for tok in parts {
             let Some((k, v)) = tok.split_once('=') else {
                 continue;
@@ -186,6 +184,22 @@ pub fn parse_psi_str(text: &str) -> PsiStats {
         }
     }
     out
+}
+
+pub fn iocost_enabled(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.split_whitespace().any(|token| token == "enable=1"))
+}
+
+/// Effective `memory.low` protection is capped by every ancestor cgroup.
+/// `memory.min` is separate hard protection; it does not allocate a
+/// `memory.low` budget to descendants.
+pub fn memory_low_cap(ancestors: &[(String, u64)]) -> Option<(u64, String)> {
+    ancestors
+        .iter()
+        .map(|(path, low)| (*low, path.clone()))
+        // Keep the highest ancestor when several impose the same cap.
+        .reduce(|best, current| if current.0 < best.0 { current } else { best })
 }
 
 pub fn parse_bracketed(text: &str) -> String {
@@ -297,10 +311,11 @@ fn collect_meminfo(scratch: &mut String) -> MemInfo {
 }
 
 fn collect_vmstat(scratch: &mut String) -> VmStat {
+    read_str_into("/proc/vmstat", scratch).map_or_else(VmStat::default, parse_vmstat_str)
+}
+
+fn parse_vmstat_str(text: &str) -> VmStat {
     let mut v = VmStat::default();
-    let Some(text) = read_str_into("/proc/vmstat", scratch) else {
-        return v;
-    };
     for line in text.lines() {
         let Some((k, val_s)) = line.split_once(' ') else {
             continue;
@@ -317,13 +332,12 @@ fn collect_vmstat(scratch: &mut String) -> VmStat {
             "oom_kill" => v.oom_kill = val,
             "nr_writeback" => v.nr_writeback = val,
             "nr_dirty" => v.nr_dirty = val,
-            _ if k.starts_with("allocstall") => v.allocstall = v.allocstall.saturating_add(val),
-            _ if k.starts_with("pgsteal_direct") => {
-                v.pgsteal_direct = v.pgsteal_direct.saturating_add(val)
-            }
-            _ if k.starts_with("pgscan_direct") => {
-                v.pgscan_direct = v.pgscan_direct.saturating_add(val)
-            }
+            "pgsteal_direct" => v.pgsteal_direct = val,
+            "pgscan_direct" => v.pgscan_direct = val,
+            // allocstall is reported per zone; the direct reclaim counters
+            // above are exact keys so pgscan_direct_throttle is not counted
+            // as scanned pages.
+            _ if k.starts_with("allocstall_") => v.allocstall = v.allocstall.saturating_add(val),
             _ => {}
         }
     }
@@ -759,6 +773,43 @@ mod tests {
         assert_eq!(p.some_total_us, 123456);
         assert!((p.full10 - 0.10).abs() < 1e-6);
         assert_eq!(p.full_total_us, 9876);
+        assert!(!parse_psi_str("").present);
+        assert!(!parse_psi_str("unavailable\n").present);
+        assert!(parse_psi_str("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n").present);
+    }
+
+    #[test]
+    fn vmstat_parser_uses_exact_direct_reclaim_keys() {
+        let v = parse_vmstat_str(
+            "allocstall_dma 2\nallocstall_normal 3\npgsteal_direct 11\npgsteal_direct_extra 100\npgscan_direct 13\npgscan_direct_throttle 100\n",
+        );
+        assert_eq!(v.allocstall, 5);
+        assert_eq!(v.pgsteal_direct, 11);
+        assert_eq!(v.pgscan_direct, 13);
+    }
+
+    #[test]
+    fn kernel_control_availability_parsers() {
+        assert!(!iocost_enabled(""));
+        assert!(!iocost_enabled("259:0 enable=0 ctrl=auto\n"));
+        assert!(iocost_enabled("259:0 enable=1 ctrl=auto\n"));
+        let ancestors = vec![
+            ("user.slice".to_string(), 0),
+            ("user.slice/user-1000.slice".to_string(), 512),
+        ];
+        assert_eq!(
+            memory_low_cap(&ancestors),
+            Some((0, "user.slice".to_string()))
+        );
+        let equal_caps = vec![
+            ("user.slice".to_string(), 512),
+            ("user.slice/user-1000.slice".to_string(), 512),
+        ];
+        assert_eq!(
+            memory_low_cap(&equal_caps),
+            Some((512, "user.slice".to_string()))
+        );
+        assert_eq!(memory_low_cap(&[]), None);
     }
 
     #[test]
