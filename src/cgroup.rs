@@ -422,6 +422,29 @@ impl CgroupManager {
         self.set_weight_file(rel_cgroup, "io.weight", source, weight, |s| &s.io_weight)
     }
 
+    /// Current arbiter weight without the temporary Stutter overlay.
+    /// Policy uses it to avoid recording a clamp experiment that cannot
+    /// change the already-effective value.
+    pub fn effective_weight(&self, rel_cgroup: &str, cpu: bool) -> Option<u32> {
+        let dir = self.cgroup_dir(rel_cgroup)?;
+        let scope = self.saved.get(&dir)?;
+        let index = if cpu { 0 } else { 1 };
+        let mut best = scope.overlay[index][ClampSource::Phase.index()]
+            .clone()
+            .unwrap_or_else(|| base_value(scope, index));
+        for (slot, overlay) in scope.overlay[index].iter().enumerate() {
+            if slot == ClampSource::Phase.index() || slot == ClampSource::Stutter.index() {
+                continue;
+            }
+            if let Some(value) = overlay {
+                if overlay_wins(index, value, &best) {
+                    best = value.clone();
+                }
+            }
+        }
+        best.split_whitespace().last()?.parse().ok()
+    }
+
     pub fn set_cpu_idle(
         &mut self,
         rel_cgroup: &str,
@@ -1996,6 +2019,47 @@ mod tests {
             .apply_role("game.scope", ScopeRole::Background, false, false, 0)
             .unwrap();
         assert_eq!(fs::read_to_string(game.join("memory.low")).unwrap(), "0");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_weight_excludes_stutter_overlay() {
+        let root = temp_root();
+        let scope = root.join("bg.scope");
+        write_scope_files(&scope);
+        let mut manager = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        manager
+            .apply_role_tuned(
+                "bg.scope",
+                ScopeRole::Background,
+                true,
+                false,
+                0,
+                None,
+                false,
+                Aggressiveness::Aggressive,
+            )
+            .unwrap();
+        assert_eq!(manager.effective_weight("bg.scope", true), Some(5));
+        assert_eq!(manager.effective_weight("bg.scope", false), Some(5));
+
+        manager
+            .set_cpu_weight("bg.scope", ClampSource::Stutter, Some(2))
+            .unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "2");
+        assert_eq!(manager.effective_weight("bg.scope", true), Some(5));
+
+        manager
+            .set_cpu_weight("bg.scope", ClampSource::Phase, Some(15))
+            .unwrap();
+        assert_eq!(manager.effective_weight("bg.scope", true), Some(15));
+        manager
+            .set_cpu_weight("bg.scope", ClampSource::Stutter, None)
+            .unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "15");
+
+        manager.restore_dir("bg.scope").unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "100");
         let _ = fs::remove_dir_all(root);
     }
 

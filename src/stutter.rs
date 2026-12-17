@@ -673,9 +673,10 @@ impl StutterTracker {
         });
     }
 
-    pub fn bump_epoch(&mut self) {
+    pub fn bump_epoch(&mut self, now_ms: u64) {
         self.epoch = self.epoch.saturating_add(1);
         if let Some(v) = self.pending_verify.take() {
+            self.record_cooldown(&v.scope, now_ms.max(self.last_now_ms));
             if v.action != StutterActionKind::DirectReclaim && self.last_rollback.is_none() {
                 self.last_rollback = Some(StutterRollback {
                     scope: v.scope,
@@ -688,8 +689,8 @@ impl StutterTracker {
         }
     }
 
-    pub fn cancel_pending_verify(&mut self) {
-        self.bump_epoch();
+    pub fn cancel_pending_verify(&mut self, now_ms: u64) {
+        self.bump_epoch(now_ms);
     }
 
     fn advance_verification(&mut self, shares: &StutterShares, now_ms: u64) {
@@ -697,6 +698,7 @@ impl StutterTracker {
             return;
         };
         if v.verify_epoch != self.epoch || now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+            self.record_cooldown(&v.scope, now_ms);
             if v.action != StutterActionKind::DirectReclaim && self.last_rollback.is_none() {
                 self.last_rollback = Some(StutterRollback {
                     scope: v.scope,
@@ -781,6 +783,8 @@ impl StutterTracker {
                 pre_stall_ms: pre_med,
                 post_stall_ms: post_med,
             });
+        } else if improvement_pct < 10.0 {
+            self.record_cooldown(&v.scope, now_ms);
         }
         // A rollback is decisive evidence even when the Diff-in-Diff quality
         // estimate is noisy; otherwise harmful actions can repeat without
@@ -809,6 +813,10 @@ impl StutterTracker {
     }
 
     pub fn can_act(&mut self, scope: &str, cause: &str, now_ms: u64) -> bool {
+        self.cooldown_until_ms.retain(|_, until| now_ms < *until);
+        self.blacklist_until_ms.retain(|_, until| now_ms < *until);
+        self.last_step_ms
+            .retain(|_, t| now_ms.saturating_sub(*t) < 8_000);
         if self
             .blacklist_until_ms
             .get(cause)
@@ -850,11 +858,21 @@ impl StutterTracker {
         self.action_bucket.push_back((scope.to_string(), now_ms));
     }
 
-    pub fn record_rollback(&mut self, scope: &str, cause: &str, now_ms: u64) {
+    pub fn record_cooldown(&mut self, scope: &str, now_ms: u64) {
+        let until = now_ms.saturating_add(5 * 60 * 1_000);
         self.cooldown_until_ms
-            .insert(scope.to_string(), now_ms.saturating_add(5 * 60 * 1_000));
+            .entry(scope.to_string())
+            .and_modify(|entry| *entry = (*entry).max(until))
+            .or_insert(until);
+    }
+
+    pub fn record_rollback(&mut self, scope: &str, cause: &str, now_ms: u64) {
+        self.record_cooldown(scope, now_ms);
+        let until = now_ms.saturating_add(30 * 60 * 1_000);
         self.blacklist_until_ms
-            .insert(cause.to_string(), now_ms.saturating_add(30 * 60 * 1_000));
+            .entry(cause.to_string())
+            .and_modify(|entry| *entry = (*entry).max(until))
+            .or_insert(until);
     }
 
     fn update_incident(
@@ -1043,6 +1061,77 @@ mod tests {
         tracker.record_rollback("bg.scope", "io_wait_contention", 20_000);
         assert!(!tracker.can_act("bg.scope", "io_wait_contention", 25_000));
         assert!(!tracker.can_act("bg.scope", "io_wait_contention", 60_000));
+    }
+
+    #[test]
+    fn cancelled_or_neutral_verify_cools_down_scope() {
+        let mut tracker = StutterTracker::default();
+        tracker.observe(
+            StutterSample {
+                t_mono_ns: 1_000_000_000,
+                target_pid: 42,
+                quality: 0.95,
+                ..Default::default()
+            },
+            1_000,
+        );
+        tracker.record_action_with_verify(
+            "cs2",
+            "bg.scope",
+            "cpu_runqueue_contention",
+            StutterActionKind::CpuClamp,
+            1_000,
+        );
+        tracker.observe(
+            StutterSample {
+                t_mono_ns: 2_000_000_000,
+                target_pid: 42,
+                quality: 0.95,
+                ..Default::default()
+            },
+            2_000,
+        );
+        tracker.bump_epoch(2_000);
+        assert!(tracker.take_rollback().is_some());
+        assert!(!tracker.can_act("bg.scope", "cpu_runqueue_contention", 10_000));
+        assert!(tracker.can_act("other.scope", "cpu_runqueue_contention", 10_000));
+        assert!(!tracker.can_act("bg.scope", "cpu_runqueue_contention", 301_999));
+        assert!(tracker.can_act("bg.scope", "cpu_runqueue_contention", 302_000));
+
+        let mut tracker = StutterTracker::default();
+        for i in 0..4 {
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (i + 1) * 250_000_000,
+                    target_pid: 42,
+                    psi_io_full_us: i * 5_000,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                (i + 1) * 250,
+            );
+        }
+        tracker.record_action_with_verify(
+            "cs2",
+            "bg.scope",
+            "io_wait_contention",
+            StutterActionKind::IoClamp,
+            1_000,
+        );
+        for i in 0..3 {
+            tracker.observe(
+                StutterSample {
+                    t_mono_ns: (5 + i) * 250_000_000,
+                    target_pid: 42,
+                    psi_io_full_us: 20_000 + i * 5_000,
+                    quality: 0.95,
+                    ..Default::default()
+                },
+                1_250 + i * 250,
+            );
+        }
+        assert!(tracker.take_rollback().is_none());
+        assert!(!tracker.can_act("bg.scope", "io_wait_contention", 10_000));
     }
 
     #[test]
