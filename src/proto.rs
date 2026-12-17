@@ -55,6 +55,12 @@ pub const HW_FLAG_GPU_BOOST: u32 = 1 << 2;
 pub const HW_FLAG_DMA_LATENCY: u32 = 1 << 3;
 pub const HW_FLAG_WATERMARK: u32 = 1 << 4;
 pub const HW_FLAG_THP_DEFRAG: u32 = 1 << 5;
+pub const HW_FLAG_ALL: u32 = HW_FLAG_ACTIVE
+    | HW_FLAG_EPP_PERF
+    | HW_FLAG_GPU_BOOST
+    | HW_FLAG_DMA_LATENCY
+    | HW_FLAG_WATERMARK
+    | HW_FLAG_THP_DEFRAG;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +141,92 @@ impl HelperRequest {
         HelperCmd::from_u16(req.cmd)?;
         Some(req)
     }
+
+    /// Strict per-command field validation for the privileged helper.
+    ///
+    /// The wire format is fixed-size, so unused fields are part of the
+    /// interface: accepting garbage there would let ambiguous requests
+    /// acquire meaning later. Attached descriptors are likewise valid
+    /// only for the two madvise commands that require a pidfd.
+    pub fn validate(&self, has_attached_fd: bool) -> bool {
+        if self.magic != HELPER_PROTO_MAGIC || self.version != HELPER_PROTO_VERSION {
+            return false;
+        }
+        let Some(cmd) = HelperCmd::from_u16(self.cmd) else {
+            return false;
+        };
+        match cmd {
+            HelperCmd::Ping => {
+                !has_attached_fd
+                    && self.flags == 0
+                    && self.pid == 0
+                    && self.dma_latency_us == 0
+                    && self.watermark_scale == 0
+                    && self.starttime == 0
+                    && self.max_bytes == 0
+                    && self.arg0 == 0
+            }
+            HelperCmd::MadvCold | HelperCmd::MadvPageout => {
+                has_attached_fd
+                    && self.flags == 0
+                    && self.pid > 1
+                    && self.dma_latency_us == 0
+                    && self.watermark_scale == 0
+                    && self.starttime != 0
+                    && (1..=HELPER_MAX_MADV_BYTES).contains(&self.max_bytes)
+                    && self.arg0 == 0
+            }
+            HelperCmd::ZramCompact => {
+                !has_attached_fd
+                    && self.flags == 0
+                    && self.pid == 0
+                    && self.dma_latency_us == 0
+                    && self.watermark_scale == 0
+                    && self.starttime == 0
+                    && (1..=4 * 1024 * 1024 * 1024).contains(&self.max_bytes)
+                    && self.arg0 == 0
+            }
+            HelperCmd::ZramRecompress => {
+                !has_attached_fd
+                    && self.flags == 0
+                    && self.pid == 0
+                    && self.dma_latency_us == 0
+                    && self.watermark_scale == 0
+                    && self.starttime == 0
+                    && self.max_bytes == 0
+                    && self.arg0 == 0
+            }
+            HelperCmd::SetGamingHw => {
+                if has_attached_fd
+                    || self.pid != 0
+                    || self.starttime != 0
+                    || self.max_bytes != 0
+                    || self.flags & !HW_FLAG_ALL != 0
+                    || !matches!(self.arg0, 0 | 1 | 4)
+                {
+                    return false;
+                }
+                if self.flags & HW_FLAG_ACTIVE == 0 {
+                    self.flags == 0
+                        && self.arg0 == 0
+                        && self.dma_latency_us == 0
+                        && self.watermark_scale == 0
+                } else {
+                    (0..=1000).contains(&self.dma_latency_us)
+                        && (10..=200).contains(&self.watermark_scale)
+                }
+            }
+        }
+    }
+}
+
+impl HelperRequest {
+    /// Hardware restore (boost off). Rollback requests bypass client
+    /// backoff and helper rate limits so they are never delayed by a
+    /// cooldown earned by an earlier failed or rate-limited call.
+    pub fn is_hw_restore(&self) -> bool {
+        self.cmd == HelperCmd::SetGamingHw as u16 && self.flags == 0 && self.validate(false)
+    }
 }
 
 impl HelperResponse {
@@ -194,6 +286,21 @@ impl HelperResponse {
         }
         Some(resp)
     }
+
+    pub fn validate_for(&self, expected: HelperCmd) -> bool {
+        if self.magic != HELPER_PROTO_MAGIC
+            || self.version != HELPER_PROTO_VERSION
+            || self.cmd != expected as u16
+            || self.reserved != 0
+        {
+            return false;
+        }
+        match self.status {
+            0 => self.err_no == 0,
+            -1 => (1..=4095).contains(&self.err_no),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,10 +323,83 @@ mod tests {
     }
 
     #[test]
+    fn response_validation_requires_matching_cmd_and_consistent_status() {
+        let mut resp = HelperResponse::ok(HelperCmd::Ping);
+        assert!(resp.validate_for(HelperCmd::Ping));
+        assert!(!resp.validate_for(HelperCmd::MadvCold));
+
+        resp.err_no = 11;
+        assert!(!resp.validate_for(HelperCmd::Ping));
+
+        resp = HelperResponse::err(HelperCmd::Ping as u16, 11);
+        assert!(resp.validate_for(HelperCmd::Ping));
+
+        resp.reserved = 1;
+        assert!(!resp.validate_for(HelperCmd::Ping));
+    }
+
+    #[test]
     fn proto_rejects_bad_magic() {
         let mut raw = [0u8; 48];
         assert!(HelperRequest::from_bytes(&raw).is_none());
         raw[0] = 1;
         assert!(HelperRequest::from_bytes(&raw[..47]).is_none());
+    }
+
+    #[test]
+    fn proto_validation_is_strict_per_command() {
+        assert!(HelperRequest::new(HelperCmd::Ping).validate(false));
+        let mut ping = HelperRequest::new(HelperCmd::Ping);
+        ping.max_bytes = 1;
+        assert!(!ping.validate(false));
+        assert!(!HelperRequest::new(HelperCmd::Ping).validate(true));
+
+        let mut madv = HelperRequest::new(HelperCmd::MadvPageout);
+        madv.pid = 4242;
+        madv.starttime = 999_111;
+        madv.max_bytes = HELPER_MAX_MADV_BYTES;
+        assert!(madv.validate(true));
+        assert!(!madv.validate(false));
+        madv.max_bytes += 1;
+        assert!(!madv.validate(true));
+        madv.max_bytes = 1;
+        madv.flags = HW_FLAG_ACTIVE;
+        assert!(!madv.validate(true));
+
+        let mut compact = HelperRequest::new(HelperCmd::ZramCompact);
+        compact.max_bytes = 128 * 1024 * 1024;
+        assert!(compact.validate(false));
+        assert!(!compact.validate(true));
+        let mut recompress = HelperRequest::new(HelperCmd::ZramRecompress);
+        assert!(recompress.validate(false));
+        recompress.max_bytes = 1;
+        assert!(!recompress.validate(false));
+
+        let mut gaming = HelperRequest::new(HelperCmd::SetGamingHw);
+        assert!(gaming.validate(false));
+        gaming.arg0 = 1;
+        assert!(!gaming.validate(false));
+        gaming.flags = HW_FLAG_ACTIVE | HW_FLAG_GPU_BOOST | HW_FLAG_WATERMARK;
+        gaming.dma_latency_us = 18;
+        gaming.watermark_scale = 50;
+        assert!(gaming.validate(false));
+        gaming.flags |= 1 << 31;
+        assert!(!gaming.validate(false));
+        gaming.flags &= !(1 << 31);
+        gaming.arg0 = 2;
+        assert!(!gaming.validate(false));
+
+        let mut bad_magic = HelperRequest::new(HelperCmd::Ping);
+        bad_magic.magic = 0;
+        assert!(!bad_magic.validate(false));
+        let mut bad_version = HelperRequest::new(HelperCmd::Ping);
+        bad_version.version = HELPER_PROTO_VERSION + 1;
+        assert!(!bad_version.validate(false));
+
+        assert!(HelperRequest::new(HelperCmd::SetGamingHw).is_hw_restore());
+        let mut active = HelperRequest::new(HelperCmd::SetGamingHw);
+        active.flags = HW_FLAG_ACTIVE;
+        assert!(!active.is_hw_restore());
+        assert!(!HelperRequest::new(HelperCmd::Ping).is_hw_restore());
     }
 }

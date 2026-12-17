@@ -11,8 +11,8 @@ use crate::metrics::SystemMetrics;
 use crate::procfs::{enrich_proc, list_tids, ProcEntry};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::proto::{
-    HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH, HW_FLAG_ACTIVE,
-    HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_THP_DEFRAG,
+    HelperCmd, HelperRequest, HelperResponse, HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH,
+    HW_FLAG_ACTIVE, HW_FLAG_DMA_LATENCY, HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_THP_DEFRAG,
     HW_FLAG_WATERMARK,
 };
 use crate::state::{
@@ -191,6 +191,10 @@ fn attributed_anon_kb(proc_entry: &ProcEntry) -> u64 {
     } else {
         proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb)
     }
+}
+
+fn helper_backoff_blocks(request: &HelperRequest, now_ms: u64, until_ms: u64) -> bool {
+    now_ms < until_ms && !request.is_hw_restore()
 }
 
 fn madv_bytes(anon_kb: u64, requested: u64, budget: u64, min_bytes: u64) -> u64 {
@@ -1859,8 +1863,9 @@ impl PolicyEngine {
         }
         if self.hardware_applied {
             let req = HelperRequest::new(HelperCmd::SetGamingHw);
-            self.send_helper(req, None);
-            self.hardware_applied = false;
+            if self.send_helper(req, None) {
+                self.hardware_applied = false;
+            }
         }
     }
 
@@ -3568,8 +3573,12 @@ impl PolicyEngine {
             }
         } else {
             req.flags = 0;
-            let _ = self.send_helper(req, None);
-            self.hardware_applied = false;
+            // Keep the flag on failure: the boost may still be active,
+            // shutdown retries the restore, and the helper heartbeat
+            // timeout remains the final rollback fallback.
+            if self.send_helper(req, None) {
+                self.hardware_applied = false;
+            }
         }
     }
 
@@ -3586,21 +3595,31 @@ impl PolicyEngine {
 
     fn send_helper_resp(
         &mut self,
-        request: HelperRequest,
+        mut request: HelperRequest,
         pid: Option<i32>,
         target: &str,
     ) -> Option<HelperResponse> {
-        if self.cfg.dry_run || self.current_now_ms < self.helper_backoff_until_ms {
+        // Restore bypasses the client backoff: rollback must not wait
+        // out a cooldown from an earlier failed or rate-limited call.
+        if self.cfg.dry_run
+            || helper_backoff_blocks(&request, self.current_now_ms, self.helper_backoff_until_ms)
+        {
             return None;
         }
-        let kind = match HelperCmd::from_u16(request.cmd) {
-            Some(HelperCmd::Ping) => "ping",
-            Some(HelperCmd::MadvCold) => "madv_cold",
-            Some(HelperCmd::MadvPageout) => "madv_pageout",
-            Some(HelperCmd::ZramCompact) => "zram_compact",
-            Some(HelperCmd::ZramRecompress) => "zram_recompress",
-            Some(HelperCmd::SetGamingHw) => "set_gaming_hw",
-            None => "unknown",
+        let cmd = HelperCmd::from_u16(request.cmd)?;
+        // An extreme batch may exceed the helper cap; the helper used to
+        // clamp it, and strict validation would now reject it outright.
+        // Clamp here so the delivered dose stays exactly as before.
+        if matches!(cmd, HelperCmd::MadvCold | HelperCmd::MadvPageout) {
+            request.max_bytes = request.max_bytes.min(HELPER_MAX_MADV_BYTES);
+        }
+        let kind = match cmd {
+            HelperCmd::Ping => "ping",
+            HelperCmd::MadvCold => "madv_cold",
+            HelperCmd::MadvPageout => "madv_pageout",
+            HelperCmd::ZramCompact => "zram_compact",
+            HelperCmd::ZramRecompress => "zram_recompress",
+            HelperCmd::SetGamingHw => "set_gaming_hw",
         };
         let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(1));
         let fd = match seqpacket_connect(HELPER_SOCKET_PATH, timeout) {
@@ -3616,36 +3635,71 @@ impl PolicyEngine {
             }
         };
         self.helper_connected = true;
-        let pidfd = pid.and_then(|value| pidfd_open(value).ok());
+        let pidfd = match pid {
+            Some(value) => match pidfd_open(value) {
+                Ok(fd) => Some(fd),
+                Err(e) => {
+                    self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+                    self.helper_last_error = format!("pidfd: {e}");
+                    return None;
+                }
+            },
+            None => None,
+        };
         if let Err(e) = seqpacket_send_fd(
             fd.as_raw_fd(),
             request.as_bytes(),
             pidfd.as_ref().map(|f| f.as_raw_fd()),
         ) {
+            self.helper_connected = false;
             self.helper_calls_err = self.helper_calls_err.saturating_add(1);
             self.helper_last_error = format!("send: {e}");
+            self.helper_backoff_until_ms = self
+                .current_now_ms
+                .saturating_add(30_000.max(self.cfg.helper_timeout_ms));
             return None;
         }
         let mut buf = [0u8; 256];
-        if let Ok((len, _returned_fd)) = seqpacket_recv_fd(fd.as_raw_fd(), &mut buf) {
-            if let Some(resp) = HelperResponse::from_bytes(&buf[..len]) {
-                if resp.status == 0 {
-                    self.helper_calls_ok = self.helper_calls_ok.saturating_add(1);
-                    self.helper_last_error.clear();
-                    self.last_action = Some(LastActionSnapshot {
-                        ts_mono_ms: self.current_now_ms,
-                        kind: kind.to_string(),
-                        target: target.to_string(),
-                        bytes: resp.bytes,
-                        result: "ok".to_string(),
-                    });
-                } else {
-                    self.helper_calls_err = self.helper_calls_err.saturating_add(1);
-                    self.helper_last_error = format!("{kind}: errno={}", resp.err_no);
+        let recv_error = match seqpacket_recv_fd(fd.as_raw_fd(), &mut buf) {
+            Ok((len, _returned_fd)) => {
+                match HelperResponse::from_bytes(&buf[..len]).filter(|resp| resp.validate_for(cmd))
+                {
+                    Some(resp) => {
+                        if resp.status == 0 {
+                            self.helper_calls_ok = self.helper_calls_ok.saturating_add(1);
+                            self.helper_last_error.clear();
+                            self.last_action = Some(LastActionSnapshot {
+                                ts_mono_ms: self.current_now_ms,
+                                kind: kind.to_string(),
+                                target: target.to_string(),
+                                bytes: resp.bytes,
+                                result: "ok".to_string(),
+                            });
+                        } else {
+                            self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+                            self.helper_last_error = format!("{kind}: errno={}", resp.err_no);
+                            // EAGAIN/EBUSY mean the single expensive-operation
+                            // worker or a zram cooldown is active. Stop this
+                            // batch instead of hammering the helper with the
+                            // remaining candidates.
+                            if matches!(resp.err_no, 11 | 16) {
+                                self.helper_backoff_until_ms =
+                                    self.current_now_ms.saturating_add(5_000);
+                            }
+                        }
+                        return Some(resp);
+                    }
+                    None => "invalid response".to_string(),
                 }
-                return Some(resp);
             }
-        }
+            Err(e) => format!("recv: {e}"),
+        };
+        self.helper_connected = false;
+        self.helper_calls_err = self.helper_calls_err.saturating_add(1);
+        self.helper_last_error = recv_error;
+        self.helper_backoff_until_ms = self
+            .current_now_ms
+            .saturating_add(30_000.max(self.cfg.helper_timeout_ms));
         None
     }
 
@@ -4590,6 +4644,21 @@ mod tests {
             dry_run: true,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn helper_backoff_never_blocks_hw_restore() {
+        let madv = HelperRequest::new(HelperCmd::MadvCold);
+        assert!(helper_backoff_blocks(&madv, 100, 200));
+        assert!(!helper_backoff_blocks(&madv, 200, 200));
+
+        let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        assert!(!helper_backoff_blocks(&restore, 100, 200));
+
+        let mut active = HelperRequest::new(HelperCmd::SetGamingHw);
+        active.flags = HW_FLAG_ACTIVE;
+        active.watermark_scale = 50;
+        assert!(helper_backoff_blocks(&active, 100, 200));
     }
 
     fn metrics(avail_mb: u64) -> SystemMetrics {
