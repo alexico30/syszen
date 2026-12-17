@@ -1543,7 +1543,10 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
             errors += 1;
         }
     }
-    let max_age = cfg.clean_max_age_days.saturating_mul(86_400).max(86_400);
+    let max_age = cfg
+        .effective_clean_max_age_days()
+        .saturating_mul(86_400)
+        .max(86_400);
     for (label, rel) in [
         ("yay", ".cache/yay"),
         ("paru", ".cache/paru"),
