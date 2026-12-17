@@ -397,6 +397,13 @@ impl OverheadBudget {
         [200, 5_000, 10_000, 15_000, 30_000][usize::from(self.level.min(4))]
     }
 
+    fn policy_interval_ms(&self) -> u64 {
+        // Policy Memory changes on experiment outcomes, not every tick.
+        // Building its JSON sorts every learned cell, so keep it off the
+        // 200 ms aux path even when the overhead budget is fully healthy.
+        self.aux_interval_ms().max(5_000)
+    }
+
     fn poll_floor_ms(&self) -> u64 {
         [0, 0, 0, 2_000, 5_000][usize::from(self.level.min(4))]
     }
@@ -473,6 +480,20 @@ fn incident_due(mode_changed: bool, now_ms: u64, last_incident_ms: u64) -> bool 
 
 fn io_event_min_interval_ms(poll_interval_ms: u64) -> u64 {
     (poll_interval_ms / 2).clamp(2_000, 10_000)
+}
+
+fn daemon_clean_due(
+    enable_janitor: bool,
+    defer_maintenance: bool,
+    force_doctor: bool,
+    now_ms: u64,
+    last_clean_ms: u64,
+    mode: Mode,
+) -> bool {
+    enable_janitor
+        && !defer_maintenance
+        && !matches!(mode, Mode::Gaming)
+        && (force_doctor || now_ms.saturating_sub(last_clean_ms) >= 30 * 60 * 1000)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,7 +580,10 @@ fn tick_once(
             }
             telemetry.last_stutter_check_ms = now_ms;
         }
-        if force_write || now_ms.saturating_sub(telemetry.last_policy_check_ms) >= aux_interval {
+        if force_write
+            || now_ms.saturating_sub(telemetry.last_policy_check_ms)
+                >= telemetry.overhead.policy_interval_ms()
+        {
             let body = policy.policy_live_json();
             let hash = body_hash(&body);
             if body_write_due(
@@ -670,10 +694,14 @@ fn tick_once(
         }
         notify_issues(&issues, mode, enable_notify, notify_last, children);
     }
-    if !defer_maintenance
-        && (force_doctor || now_ms.saturating_sub(*last_clean_ms) >= 30 * 60 * 1000)
-        && !matches!(mode, Mode::Gaming)
-    {
+    if daemon_clean_due(
+        policy.janitor_enabled(),
+        defer_maintenance,
+        force_doctor,
+        now_ms,
+        *last_clean_ms,
+        mode,
+    ) {
         *last_clean_ms = now_ms;
         run_clean(dry_run);
     }
@@ -1014,5 +1042,39 @@ mod tests {
         assert_eq!(epoll_timeout_ms(1_000, 16_000, None, 0), 9_000);
         assert_eq!(epoll_timeout_ms(1_000, 16_000, Some(3_000), 0), 2_000);
         assert_eq!(epoll_timeout_ms(20_000, 16_000, None, 0), 50);
+    }
+
+    #[test]
+    fn daemon_clean_respects_janitor_and_gaming() {
+        assert!(!daemon_clean_due(
+            false,
+            false,
+            true,
+            1_000,
+            0,
+            Mode::Desktop
+        ));
+        assert!(daemon_clean_due(true, false, true, 1_000, 0, Mode::Desktop));
+        assert!(!daemon_clean_due(true, false, true, 1_000, 0, Mode::Gaming));
+        assert!(!daemon_clean_due(true, true, true, 1_000, 0, Mode::Desktop));
+        assert!(!daemon_clean_due(
+            true,
+            false,
+            false,
+            1_799_999,
+            0,
+            Mode::Desktop
+        ));
+        assert!(daemon_clean_due(
+            true,
+            false,
+            false,
+            1_800_000,
+            0,
+            Mode::Desktop
+        ));
+        let budget = OverheadBudget::default();
+        assert_eq!(budget.aux_interval_ms(), 200);
+        assert_eq!(budget.policy_interval_ms(), 5_000);
     }
 }

@@ -6,6 +6,14 @@
 - **`syszen`** (unprivileged user daemon & CLI): manages only the user's own `cgroup v2` subtree, reads public `/proc`/`/sys` telemetry, and serves optional localhost Web Cockpit telemetry (`127.0.0.1` only, `Host` allowlist against DNS-rebinding, constant-time `#token=` check, strict `Content-Security-Policy`).
 - **`syszen-helper`** (privileged system daemon via systemd socket activation): authenticates callers over `AF_UNIX` `SOCK_SEQPACKET` using `SO_PEERCRED` + `pidfd` (`SCM_RIGHTS`) + `/proc/<pid>/stat` `starttime` verification, refuses `VmLck > 0` locked processes, validates all write targets against fixed allowlists, and enforces automatic heartbeat/disconnect rollback inside a hardened systemd sandbox.
 
+Global hardware actions have a single non-root owner. System accounts below UID 1000 cannot request them, another ordinary user cannot replace or reset the active owner's boost, and the boost is restored after the heartbeat timeout. ZRAM global actions use the same authorization boundary without taking ownership of the gaming hardware boost.
+
+Restore is conservative: EPP, AMD GPU level/profile, watermark, and THP defrag values are returned to their saved state only when the current value still matches the value written by `syszen`. A newer value set by an administrator or another tool is preserved instead of being overwritten by a stale snapshot.
+
+Deferrable-scope freezing is bounded by configuration and policy guardrails, excludes protected and whitelisted work, uses a duty cycle with staggered resume, and is cleared on mode transitions, configuration changes that disable it, dry-run, shutdown, or rollback. It never uses process injection, remote memory access, or unconditional process termination.
+
+On Windows, `syszen` runs as a limited interactive Scheduled Task rather than as a privileged service. Priority, EcoQoS, timer-resolution, and working-set changes are applied only through documented Win32 APIs to processes the current user can open, with saved state restored on mode exit and shutdown where Windows still permits access. The PowerShell bootstrap is a trust boundary: it can install Git, MSVC Build Tools, and Rust through `winget`/`rustup`, clone or fast-forward the repository, build locally, preserve an existing configuration, and register the Scheduled Task. Review the script and run it only from the official repository source you intend to trust.
+
 ## Reporting a Vulnerability
 
 If you discover a privilege escalation, TOCTOU, symlink, DNS-rebinding, or crash vulnerability:

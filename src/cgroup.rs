@@ -415,14 +415,11 @@ impl CgroupManager {
         let index = field_index(file)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unmanaged cgroup field"))?;
         let candidate = value.map(|value| if value { "1" } else { "0" }.to_string());
-        let base = {
-            let scope = self.saved.get(&dir).expect("saved scope exists");
-            base_value(scope, index)
+        let Some(scope) = self.saved.get(&dir) else {
+            return Err(io::Error::other("saved cgroup scope is unavailable"));
         };
-        let desired = {
-            let scope = self.saved.get(&dir).expect("saved scope exists");
-            effective_value(scope, index, Some(source), candidate.as_deref(), &base)
-        };
+        let base = base_value(scope, index);
+        let desired = effective_value(scope, index, Some(source), candidate.as_deref(), &base);
         match self.apply_fields(&dir, &[(file, desired)], true) {
             Ok(()) => {
                 if let Some(scope) = self.saved.get_mut(&dir) {
