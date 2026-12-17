@@ -8,11 +8,11 @@
 
 <p align="center">
   <a href="https://github.com/alexico30/syszen/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/alexico30/syszen/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=38bdf8"></a>
-  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-0284c7?style=flat-square">
-  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-14b8a6?style=flat-square">
-  <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-475569?style=flat-square">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-6366f1?style=flat-square"></a>
+  <a href="https://github.com/alexico30/syszen/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/alexico30/syszen?style=flat-square&amp;label=release&amp;color=d97706"></a>
+  <img alt="Rust pure std, zero external crates" src="https://img.shields.io/badge/Rust-pure%20std%20%7C%200%20crates-18181b?style=flat-square">
+  <img alt="Daemon RSS about 4 MiB" src="https://img.shields.io/badge/daemon%20RSS-~4%20MiB-27272a?style=flat-square">
+  <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-18181b?style=flat-square">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-3f3f46?style=flat-square"></a>
 </p>
 
 <p align="center">
