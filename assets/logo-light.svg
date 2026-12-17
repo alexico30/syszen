@@ -1,20 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 96" width="360" height="96" role="img" aria-label="syszen logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 92" width="386" height="92" role="img" aria-label="syszen logo">
   <defs>
-    <linearGradient id="cosmosAccent" x1="0" y1="0" x2="1" y2="0.4">
-      <stop offset="0" stop-color="#67e8f9"/>
-      <stop offset="0.5" stop-color="#38bdf8"/>
-      <stop offset="1" stop-color="#a855f7"/>
+    <linearGradient id="diskRazor" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.45" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#ea580c"/>
     </linearGradient>
   </defs>
-  <g transform="translate(48 48)">
-    <circle r="30" fill="#000000" stroke="url(#cosmosAccent)" stroke-width="3"/>
-    <ellipse rx="40" ry="10" transform="rotate(-18)" fill="none" stroke="url(#cosmosAccent)" stroke-width="2"/>
-    <circle r="17" fill="#000000" stroke="#0284c7" stroke-width="1"/>
-    <circle cx="26" cy="-18" r="2.8" fill="#67e8f9"/>
+  <g transform="translate(42 46)">
+    <circle r="24" fill="#000000" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/>
+    <ellipse rx="36" ry="9" transform="rotate(-16)" fill="none" stroke="url(#diskRazor)" stroke-width="2.2"/>
+    <circle r="16" fill="#000000"/>
   </g>
-    <g transform="translate(112 18) scale(0.72)">
-    <path d="M8 0 H38 V9 H11 L8 12 V19 H31 L38 26 V41 L31 48 H0 V39 H27 L29 37 V28 L27 26 H7 L0 19 V7 Z M48 0 H58 L68 27 L78 0 H88 L71 45 L62 62 H51 L60 44 L48 0 Z M106 0 H136 V9 H109 L106 12 V19 H129 L136 26 V41 L129 48 H98 V39 H125 L127 37 V28 L125 26 H105 L98 19 V7 Z" fill="#090d16" fill-rule="evenodd"/>
-    <path d="M150 0 H190 V9 L163 39 H190 V48 H150 V39 L177 9 H150 Z M210 0 H234 L242 8 V27 H211 V37 L213 39 H241 V48 H210 L202 40 V8 Z M211 19 H233 V11 L231 9 H213 L211 11 Z M254 0 H264 V4 L268 0 H286 L294 8 V48 H284 V11 L282 9 H266 L264 11 V48 H254 Z" fill="url(#cosmosAccent)" fill-rule="evenodd"/>
+    <g transform="translate(88 16) scale(0.72)" fill="none" stroke-linecap="butt" stroke-linejoin="round">
+    <g stroke="#09090b" stroke-width="9.2">
+      <path d="M50 11 C46 5.5, 36 4.5, 25 4.5 C12 4.5, 5 9, 5 15 C5 21.5, 13 22.5, 28 23.5 C43 24.5, 51 26.5, 51 33 C51 39.5, 42 43.5, 26 43.5 C14 43.5, 6 40.5, 3 35.5"/>
+      <path d="M65 5 L88 37"/>
+      <path d="M113 5 L83 49 C79 54.5, 74 56, 66 55"/>
+      <path d="M172 11 C168 5.5, 158 4.5, 147 4.5 C134 4.5, 127 9, 127 15 C127 21.5, 135 22.5, 150 23.5 C165 24.5, 173 26.5, 173 33 C173 39.5, 164 43.5, 148 43.5 C136 43.5, 128 40.5, 125 35.5"/>
+    </g>
+    <g stroke="#52525b" stroke-width="9.2">
+      <path d="M192 5.5 H240 L194 42.5 H242"/>
+      <path d="M304 35.5 C299 41.5, 290 43.5, 280 43.5 C264 43.5, 256 35.5, 256 24 C256 12.5, 264 4.5, 281 4.5 C297 4.5, 306 12, 306 23.5 H257"/>
+      <path d="M324 4.5 V44"/>
+      <path d="M324 20 C324 9, 334 4.5, 349 4.5 C364 4.5, 372 10.5, 372 22 V44"/>
+    </g>
+    <circle cx="386" cy="39.5" r="4.5" fill="#d97706"/>
   </g>
-  <text x="114" y="78" font-family="ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="2.4" fill="#475569">EVENT HORIZON GOVERNOR</text>
+  <text x="90" y="76" font-family="ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, monospace" font-size="9.5" font-weight="700" letter-spacing="2.8" fill="#52525b">EVENT HORIZON GOVERNOR</text>
 </svg>
