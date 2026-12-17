@@ -60,9 +60,23 @@ fn now_mono_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
+fn sorted_top_procs<'a>(procs: &'a [WinProc]) -> Vec<&'a WinProc> {
     let mut sorted: Vec<&WinProc> = procs.iter().collect();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
+    sorted
+}
+
+fn windows_clean_due(
+    enable_janitor: bool,
+    gaming_mode: bool,
+    now_ms: u64,
+    last_clean_ms: u64,
+) -> bool {
+    enable_janitor && !gaming_mode && now_ms.saturating_sub(last_clean_ms) >= 6 * 60 * 60 * 1000
+}
+
+fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
+    let sorted = sorted_top_procs(procs);
     let avail_kb = m.mem.avail_phys_bytes / 1024;
     let mut line = format!(
         r#"{{"ts":{},"mode":"{}","reason":"{}","psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":{},"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0,"procs":["#,
@@ -169,6 +183,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut last_profile_observe_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_profile_save_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_runtime_write_ms = mode_since_ms.saturating_sub(60_000);
+    let mut last_policy_check_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_prune_ms = mode_since_ms;
     let mut stutter = StutterTracker::default();
     let mut prev_cpu_times = collect_metrics().cpu_times;
@@ -276,7 +291,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     .is_none_or(|&t| now_ms.saturating_sub(t) >= 60_000);
                 if idle_ms >= 60_000
                     && cooled_down
-                    && ProcessTweaks::trim_working_set(p.pid).is_ok()
+                    && ProcessTweaks::trim_working_set(p.pid, p.creation_100ns).is_ok()
                 {
                     trim_cooldown.insert(key, now_ms);
                     let trimmed = p.working_set_kb.saturating_mul(1024) / 4;
@@ -286,7 +301,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             }
         }
 
-        if !gaming_mode && now_ms.saturating_sub(last_clean_ms) >= 6 * 60 * 60 * 1000 {
+        if windows_clean_due(cfg.enable_janitor, gaming_mode, now_ms, last_clean_ms) {
             last_clean_ms = now_ms;
             let age = cfg.clean_max_age_days.saturating_mul(86_400);
             for (_, path) in candidate_roots() {
@@ -327,59 +342,60 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         };
         let runtime_write_due = mode_changed
             || now_ms.saturating_sub(last_runtime_write_ms) >= runtime_write_interval_ms;
-        seq = seq.saturating_add(1);
-        let mut snap = StateSnapshot {
-            seq,
-            pid: self_pid as i32,
-            ts_mono_ms: now_ms,
-            ts_wall_s: now_unix_secs(),
-            mode: if gaming_mode { "gaming" } else { "desktop" }.to_string(),
-            mode_since_mono_ms: mode_since_ms,
-            // Detection and stutter verification wake at most every 5 s, even
-            // when idle_poll_ms is longer; runtime JSON writes use the longer
-            // idle interval above.
-            tick_ms: (if gaming_mode || avail_mb < eff.low_mem_cold_mb {
-                cfg.active_poll_ms
-            } else {
-                cfg.idle_poll_ms
-            })
-            .min(5_000),
-            mem_total_kb: m.mem.total_phys_bytes / 1024,
-            mem_available_kb: m.mem.avail_phys_bytes / 1024,
-            learned_profiles: profiles.len(),
-            ..StateSnapshot::default()
-        };
-        snap.advised.cold_bytes_total = cold_bytes_total;
-        snap.advised.cold_bytes_5m = cold_5m;
-        snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_guard.is_some());
-        snap.helper.pp_profile = m.power_scheme_name.clone();
-
-        let mut top_procs: Vec<&WinProc> = procs.iter().collect();
-        top_procs.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
-        for p in top_procs.iter().take(6) {
-            snap.scopes.push(ScopeSnapshot {
-                unit: p.name.clone(),
-                kind: if is_game_process_cfg(p, &cfg.game_whitelist) {
-                    "game"
-                } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
-                    "protected"
-                } else {
-                    "background"
-                }
-                .to_string(),
-                memory_current_kb: p.working_set_kb,
-                memory_low_kb: 0,
-                memory_high_kb: u64::MAX,
-                cpu_weight: 100,
-                uclamp_min_x1000: 0,
-                io_weight: 100,
-                boosted: gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist),
-                clamped: trim_cooldown
-                    .get(&(p.pid, p.creation_100ns))
-                    .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000),
-            });
-        }
+        // Detection and stutter verification wake at most every 5 s, even
+        // when idle_poll_ms is longer; runtime JSON writes use the longer
+        // idle interval above.
+        let tick_ms = (if gaming_mode || avail_mb < eff.low_mem_cold_mb {
+            cfg.active_poll_ms
+        } else {
+            cfg.idle_poll_ms
+        })
+        .min(5_000);
+        let mut top_procs: Option<Vec<&WinProc>> = None;
         if runtime_write_due {
+            seq = seq.saturating_add(1);
+            let mut snap = StateSnapshot {
+                seq,
+                pid: self_pid as i32,
+                ts_mono_ms: now_ms,
+                ts_wall_s: now_unix_secs(),
+                mode: if gaming_mode { "gaming" } else { "desktop" }.to_string(),
+                mode_since_mono_ms: mode_since_ms,
+                tick_ms,
+                mem_total_kb: m.mem.total_phys_bytes / 1024,
+                mem_available_kb: m.mem.avail_phys_bytes / 1024,
+                learned_profiles: profiles.len(),
+                ..StateSnapshot::default()
+            };
+            snap.advised.cold_bytes_total = cold_bytes_total;
+            snap.advised.cold_bytes_5m = cold_5m;
+            snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_guard.is_some());
+            snap.helper.pp_profile = m.power_scheme_name.clone();
+
+            let top_procs = top_procs.get_or_insert_with(|| sorted_top_procs(&procs));
+            for p in top_procs.iter().take(6) {
+                snap.scopes.push(ScopeSnapshot {
+                    unit: p.name.clone(),
+                    kind: if is_game_process_cfg(p, &cfg.game_whitelist) {
+                        "game"
+                    } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
+                        "protected"
+                    } else {
+                        "background"
+                    }
+                    .to_string(),
+                    memory_current_kb: p.working_set_kb,
+                    memory_low_kb: 0,
+                    memory_high_kb: u64::MAX,
+                    cpu_weight: 100,
+                    uclamp_min_x1000: 0,
+                    io_weight: 100,
+                    boosted: gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist),
+                    clamped: trim_cooldown
+                        .get(&(p.pid, p.creation_100ns))
+                        .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000),
+                });
+            }
             let _ = snap.write_atomic(&state_path());
             last_runtime_write_ms = now_ms;
         }
@@ -464,14 +480,18 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         } else if !stutter.is_verifying() && !cfg.dry_run {
             if let Some(cause_idx) = stutter.triggered_cause() {
                 let cause = CAUSES[cause_idx];
-                if let Some(bg) = top_procs.iter().find(|p| {
-                    p.pid as i32 != tpid
-                        && normalize_app_key(&p.name) != fg_app_key
-                        && p.working_set_kb >= 64 * 1024
-                        && !p.is_foreground
-                        && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
-                        && !is_game_process_cfg(p, &cfg.game_whitelist)
-                }) {
+                if let Some(bg) = top_procs
+                    .get_or_insert_with(|| sorted_top_procs(&procs))
+                    .iter()
+                    .find(|p| {
+                        p.pid as i32 != tpid
+                            && normalize_app_key(&p.name) != fg_app_key
+                            && p.working_set_kb >= 64 * 1024
+                            && !p.is_foreground
+                            && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
+                            && !is_game_process_cfg(p, &cfg.game_whitelist)
+                    })
+                {
                     let scope = format!("{}:{}", bg.pid, bg.creation_100ns);
                     if stutter.can_act(&scope, cause, now_ms) {
                         match cause_idx {
@@ -511,7 +531,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                                     act.as_str(),
                                     now_u,
                                 );
-                                if dec.allow && ProcessTweaks::trim_working_set(bg.pid).is_ok() {
+                                if dec.allow
+                                    && ProcessTweaks::trim_working_set(bg.pid, bg.creation_100ns)
+                                        .is_ok()
+                                {
                                     stutter.record_action_with_verify(
                                         &fg_app_key,
                                         &scope,
@@ -546,44 +569,45 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         };
         if runtime_write_due {
             write_rt(stutter_state_path(), &stutter.to_live_json());
-            let pjson = profiles.policy_json(now_u);
-            if pjson != last_policy_json {
-                write_rt(policy_state_path(), &pjson);
-                last_policy_json = pjson;
+            if mode_changed || now_ms.saturating_sub(last_policy_check_ms) >= 5_000 {
+                last_policy_check_ms = now_ms;
+                let pjson = profiles.policy_json(now_u);
+                if pjson != last_policy_json {
+                    write_rt(policy_state_path(), &pjson);
+                    last_policy_json = pjson;
+                }
             }
-        }
-        let tel_body = telemetry_live_json(
-            &compute_responsiveness_risk(&ResponsivenessInput {
-                cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
-                mem_psi_some10: if avail_mb < eff.low_mem_cold_mb {
-                    6.0
-                } else {
-                    0.0
+            let tel_body = telemetry_live_json(
+                &compute_responsiveness_risk(&ResponsivenessInput {
+                    cpu_wait_ratio: (shares.runq_ms / dt_ms.max(1.0)).clamp(0.0, 1.0),
+                    mem_psi_some10: if avail_mb < eff.low_mem_cold_mb {
+                        6.0
+                    } else {
+                        0.0
+                    },
+                    cpu_psi_some10: if cpu_pct > 85.0 {
+                        (cpu_pct - 80.0) * 0.5
+                    } else {
+                        0.0
+                    },
+                    ..Default::default()
+                }),
+                &FrameTimeMetrics {
+                    source: "unavailable",
+                    ..Default::default()
                 },
-                cpu_psi_some10: if cpu_pct > 85.0 {
-                    (cpu_pct - 80.0) * 0.5
-                } else {
-                    0.0
+                None,
+                None,
+                0.0,
+                &Phase2Telemetry {
+                    phase: mode_str,
+                    ..Default::default()
                 },
-                ..Default::default()
-            }),
-            &FrameTimeMetrics {
-                source: "unavailable",
-                ..Default::default()
-            },
-            None,
-            None,
-            0.0,
-            &Phase2Telemetry {
-                phase: mode_str,
-                ..Default::default()
-            },
-        );
-        if runtime_write_due {
+            );
             write_rt(telemetry_state_path(), &tel_body);
         }
 
-        let wait_ms = snap.tick_ms as u32;
+        let wait_ms = tick_ms as u32;
         if let Some(ref ev) = stop_event {
             unsafe { WaitForSingleObject(ev.as_raw(), wait_ms) };
         } else {
@@ -606,4 +630,18 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         SetConsoleCtrlHandler(Some(ctrl_handler), 0);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_clean_due;
+
+    #[test]
+    fn windows_clean_respects_janitor_and_gaming() {
+        let due_ms = 6 * 60 * 60 * 1000;
+        assert!(windows_clean_due(true, false, due_ms, 0));
+        assert!(!windows_clean_due(false, false, due_ms, 0));
+        assert!(!windows_clean_due(true, true, due_ms, 0));
+        assert!(!windows_clean_due(true, false, due_ms - 1, 0));
+    }
 }
