@@ -752,12 +752,13 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     ) {
         Ok(fd) => {
             let req = HelperRequest::new(HelperCmd::Ping);
-            let _ = seqpacket_send_fd(fd.as_raw_fd(), req.as_bytes(), None);
-            let mut buf = [0u8; 128];
-            seqpacket_recv_fd(fd.as_raw_fd(), &mut buf)
-                .ok()
-                .and_then(|(n, _)| HelperResponse::from_bytes(&buf[..n]))
-                .is_some_and(|r| r.status == 0)
+            seqpacket_send_fd(fd.as_raw_fd(), req.as_bytes(), None).is_ok() && {
+                let mut buf = [0u8; 128];
+                seqpacket_recv_fd(fd.as_raw_fd(), &mut buf)
+                    .ok()
+                    .and_then(|(n, _)| HelperResponse::from_bytes(&buf[..n]))
+                    .is_some_and(|r| r.validate_for(HelperCmd::Ping) && r.status == 0)
+            }
         }
         Err(_) => false,
     };
