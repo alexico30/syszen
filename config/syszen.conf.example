@@ -1,6 +1,10 @@
 # syszen configuration (/etc/syszen.conf or ~/.config/syszen/config)
 # Hot-reload changes without restart: systemctl --user reload syszen.service (SIGHUP)
 
+# Policy dose: balanced keeps the conservative behavior, aggressive is the
+# default visible background squeeze, extreme is explicit opt-in only.
+aggressiveness = aggressive
+
 # Polling intervals (milliseconds)
 active_poll_ms = 1000
 idle_poll_ms = 15000

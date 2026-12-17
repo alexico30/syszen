@@ -1,3 +1,4 @@
+use crate::config::Aggressiveness;
 use crate::metrics::parse_psi_str;
 use std::collections::HashMap;
 use std::fs;
@@ -213,6 +214,7 @@ impl CgroupManager {
             total_ram_bytes,
             None,
             false,
+            Aggressiveness::Balanced,
         )
     }
 
@@ -226,6 +228,7 @@ impl CgroupManager {
         total_ram_bytes: u64,
         game_low_override: Option<u64>,
         thermal_throttled: bool,
+        aggressiveness: Aggressiveness,
     ) -> io::Result<()> {
         if total_ram_bytes > 0 {
             self.total_ram = total_ram_bytes;
@@ -245,11 +248,20 @@ impl CgroupManager {
                 let low = (total / 32)
                     .clamp(64 * 1024 * 1024, 512 * 1024 * 1024)
                     .min(max_low_budget);
-                let uclamp = if thermal_throttled { "7.50" } else { "15.00" };
+                let (cpu_weight, io_weight, uclamp, thermal_uclamp) = match aggressiveness {
+                    Aggressiveness::Balanced => ("400", "300", "15.00", "7.50"),
+                    Aggressiveness::Aggressive => ("600", "500", "25.00", "12.50"),
+                    Aggressiveness::Extreme => ("800", "700", "40.00", "20.00"),
+                };
+                let uclamp = if thermal_throttled {
+                    thermal_uclamp
+                } else {
+                    uclamp
+                };
                 writes.push(("cpu.uclamp.min", uclamp.to_string()));
                 writes.push(("cpu.uclamp.max", saved_or(&saved.cpu_uclamp_max, "max")));
-                writes.push(("cpu.weight", "400".to_string()));
-                writes.push(("io.weight", "300".to_string()));
+                writes.push(("cpu.weight", cpu_weight.to_string()));
+                writes.push(("io.weight", io_weight.to_string()));
                 writes.push(("cpu.idle", "0".to_string()));
                 writes.push(("memory.low", low.to_string()));
                 writes.push(("memory.high", saved_or(&saved.memory_high, "max")));
@@ -260,25 +272,40 @@ impl CgroupManager {
                 let low = game_low_override
                     .unwrap_or(default_low)
                     .clamp(128 * 1024 * 1024, max_low_budget.max(128 * 1024 * 1024));
-                let uclamp = if thermal_throttled { "12.50" } else { "25.00" };
+                let (cpu_weight, io_weight, uclamp, thermal_uclamp) = match aggressiveness {
+                    Aggressiveness::Balanced => ("600", "500", "25.00", "12.50"),
+                    Aggressiveness::Aggressive => ("900", "800", "40.00", "20.00"),
+                    Aggressiveness::Extreme => ("1200", "1000", "60.00", "30.00"),
+                };
+                let uclamp = if thermal_throttled {
+                    thermal_uclamp
+                } else {
+                    uclamp
+                };
                 writes.push(("cpu.uclamp.min", uclamp.to_string()));
                 writes.push(("cpu.uclamp.max", saved_or(&saved.cpu_uclamp_max, "max")));
-                writes.push(("cpu.weight", "600".to_string()));
-                writes.push(("io.weight", "500".to_string()));
+                writes.push(("cpu.weight", cpu_weight.to_string()));
+                writes.push(("io.weight", io_weight.to_string()));
                 writes.push(("cpu.idle", "0".to_string()));
                 writes.push(("memory.low", low.to_string()));
                 writes.push(("memory.high", saved_or(&saved.memory_high, "max")));
                 writes.push(("cgroup.freeze", "0".to_string()));
             }
             ScopeRole::Background => {
+                let (cpu_idle, cpu_weight, io_weight, uclamp_max, memory_divisor) =
+                    match aggressiveness {
+                        Aggressiveness::Balanced => ("0", "20", "20", "50.00", 4),
+                        Aggressiveness::Aggressive => ("0", "5", "5", "25.00", 6),
+                        Aggressiveness::Extreme => ("1", "1", "1", "10.00", 8),
+                    };
                 writes.push(("cpu.uclamp.min", saved_or(&saved.cpu_uclamp_min, "0.00")));
-                writes.push(("cpu.idle", "0".to_string()));
+                writes.push(("cpu.idle", cpu_idle.to_string()));
                 writes.push(("cgroup.freeze", "0".to_string()));
                 if gaming_active {
-                    writes.push(("cpu.weight", "20".to_string()));
-                    writes.push(("io.weight", "20".to_string()));
-                    writes.push(("cpu.uclamp.max", "50.00".to_string()));
-                    writes.push(("memory.high", (total / 4).to_string()));
+                    writes.push(("cpu.weight", cpu_weight.to_string()));
+                    writes.push(("io.weight", io_weight.to_string()));
+                    writes.push(("cpu.uclamp.max", uclamp_max.to_string()));
+                    writes.push(("memory.high", (total / memory_divisor).to_string()));
                 } else {
                     writes.push(("cpu.weight", saved_or(&saved.cpu_weight, "100")));
                     writes.push(("io.weight", saved_or(&saved.io_weight, "100")));
@@ -287,10 +314,18 @@ impl CgroupManager {
                 }
             }
             ScopeRole::Indexer => {
+                let (cpu_weight, io_weight, uclamp_max) = match aggressiveness {
+                    Aggressiveness::Balanced => {
+                        ("10", "10", saved_or(&saved.cpu_uclamp_max, "max"))
+                    }
+                    Aggressiveness::Aggressive => ("5", "5", "25.00".to_string()),
+                    Aggressiveness::Extreme => ("1", "1", "10.00".to_string()),
+                };
                 writes.push(("cpu.idle", "1".to_string()));
-                writes.push(("io.weight", "10".to_string()));
+                writes.push(("cpu.weight", cpu_weight.to_string()));
+                writes.push(("io.weight", io_weight.to_string()));
                 writes.push(("cpu.uclamp.min", saved_or(&saved.cpu_uclamp_min, "0.00")));
-                writes.push(("cpu.uclamp.max", saved_or(&saved.cpu_uclamp_max, "max")));
+                writes.push(("cpu.uclamp.max", uclamp_max));
                 writes.push(("memory.high", saved_or(&saved.memory_high, "max")));
                 let freeze = if gaming_active && allow_freeze_indexer {
                     "1"
