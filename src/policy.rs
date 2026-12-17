@@ -473,7 +473,7 @@ impl PolicyEngine {
         self.io_governor_hot_since_ms = None;
         self.io_governor_cool_since_ms = None;
         if self.cfg.dry_run && !was_dry_run {
-            self.stutter.bump_epoch();
+            self.stutter.bump_epoch(now_monotonic_ms());
             self.cgroup_mgr.restore_all();
             self.active_roles.clear();
             self.deferrable_scopes.clear();
@@ -582,7 +582,7 @@ impl PolicyEngine {
         self.apply_roles(now_ms, metrics, &owned, old_mode != new_mode);
 
         if old_mode != new_mode {
-            self.stutter.cancel_pending_verify();
+            self.stutter.cancel_pending_verify(now_ms);
             if !self.cfg.dry_run {
                 self.cgroup_mgr.clear_source(ClampSource::Stutter);
                 if new_mode != Mode::Gaming {
@@ -851,16 +851,27 @@ impl PolicyEngine {
                                             now_unix,
                                         );
                                         if dec.allow {
-                                            let w = match dec.escalation_level {
+                                            let cap = match dec.escalation_level {
                                                 0 => 20,
                                                 1 => 15,
                                                 _ => 10,
                                             };
-                                            if self
+                                            let dose = self
                                                 .cgroup_mgr
-                                                .set_cpu_weight(&cg, ClampSource::Stutter, Some(w))
-                                                .is_ok()
-                                            {
+                                                .effective_weight(&cg, true)
+                                                .and_then(|current| {
+                                                    stutter_weight_dose(current, cap)
+                                                });
+                                            let applied = dose.is_some_and(|w| {
+                                                self.cgroup_mgr
+                                                    .set_cpu_weight(
+                                                        &cg,
+                                                        ClampSource::Stutter,
+                                                        Some(w),
+                                                    )
+                                                    .is_ok()
+                                            });
+                                            if applied {
                                                 self.stutter_clamp_expiry.insert(
                                                     cg.clone(),
                                                     (
@@ -875,6 +886,8 @@ impl PolicyEngine {
                                                     act,
                                                     now_ms,
                                                 );
+                                            } else {
+                                                self.stutter.record_cooldown(&cg, now_ms);
                                             }
                                         }
                                     }
@@ -912,16 +925,27 @@ impl PolicyEngine {
                                             now_unix,
                                         );
                                         if dec.allow {
-                                            let w = match dec.escalation_level {
+                                            let cap = match dec.escalation_level {
                                                 0 => 40,
                                                 1 => 20,
                                                 _ => 10,
                                             };
-                                            if self
+                                            let dose = self
                                                 .cgroup_mgr
-                                                .set_io_weight(&cg, ClampSource::Stutter, Some(w))
-                                                .is_ok()
-                                            {
+                                                .effective_weight(&cg, false)
+                                                .and_then(|current| {
+                                                    stutter_weight_dose(current, cap)
+                                                });
+                                            let applied = dose.is_some_and(|w| {
+                                                self.cgroup_mgr
+                                                    .set_io_weight(
+                                                        &cg,
+                                                        ClampSource::Stutter,
+                                                        Some(w),
+                                                    )
+                                                    .is_ok()
+                                            });
+                                            if applied {
                                                 self.stutter_clamp_expiry.insert(
                                                     cg.clone(),
                                                     (
@@ -936,6 +960,8 @@ impl PolicyEngine {
                                                     act,
                                                     now_ms,
                                                 );
+                                            } else {
+                                                self.stutter.record_cooldown(&cg, now_ms);
                                             }
                                         }
                                     }
@@ -1097,7 +1123,7 @@ impl PolicyEngine {
                     self.workload_phase = cand;
                     self.phase_since_ms = now_ms;
                     self.phase_cand = None;
-                    self.stutter.bump_epoch();
+                    self.stutter.bump_epoch(now_ms);
                     if !self.cfg.dry_run && prev_ph != cand {
                         self.cgroup_mgr.clear_source(ClampSource::Stutter);
                         self.cgroup_mgr.clear_source(ClampSource::Phase);
@@ -1158,7 +1184,7 @@ impl PolicyEngine {
                     if now_ms.saturating_sub(since) >= 2_000 {
                         if now_ms >= self.refault_halt_until_ms {
                             self.predictive_gain_x1000 = (self.predictive_gain_x1000 / 2).max(250);
-                            self.stutter.bump_epoch();
+                            self.stutter.bump_epoch(now_ms);
                             if !self.cfg.dry_run {
                                 self.cgroup_mgr.clear_source(ClampSource::Stutter);
                             }
@@ -1674,6 +1700,18 @@ impl PolicyEngine {
             } else {
                 None
             };
+            let profile = if role == Role::Background && gaming_active {
+                background_profile(
+                    self.cfg.aggressiveness,
+                    all_deferrable,
+                    self.scope_counters
+                        .get(&cgroup)
+                        .filter(|state| now_ms.saturating_sub(state.last_delta_ms) <= 15_000)
+                        .and_then(|state| state.last_delta.as_ref()),
+                )
+            } else {
+                self.cfg.aggressiveness
+            };
             let applied = self.cgroup_mgr.apply_role_tuned(
                 &cgroup,
                 role.scope(),
@@ -1684,7 +1722,7 @@ impl PolicyEngine {
                 total_ram_bytes,
                 game_low,
                 self.thermal_throttled,
-                self.cfg.aggressiveness,
+                profile,
             );
             if applied.is_ok() {
                 if all_deferrable && matches!(role, Role::Background | Role::Indexer) {
@@ -2512,7 +2550,7 @@ impl PolicyEngine {
             }
         }
         if prev_tier != self.thermal_horizon_tier && !self.cfg.dry_run {
-            self.stutter.bump_epoch();
+            self.stutter.bump_epoch(now_ms);
             self.cgroup_mgr.clear_source(ClampSource::Stutter);
             let cap_w = match self.thermal_horizon_tier {
                 3 => 10,
@@ -3676,6 +3714,41 @@ fn culprit_score(delta: &ScopeDelta, cause_idx: usize) -> Option<u128> {
     }
 }
 
+fn sustained_active_background(delta: &ScopeDelta) -> bool {
+    if delta.dt_ms < 5_000 {
+        return false;
+    }
+    let cpu_rate = delta.cpu_usage_us.saturating_mul(1_000) / delta.dt_ms;
+    if cpu_rate > 2_000_000 {
+        return false;
+    }
+    let io_rate = delta
+        .io_read_bytes
+        .saturating_add(delta.io_write_bytes)
+        .saturating_mul(1_000)
+        / delta.dt_ms;
+    cpu_rate >= 150_000 || (cpu_rate >= 50_000 && (io_rate >= MIB || delta.memory_high_events > 0))
+}
+
+fn background_profile(
+    profile: Aggressiveness,
+    all_deferrable: bool,
+    delta: Option<&ScopeDelta>,
+) -> Aggressiveness {
+    if all_deferrable || !delta.is_some_and(sustained_active_background) {
+        return profile;
+    }
+    match profile {
+        Aggressiveness::Extreme => Aggressiveness::Aggressive,
+        Aggressiveness::Aggressive | Aggressiveness::Balanced => Aggressiveness::Balanced,
+    }
+}
+
+fn stutter_weight_dose(current: u32, cap: u32) -> Option<u32> {
+    let dose = cap.min(current / 2);
+    (dose > 0 && dose < current).then_some(dose)
+}
+
 fn select_culprit_scope(
     active_roles: &[(String, Role)],
     deltas: &HashMap<String, ScopeDelta>,
@@ -4502,6 +4575,94 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(root.join("app.slice/bg.scope/cpu.weight")).unwrap(),
+            "5"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sustained_active_background_softens_one_step() {
+        let active = ScopeDelta {
+            dt_ms: 10_000,
+            cpu_usage_us: 2_000_000,
+            ..ScopeDelta::default()
+        };
+        assert_eq!(
+            background_profile(Aggressiveness::Aggressive, false, Some(&active)),
+            Aggressiveness::Balanced
+        );
+        assert_eq!(
+            background_profile(Aggressiveness::Extreme, false, Some(&active)),
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(
+            background_profile(Aggressiveness::Aggressive, true, Some(&active)),
+            Aggressiveness::Aggressive
+        );
+        let idle = ScopeDelta {
+            dt_ms: 10_000,
+            cpu_usage_us: 100_000,
+            ..ScopeDelta::default()
+        };
+        assert_eq!(
+            background_profile(Aggressiveness::Aggressive, false, Some(&idle)),
+            Aggressiveness::Aggressive
+        );
+        let heavy = ScopeDelta {
+            dt_ms: 10_000,
+            cpu_usage_us: 40_000_000,
+            io_write_bytes: 20 * MIB,
+            ..ScopeDelta::default()
+        };
+        assert_eq!(
+            background_profile(Aggressiveness::Aggressive, false, Some(&heavy)),
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(stutter_weight_dose(100, 20), Some(20));
+        assert_eq!(stutter_weight_dose(20, 20), Some(10));
+        assert_eq!(stutter_weight_dose(5, 20), Some(2));
+        assert_eq!(stutter_weight_dose(1, 20), None);
+
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-active-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in ["app.slice/active.scope", "app.slice/idle.scope"] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.aggressiveness = Aggressiveness::Aggressive;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 32 * GIB);
+        engine.mode = Mode::Gaming;
+        engine.scope_counters.insert(
+            "app.slice/active.scope".to_string(),
+            ScopeCounterState {
+                prev: ScopeCounters::default(),
+                prev_ms: 0,
+                last_delta: Some(active),
+                last_delta_ms: 10_000,
+            },
+        );
+        let procs = vec![
+            proc_entry(101, "customapp", "app.slice/active.scope", 500_000),
+            proc_entry(102, "customapp2", "app.slice/idle.scope", 500_000),
+        ];
+        engine.apply_roles(10_000, &metrics(16_384), &procs, true);
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/active.scope/cpu.weight")).unwrap(),
+            "20"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/active.scope/io.weight")).unwrap(),
+            "20"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/active.scope/cpu.uclamp.max")).unwrap(),
+            "50.00"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/idle.scope/cpu.weight")).unwrap(),
             "5"
         );
         let _ = fs::remove_dir_all(&root);
