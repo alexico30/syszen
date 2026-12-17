@@ -698,6 +698,10 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
     };
     let mut policy = PolicyEngine::new(cfg);
+    if let Err(error) = policy.configure_cgroup_journal() {
+        eprintln!("syszen: cgroup journal recovery: {error}");
+        return 1;
+    }
     let epoll = match Epoll::new() {
         Ok(v) => v,
         Err(e) => {

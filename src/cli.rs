@@ -1496,6 +1496,10 @@ pub fn cmd_config(cfg: &Config, action: &str, apply: bool) -> i32 {
 
 pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
     let effective_dry = dry_run || cfg.dry_run;
+    let Some(home) = crate::clean::validated_home_dir(std::env::var_os("HOME")) else {
+        eprintln!("syszen clean: HOME is empty, relative, missing, or invalid; nothing cleaned");
+        return 2;
+    };
     println!(
         "syszen clean ({})",
         if effective_dry {
@@ -1518,7 +1522,6 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
     files += tmp.files_removed;
     bytes += tmp.bytes_freed;
     errors += tmp.errors;
-    let home = std::env::var("HOME").unwrap_or_default();
     let thumbs = PathBuf::from(&home).join(".cache/thumbnails");
     let thumbs_used = dir_usage_bytes(&thumbs);
     match clean_dir_max_bytes(&thumbs, 128 * 1024 * 1024, 3 * 86_400, effective_dry) {

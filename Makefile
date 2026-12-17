@@ -74,13 +74,15 @@ uninstall-user:
 uninstall-system:
 	rm -f $(DESTDIR)$(BINDIR)/syszen
 	rm -f $(DESTDIR)$(BINDIR)/syszen-helper
+	rm -f $(DESTDIR)/var/lib/syszen/hw-state $(DESTDIR)/var/lib/syszen/hw-state.tmp
+	-rmdir $(DESTDIR)/var/lib/syszen 2>/dev/null
 	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket
 	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service
 	rm -f $(DESTDIR)/usr/lib/systemd/user/syszen.service
 	rm -f $(DESTDIR)/etc/syszen.conf.example
 	rm -rf $(DESTDIR)$(PREFIX)/share/licenses/syszen $(DESTDIR)$(PREFIX)/share/doc/syszen
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
-	@echo "Removed system binaries & units (config preserved)."
+	@echo "Removed system binaries, units & hardware state (config preserved)."
 
 clean:
 	$(CARGO) clean
