@@ -98,6 +98,18 @@ fn eco_qos_already_applied(
     }
 }
 
+fn priority_rank(priority_class: u32) -> u8 {
+    match priority_class {
+        0x0000_0040 => 0, // IDLE_PRIORITY_CLASS
+        0x0000_4000 => 1, // BELOW_NORMAL_PRIORITY_CLASS
+        0x0000_0020 => 2, // NORMAL_PRIORITY_CLASS
+        0x0000_8000 => 3, // ABOVE_NORMAL_PRIORITY_CLASS
+        0x0000_0080 => 4, // HIGH_PRIORITY_CLASS
+        0x0000_0100 => 5, // REALTIME_PRIORITY_CLASS
+        _ => 2,
+    }
+}
+
 fn open_verified_process(pid: u32, creation_100ns: u64, access: u32) -> io::Result<OwnedHandle> {
     if creation_100ns == 0 {
         return Err(io::Error::new(
@@ -159,6 +171,21 @@ impl ProcessTweaks {
         }
         self.applied_priorities.insert(key, priority_class);
         Ok(())
+    }
+
+    pub fn set_priority_saved_stronger_or_equal(
+        &mut self,
+        pid: u32,
+        creation_100ns: u64,
+        priority_class: u32,
+    ) -> io::Result<()> {
+        let key = (pid, creation_100ns);
+        if let Some(&applied) = self.applied_priorities.get(&key) {
+            if priority_rank(applied) < priority_rank(priority_class) {
+                return Ok(());
+            }
+        }
+        self.set_priority_saved(pid, creation_100ns, priority_class)
     }
 
     pub fn set_eco_qos(&mut self, pid: u32, creation_100ns: u64, enable: bool) -> io::Result<()> {
@@ -226,6 +253,17 @@ impl ProcessTweaks {
         }
     }
 
+    pub fn restore_key(&mut self, pid: u32, creation_100ns: u64) {
+        self.restore_priority_key(pid, creation_100ns);
+        let _ = self.set_eco_qos(pid, creation_100ns, false);
+    }
+
+    pub fn retain_keys(&mut self, mut keep: impl FnMut(&(u32, u64)) -> bool) {
+        self.saved_priorities.retain(|key, _| keep(key));
+        self.applied_priorities.retain(|key, _| keep(key));
+        self.ecoqos_applied.retain(|key, _| keep(key));
+    }
+
     pub fn restore_all(&mut self) {
         let priorities = std::mem::take(&mut self.saved_priorities);
         self.applied_priorities.clear();
@@ -283,5 +321,13 @@ mod tests {
         assert!(eco_qos_already_applied(&eco, (7, 99), true));
         assert!(!eco_qos_already_applied(&eco, (7, 99), false));
         assert!(eco_qos_already_applied(&eco, (8, 99), false));
+    }
+
+    #[test]
+    fn priority_rank_orders_clamps() {
+        assert!(priority_rank(IDLE_PRIORITY_CLASS) < priority_rank(BELOW_NORMAL_PRIORITY_CLASS));
+        assert!(
+            priority_rank(BELOW_NORMAL_PRIORITY_CLASS) < priority_rank(ABOVE_NORMAL_PRIORITY_CLASS)
+        );
     }
 }

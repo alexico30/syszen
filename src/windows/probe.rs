@@ -306,6 +306,19 @@ pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) ->
             | "sihost.exe"
             | "taskmgr.exe"
             | "syszen.exe"
+            | "discord.exe"
+            | "spotify.exe"
+            | "telegram.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "zoom.exe"
+            | "obs64.exe"
+            | "obs32.exe"
+            | "voicemeeter.exe"
+            | "voicemeeterpro.exe"
+            | "voicemeeter8.exe"
+            | "voicemeeter8x64.exe"
             | "easyanticheat.exe"
             | "easyanticheat_eos.exe"
             | "beservice.exe"
@@ -326,7 +339,58 @@ pub fn is_indexer_process(p: &WinProc) -> bool {
             | "compattelrunner.exe"
             | "mousocoreworker.exe"
             | "onedrive.exe"
+            | "googledrivefs.exe"
+            | "drivefs.exe"
+            | "dropbox.exe"
+            | "boxdrive.exe"
+            | "pcloud.exe"
+            | "mega.exe"
+            | "megasync.exe"
+            | "syncthing.exe"
+            | "resilio sync.exe"
+            | "nextcloud.exe"
+            | "owncloud.exe"
+            | "seafile.exe"
+            | "insync.exe"
+            | "tresorit.exe"
+            | "rclone.exe"
+            | "restic.exe"
+            | "borg.exe"
+            | "kopia.exe"
+            | "duplicati.exe"
+            | "backblaze.exe"
+            | "bzserv.exe"
+            | "crashplan.exe"
+            | "carbonite.exe"
+            | "idrive.exe"
+            | "acronis.exe"
+            | "veeam.exe"
+            | "qbittorrent.exe"
+            | "transmission-qt.exe"
+            | "transmission-daemon.exe"
+            | "aria2c.exe"
+            | "yt-dlp.exe"
+            | "youtube-dl.exe"
+            | "usoclient.exe"
+            | "dismhost.exe"
+            | "mpsigstub.exe"
+            | "setuphost.exe"
+            | "windows10upgraderapp.exe"
     )
+}
+
+pub fn is_deferrable_process_cfg(p: &WinProc, extra: &[String]) -> bool {
+    if is_indexer_process(p) {
+        return true;
+    }
+    let lower_name = p.name.to_ascii_lowercase();
+    let lower_path = p.exe_path.to_ascii_lowercase();
+    extra.iter().any(|w| {
+        !w.is_empty()
+            && (lower_name == *w
+                || lower_name.contains(w.as_str())
+                || lower_path.contains(w.as_str()))
+    })
 }
 
 pub fn is_game_process(p: &WinProc) -> bool {

@@ -2,10 +2,10 @@ use super::clean::{candidate_roots, clean_dir_safe};
 use super::ffi::*;
 use super::power::{PowerSchemeGuard, ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
-    collect_metrics, collect_procs, compute_cpu_pct, is_game_process_cfg, is_indexer_process,
-    is_protected_process_cfg, WinProc, WinSystemMetrics,
+    collect_metrics, collect_procs, compute_cpu_pct, is_deferrable_process_cfg,
+    is_game_process_cfg, is_protected_process_cfg, WinProc, WinSystemMetrics,
 };
-use crate::config::Config;
+use crate::config::{Aggressiveness, Config};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::state::{state_path, ScopeSnapshot, StateSnapshot};
 use crate::stutter::{StutterActionKind, StutterIncident, StutterSample, StutterTracker, CAUSES};
@@ -73,6 +73,27 @@ fn windows_clean_due(
     last_clean_ms: u64,
 ) -> bool {
     enable_janitor && !gaming_mode && now_ms.saturating_sub(last_clean_ms) >= 6 * 60 * 60 * 1000
+}
+
+fn background_priority(
+    profile: Aggressiveness,
+    gaming_mode: bool,
+    deferrable: bool,
+) -> Option<u32> {
+    match (profile, gaming_mode, deferrable) {
+        (Aggressiveness::Balanced, _, true) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+        (Aggressiveness::Balanced, _, false) => None,
+        (Aggressiveness::Aggressive, true, true) => Some(IDLE_PRIORITY_CLASS),
+        (Aggressiveness::Aggressive, false, true) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+        (Aggressiveness::Aggressive, true, false) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+        (Aggressiveness::Aggressive, false, false) => None,
+        (Aggressiveness::Extreme, _, true) => Some(IDLE_PRIORITY_CLASS),
+        (Aggressiveness::Extreme, _, false) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+    }
+}
+
+fn background_eco_qos(profile: Aggressiveness, deferrable: bool) -> bool {
+    deferrable || profile != Aggressiveness::Balanced
 }
 
 fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
@@ -253,19 +274,32 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 );
             }
             if !cfg.dry_run {
-                if gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist) {
+                let game = is_game_process_cfg(p, &cfg.game_whitelist);
+                if gaming_mode && game {
                     let _ = tweaks.set_priority_saved(
                         p.pid,
                         p.creation_100ns,
                         ABOVE_NORMAL_PRIORITY_CLASS,
                     );
-                } else if is_indexer_process(p) {
-                    let _ = tweaks.set_priority_saved(
+                    let _ = tweaks.set_eco_qos(p.pid, p.creation_100ns, false);
+                } else if game || is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
+                    tweaks.restore_key(p.pid, p.creation_100ns);
+                } else {
+                    let deferrable = is_deferrable_process_cfg(p, &cfg.deferrable_whitelist);
+                    if let Some(priority) =
+                        background_priority(cfg.aggressiveness, gaming_mode, deferrable)
+                    {
+                        let _ = tweaks.set_priority_saved_stronger_or_equal(
+                            p.pid,
+                            p.creation_100ns,
+                            priority,
+                        );
+                    }
+                    let _ = tweaks.set_eco_qos(
                         p.pid,
                         p.creation_100ns,
-                        BELOW_NORMAL_PRIORITY_CLASS,
+                        background_eco_qos(cfg.aggressiveness, deferrable),
                     );
-                    let _ = tweaks.set_eco_qos(p.pid, p.creation_100ns, true);
                 }
             }
         }
@@ -273,13 +307,24 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             last_profile_observe_ms = now_ms;
         }
 
-        // Conservative working set trim ONLY when RAM is genuinely under pressure
-        if avail_mb < eff.low_mem_cold_mb && !gaming_mode && cfg.enable_madv_cold && !cfg.dry_run {
+        // Working-set trim is profile-scaled and identity-guarded. In
+        // Gaming mode only deferrable sync/index/backup work is evacuated;
+        // ordinary background apps are squeezed by EcoQoS/priority instead.
+        let trim_pressure = avail_mb < eff.low_mem_cold_mb;
+        if cfg.enable_madv_cold && !cfg.dry_run && (trim_pressure || gaming_mode) {
+            let (min_ws_kb, min_idle_ms, cooldown_ms) = match cfg.aggressiveness {
+                Aggressiveness::Balanced => (256 * 1024, 60_000, 60_000),
+                Aggressiveness::Aggressive => (128 * 1024, 30_000, 60_000),
+                Aggressiveness::Extreme => (64 * 1024, 15_000, 30_000),
+            };
             for p in &procs {
                 if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
                     || is_game_process_cfg(p, &cfg.game_whitelist)
-                    || p.working_set_kb < 256 * 1024
+                    || p.working_set_kb < min_ws_kb
                 {
+                    continue;
+                }
+                if gaming_mode && !is_deferrable_process_cfg(p, &cfg.deferrable_whitelist) {
                     continue;
                 }
                 let key = (p.pid, p.creation_100ns);
@@ -288,8 +333,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     .map_or(0, |(_, last)| now_ms.saturating_sub(*last));
                 let cooled_down = trim_cooldown
                     .get(&key)
-                    .is_none_or(|&t| now_ms.saturating_sub(t) >= 60_000);
-                if idle_ms >= 60_000
+                    .is_none_or(|&t| now_ms.saturating_sub(t) >= cooldown_ms);
+                if idle_ms >= min_idle_ms
                     && cooled_down
                     && ProcessTweaks::trim_working_set(p.pid, p.creation_100ns).is_ok()
                 {
@@ -303,7 +348,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
 
         if windows_clean_due(cfg.enable_janitor, gaming_mode, now_ms, last_clean_ms) {
             last_clean_ms = now_ms;
-            let age = cfg.clean_max_age_days.saturating_mul(86_400);
+            let age = cfg.effective_clean_max_age_days().saturating_mul(86_400);
             for (_, path) in candidate_roots() {
                 let _ = clean_dir_safe(&path, age, cfg.dry_run);
             }
@@ -316,6 +361,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             trim_cooldown.retain(|key, trimmed_at| {
                 current.contains(key) && now_ms.saturating_sub(*trimmed_at) < 60_000
             });
+            tweaks.retain_keys(|key| current.contains(key));
             last_prune_ms = now_ms;
         }
 
