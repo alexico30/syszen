@@ -8,7 +8,7 @@ use crate::clean::{
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
-use crate::procfs::{enrich_proc, list_tids, ProcEntry};
+use crate::procfs::{list_tids, read_proc_exe, read_proc_pss, ProcEntry};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::proto::{
     HelperCmd, HelperRequest, HelperResponse, HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH,
@@ -60,6 +60,10 @@ const CLEAN_MS: u64 = 6 * 60 * 60 * 1_000;
 const JANITOR_AFTER_GAMING_GRACE_MS: u64 = 2 * 60 * 1_000;
 const READY_ROOM_COOLDOWN_MS: u64 = 10 * 60 * 1_000;
 const ZRAM_MS: u64 = 30 * 60 * 1_000;
+const PSS_TTL_CALM_MS: u64 = 15_000;
+const PSS_TTL_ACTIVE_MS: u64 = 4_000;
+const PSS_REFRESH_CALM: usize = 8;
+const PSS_REFRESH_ACTIVE: usize = 4;
 
 fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_ms: u64) -> bool {
     match pending_at_ms {
@@ -214,11 +218,28 @@ struct CachedEnrichment {
     pss_file_kb: u64,
     pss_shmem_kb: u64,
     swap_pss_kb: u64,
-    read_bytes: u64,
-    write_bytes: u64,
-    ctxt_switches: u64,
-    oom_score_adj: i32,
-    enriched_at_ms: u64,
+    attempted_at_ms: u64,
+}
+
+fn pss_refresh_policy(calm: bool) -> (u64, usize) {
+    if calm {
+        (PSS_TTL_CALM_MS, PSS_REFRESH_CALM)
+    } else {
+        (PSS_TTL_ACTIVE_MS, PSS_REFRESH_ACTIVE)
+    }
+}
+
+fn cached_pss_matches_exe(cached_exe: &str, fresh_exe: &str) -> bool {
+    // A failed readlink proves nothing, so keep the cached identity. A
+    // successful read of a different executable means execve reused the
+    // PID/starttime pair, and the old program's PSS must not be reused.
+    fresh_exe.is_empty() || cached_exe == fresh_exe
+}
+
+fn select_pss_refreshes(mut stale: Vec<(usize, u64, u64)>, budget: usize) -> Vec<usize> {
+    stale.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    stale.truncate(budget);
+    stale.into_iter().map(|(idx, _, _)| idx).collect()
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1869,19 +1890,39 @@ impl PolicyEngine {
         }
     }
 
+    fn refresh_pss_cache(&mut self, proc_entry: &mut ProcEntry, now_ms: u64) {
+        // Cache failed attempts as well. A dying process or a kernel
+        // without smaps_rollup must not turn the bounded refresh back into
+        // an unbounded retry on every tick; the TTL is also the backoff.
+        read_proc_pss(proc_entry);
+        proc_entry.enriched = true;
+        self.enrich_cache.insert(
+            (proc_entry.pid, proc_entry.starttime),
+            CachedEnrichment {
+                exe: proc_entry.exe.clone(),
+                pss_kb: proc_entry.pss_kb,
+                pss_anon_kb: proc_entry.pss_anon_kb,
+                pss_file_kb: proc_entry.pss_file_kb,
+                pss_shmem_kb: proc_entry.pss_shmem_kb,
+                swap_pss_kb: proc_entry.swap_pss_kb,
+                attempted_at_ms: now_ms,
+            },
+        );
+    }
+
     fn enriched_copy(&mut self, now_ms: u64, procs: &[ProcEntry]) -> Vec<ProcEntry> {
         let mut owned = procs.to_vec();
         let current_keys: HashSet<(i32, u64)> =
             owned.iter().map(|p| (p.pid, p.starttime)).collect();
         self.enrich_cache.retain(|key, cached| {
-            current_keys.contains(key) && now_ms.saturating_sub(cached.enriched_at_ms) < 120_000
+            current_keys.contains(key) && now_ms.saturating_sub(cached.attempted_at_ms) < 120_000
         });
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
-        let ttl_ms = if self.mode == Mode::Desktop && self.last_avail_mb >= eff.low_mem_cold_mb {
-            10_000
-        } else {
-            2_000
-        };
+        let calm = self.mode == Mode::Desktop
+            && self.last_avail_mb >= eff.low_mem_cold_mb
+            && self.gaming_candidate_since.is_none()
+            && self.gaming_absent_since.is_none();
+        let (ttl_ms, refresh_budget) = pss_refresh_policy(calm);
         let mut heavy: Vec<usize> = owned
             .iter()
             .enumerate()
@@ -1889,47 +1930,52 @@ impl PolicyEngine {
             .map(|(idx, _)| idx)
             .collect();
         heavy.sort_by(|a, b| owned[*b].rss_kb.cmp(&owned[*a].rss_kb));
+        let mut stale = Vec::new();
         for idx in heavy.into_iter().take(25) {
+            // Classification comes first and uses a fresh executable.
+            // Only if readlink fails do we fall back to the cached path:
+            // that keeps whitelist, Protected and Game decisions
+            // conservative instead of treating a known game as Background
+            // because of a transient /proc error. Only Background
+            // candidates consume PSS in memory actions, so a game or
+            // desktop shell no longer pays for a smaps_rollup walk.
             let key = (owned[idx].pid, owned[idx].starttime);
+            if !read_proc_exe(&mut owned[idx]) && owned[idx].exe.is_empty() {
+                if let Some(cached) = self.enrich_cache.get(&key) {
+                    owned[idx].exe = cached.exe.clone();
+                }
+            }
+            if self.role_for(&owned[idx]) != Role::Background {
+                continue;
+            }
             let cached = self
                 .enrich_cache
                 .get(&key)
                 .cloned()
-                .filter(|cached| now_ms.saturating_sub(cached.enriched_at_ms) < ttl_ms);
+                .filter(|cached| cached_pss_matches_exe(&cached.exe, &owned[idx].exe));
             if let Some(cached) = cached {
-                owned[idx].exe = cached.exe;
+                if owned[idx].exe.is_empty() {
+                    owned[idx].exe = cached.exe.clone();
+                }
                 owned[idx].pss_kb = cached.pss_kb;
                 owned[idx].pss_anon_kb = cached.pss_anon_kb;
                 owned[idx].pss_file_kb = cached.pss_file_kb;
                 owned[idx].pss_shmem_kb = cached.pss_shmem_kb;
                 owned[idx].swap_pss_kb = cached.swap_pss_kb;
-                owned[idx].read_bytes = cached.read_bytes;
-                owned[idx].write_bytes = cached.write_bytes;
-                owned[idx].ctxt_switches = cached.ctxt_switches;
-                owned[idx].oom_score_adj = cached.oom_score_adj;
                 owned[idx].enriched = true;
+                if now_ms.saturating_sub(cached.attempted_at_ms) >= ttl_ms {
+                    stale.push((idx, cached.attempted_at_ms, owned[idx].rss_kb));
+                }
             } else {
-                enrich_proc(&mut owned[idx]);
-                self.enrich_cache.insert(
-                    key,
-                    CachedEnrichment {
-                        exe: owned[idx].exe.clone(),
-                        pss_kb: owned[idx].pss_kb,
-                        pss_anon_kb: owned[idx].pss_anon_kb,
-                        pss_file_kb: owned[idx].pss_file_kb,
-                        pss_shmem_kb: owned[idx].pss_shmem_kb,
-                        swap_pss_kb: owned[idx].swap_pss_kb,
-                        read_bytes: owned[idx].read_bytes,
-                        write_bytes: owned[idx].write_bytes,
-                        ctxt_switches: owned[idx].ctxt_switches,
-                        oom_score_adj: owned[idx].oom_score_adj,
-                        enriched_at_ms: now_ms,
-                    },
-                );
+                // First sight and execve stay immediate: the bound applies
+                // to recurring refreshes of known processes, not to the
+                // data a new Background candidate needs for its first
+                // correct dose.
+                self.refresh_pss_cache(&mut owned[idx], now_ms);
             }
-            if owned[idx].pss_kb == 0 {
-                owned[idx].pss_kb = owned[idx].rss_kb;
-            }
+        }
+        for idx in select_pss_refreshes(stale, refresh_budget) {
+            self.refresh_pss_cache(&mut owned[idx], now_ms);
         }
         for proc_entry in &mut owned {
             if proc_entry.pss_kb == 0 {
@@ -5558,11 +5604,7 @@ mod tests {
                 pss_file_kb: 180_000,
                 pss_shmem_kb: 20_000,
                 swap_pss_kb: 1_000,
-                read_bytes: 10,
-                write_bytes: 20,
-                ctxt_switches: 30,
-                oom_score_adj: 5,
-                enriched_at_ms: 0,
+                attempted_at_ms: 0,
             },
         );
         proc.enriched = false;
@@ -5572,6 +5614,91 @@ mod tests {
         assert_eq!(owned[0].pss_anon_kb, 500_000);
         assert_eq!(owned[0].pss_file_kb, 180_000);
         assert_eq!(owned[0].exe, "/usr/bin/helium");
+    }
+
+    #[test]
+    fn pss_refreshes_are_bounded_and_oldest_first() {
+        assert_eq!(pss_refresh_policy(true), (15_000, 8));
+        assert_eq!(pss_refresh_policy(false), (4_000, 4));
+        let mut cfg = test_cfg();
+        cfg.min_rss_kb = 1;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.mode = Mode::Desktop;
+        engine.last_total_mb = 32_768;
+        engine.last_avail_mb = 32_768;
+        let mut procs = Vec::new();
+        for i in 0..10u64 {
+            let mut proc = proc_entry(
+                2_000_000_000 + i as i32,
+                "helium",
+                "browser.scope",
+                800_000 - i * 1_000,
+            );
+            proc.enriched = false;
+            engine.enrich_cache.insert(
+                (proc.pid, proc.starttime),
+                CachedEnrichment {
+                    exe: "/usr/bin/helium".to_string(),
+                    pss_kb: 700_000,
+                    pss_anon_kb: 500_000,
+                    pss_file_kb: 180_000,
+                    pss_shmem_kb: 20_000,
+                    swap_pss_kb: 1_000,
+                    attempted_at_ms: i,
+                },
+            );
+            procs.push(proc);
+        }
+        let owned = engine.enriched_copy(100_000, &procs);
+        assert!(owned.iter().all(|p| p.pss_kb == 700_000));
+        let attempted: Vec<u64> = procs
+            .iter()
+            .map(|p| engine.enrich_cache[&(p.pid, p.starttime)].attempted_at_ms)
+            .collect();
+        assert_eq!(
+            attempted,
+            vec![100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 100_000, 8, 9]
+        );
+    }
+
+    #[test]
+    fn protected_heavy_skips_pss_and_execve_invalidates_cache() {
+        let mut cfg = test_cfg();
+        cfg.min_rss_kb = 1;
+        let mut engine = PolicyEngine::new(cfg);
+        let mut proc = proc_entry(2_000_000_100, "cinnamon", "session.scope", 800_000);
+        proc.enriched = false;
+        let owned = engine.enriched_copy(1_000, &[proc]);
+        assert!(engine.enrich_cache.is_empty());
+        assert_eq!(owned[0].pss_kb, 800_000);
+        assert!(!cached_pss_matches_exe("/usr/bin/old", "/usr/bin/new"));
+        assert!(cached_pss_matches_exe("/usr/bin/old", "/usr/bin/old"));
+        assert!(cached_pss_matches_exe("/usr/bin/old", ""));
+
+        // If readlink fails for a known process, the cached executable
+        // still protects a game from being reclassified as Background.
+        let mut game = proc_entry(2_000_000_101, "worker", "app-worker.scope", 800_000);
+        game.enriched = false;
+        game.exe.clear();
+        engine.enrich_cache.insert(
+            (game.pid, game.starttime),
+            CachedEnrichment {
+                exe: "/games/game.exe".to_string(),
+                pss_kb: 700_000,
+                pss_anon_kb: 500_000,
+                pss_file_kb: 180_000,
+                pss_shmem_kb: 20_000,
+                swap_pss_kb: 1_000,
+                attempted_at_ms: 0,
+            },
+        );
+        let owned = engine.enriched_copy(1_000, &[game.clone()]);
+        assert_eq!(owned[0].exe, "/games/game.exe");
+        assert_eq!(owned[0].pss_kb, 800_000);
+        assert_eq!(
+            engine.enrich_cache[&(game.pid, game.starttime)].attempted_at_ms,
+            0
+        );
     }
 
     #[test]
