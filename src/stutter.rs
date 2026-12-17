@@ -14,13 +14,12 @@ pub const CAUSES: [&str; 7] = [
 pub struct StutterSample {
     pub t_mono_ns: u64,
     pub target_pid: i32,
+    pub target_starttime: u64,
     pub target_name: String,
     pub fg_run_delay_ns: u64,
-    pub fg_run_delay_sum_ns: u64,
     pub psi_cpu_some_us: u64,
     pub psi_mem_some_us: u64,
     pub psi_mem_full_us: u64,
-    pub psi_io_some_us: u64,
     pub psi_io_full_us: u64,
     pub fg_io_psi_full_us: u64,
     pub fg_io_psi_supported: bool,
@@ -29,7 +28,6 @@ pub struct StutterSample {
     pub disk_io_supported: bool,
     pub psi_irq_us: u64,
     pub pgsteal_direct: u64,
-    pub pgscan_direct: u64,
     pub allocstall: u64,
     pub refault_anon: u64,
     pub fg_pgmajfault: u64,
@@ -38,13 +36,9 @@ pub struct StutterSample {
     pub vram_used: u64,
     pub vram_total: u64,
     pub gtt_used: u64,
-    pub gpu_busy_pct: f64,
-    pub mem_busy_pct: f64,
     pub temp_c: f64,
     pub temp_crit_c: f64,
-    pub freq_ratio: f64,
-    pub thermal_throttle_events: u64,
-    pub irq_rate_zscore: f64,
+    pub thermal_throttled: bool,
     pub psi_irq_supported: bool,
     pub quality: f64,
 }
@@ -55,6 +49,7 @@ pub struct StutterShares {
     pub runq_ms: f64,
     pub mem_full_ms: f64,
     pub io_full_ms: f64,
+    pub io_corroborated: bool,
     pub irq_ms: f64,
     pub shares: [f64; 7],
     pub unknown: f64,
@@ -70,6 +65,7 @@ impl Default for StutterShares {
             runq_ms: 0.0,
             mem_full_ms: 0.0,
             io_full_ms: 0.0,
+            io_corroborated: false,
             irq_ms: 0.0,
             shares: [0.0; 7],
             unknown: 1.0,
@@ -115,6 +111,8 @@ impl StutterShares {
 #[derive(Debug, Clone)]
 pub struct StutterPoint {
     pub t_mono_ms: u64,
+    pub target_pid: i32,
+    pub target_starttime: u64,
     pub stall_ms: f64,
     pub runq_ms: f64,
     pub mem_full_ms: f64,
@@ -173,6 +171,8 @@ struct StutterActionVerify {
     scope: String,
     cause: String,
     action: StutterActionKind,
+    target_pid: i32,
+    target_starttime: u64,
     pre_stalls: Vec<f64>,
     post_stalls: Vec<f64>,
     pre_ctrls: Vec<f64>,
@@ -236,7 +236,11 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     let dt_ns = cur.t_mono_ns.saturating_sub(prev.t_mono_ns).max(1_000_000);
     let dt_s = (dt_ns as f64 / 1_000_000_000.0).max(0.001);
 
-    let same_target = cur.target_pid == prev.target_pid && cur.target_pid > 0;
+    // PID alone is not identity: a reused PID must not inherit the
+    // previous process's run-delay or major-fault counters.
+    let same_target = cur.target_pid > 0
+        && cur.target_pid == prev.target_pid
+        && cur.target_starttime == prev.target_starttime;
     let d_runq_ms = if same_target {
         s_delta(cur.fg_run_delay_ns, prev.fg_run_delay_ns) as f64 / 1_000_000.0
     } else {
@@ -279,6 +283,10 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     } else {
         0.0
     };
+    // Telemetry may trust I/O PSI only when the effective target/fallback
+    // stall itself is material, not merely because some unrelated disk
+    // activity corroborates the global counter.
+    let io_corroborated = d_effective_io_full_ms / dt_s >= 5.0;
     let d_psi_irq_ms = if cur.psi_irq_supported {
         s_delta(cur.psi_irq_us, prev.psi_irq_us) as f64 / 1_000.0
     } else {
@@ -327,12 +335,9 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     };
     let d_gtt_mib = s_delta(cur.gtt_used, prev.gtt_used) as f64 / 1_048_576.0;
     let g_rate = (d_gtt_mib / dt_s).max(0.0);
-    let mut z3 =
-        finite_clamp((occ - 0.85) / 0.10, 0.0, 1.5) * (0.5 + finite_clamp(g_rate / 64.0, 0.0, 1.0));
-    if cur.mem_busy_pct > 90.0 && occ > 0.90 {
-        z3 += 0.5;
-    }
-    let z3 = z3.clamp(0.0, 3.0);
+    let z3 = (finite_clamp((occ - 0.85) / 0.10, 0.0, 1.5)
+        * (0.5 + finite_clamp(g_rate / 64.0, 0.0, 1.0)))
+    .clamp(0.0, 3.0);
 
     // 4: io_wait_contention
     let z4 = ((d_effective_io_full_ms / 6.0).min(2.0)
@@ -341,24 +346,25 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     .clamp(0.0, 3.0);
 
     // 5: irq_dpc_latency
-    let mut z5 = if cur.psi_irq_supported {
-        (d_psi_irq_ms / 4.0).min(2.0) + finite_clamp(cur.irq_rate_zscore / 3.0, 0.0, 1.0)
-    } else {
-        finite_clamp(cur.irq_rate_zscore / 3.0, 0.0, 1.0) * 0.6
-    };
-    z5 = z5.clamp(0.0, 3.0);
-
-    // 6: thermal_limit (heat + frequency loss, or throttle counter increment)
-    let mut z6 = if cur.temp_crit_c > 20.0 {
-        finite_clamp((cur.temp_c - (cur.temp_crit_c - 10.0)) / 10.0, 0.0, 1.5)
-            * finite_clamp((0.92 - cur.freq_ratio) / 0.15, 0.0, 1.5)
+    let z5 = if cur.psi_irq_supported {
+        (d_psi_irq_ms / 4.0).min(2.0)
     } else {
         0.0
     };
-    if s_delta(cur.thermal_throttle_events, prev.thermal_throttle_events) > 0 {
-        z6 += 1.0;
-    }
-    let z6 = z6.clamp(0.0, 3.0);
+
+    // 6: thermal_limit. Temperature alone is not throttling; attribute
+    // this cause only while the policy's hysteresis state says the
+    // machine is actually in thermal backoff.
+    let heat = if cur.temp_crit_c > 20.0 {
+        finite_clamp((cur.temp_c - (cur.temp_crit_c - 10.0)) / 10.0, 0.0, 1.5)
+    } else {
+        0.0
+    };
+    let z6 = if cur.thermal_throttled {
+        (1.0 + heat).clamp(0.0, 3.0)
+    } else {
+        0.0
+    };
 
     let raw_z = [
         finite_clamp(z0, 0.0, 3.0),
@@ -408,6 +414,7 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
         runq_ms: finite_clamp(d_runq_ms, 0.0, 10_000.0),
         mem_full_ms: finite_clamp(d_psi_mem_full_ms, 0.0, 10_000.0),
         io_full_ms: finite_clamp(d_effective_io_full_ms, 0.0, 10_000.0),
+        io_corroborated,
         irq_ms: finite_clamp(d_psi_irq_ms, 0.0, 10_000.0),
         shares,
         unknown,
@@ -520,6 +527,8 @@ impl StutterTracker {
 
         self.ring.push_back(StutterPoint {
             t_mono_ms: now_ms,
+            target_pid: sample.target_pid,
+            target_starttime: sample.target_starttime,
             stall_ms: shares.stall_ms,
             runq_ms: shares.runq_ms,
             mem_full_ms: shares.mem_full_ms,
@@ -533,7 +542,7 @@ impl StutterTracker {
             self.ring.pop_front();
         }
 
-        self.advance_verification(&shares, now_ms);
+        self.advance_verification(&sample, &shares, now_ms);
         self.update_incident(&sample, &shares, now_ms, dt_s);
         self.last_shares = shares.clone();
         self.prev_sample = Some(sample);
@@ -679,13 +688,26 @@ impl StutterTracker {
         now_ms: u64,
     ) {
         self.record_action(scope, now_ms);
-        let pre_stalls: Vec<f64> = self.ring.iter().rev().take(3).map(|p| p.stall_ms).collect();
-        let pre_ctrls: Vec<f64> = self.ring.iter().rev().take(3).map(|p| p.irq_ms).collect();
-        let pre_q: Vec<f64> = self
+        let (target_pid, target_starttime) = self.prev_sample.as_ref().map_or((0, 0), |sample| {
+            (sample.target_pid, sample.target_starttime)
+        });
+        // Fixed pre-window: only the same target identity and only points
+        // from the last ten seconds may support a policy outcome.
+        let pre_points: Vec<&StutterPoint> = self
             .ring
             .iter()
             .rev()
+            .filter(|point| {
+                point.target_pid == target_pid
+                    && point.target_starttime == target_starttime
+                    && now_ms.saturating_sub(point.t_mono_ms) <= 10_000
+            })
             .take(3)
+            .collect();
+        let pre_stalls: Vec<f64> = pre_points.iter().map(|p| p.stall_ms).collect();
+        let pre_ctrls: Vec<f64> = pre_points.iter().map(|p| p.irq_ms).collect();
+        let pre_q: Vec<f64> = pre_points
+            .iter()
             .map(|p| p.confidence.clamp(0.25, 1.0))
             .collect();
         let pre = if pre_stalls.is_empty() {
@@ -703,6 +725,8 @@ impl StutterTracker {
             scope: scope.to_string(),
             cause: cause.to_string(),
             action,
+            target_pid,
+            target_starttime,
             pre_stalls: pre,
             post_stalls: Vec::with_capacity(3),
             pre_ctrls,
@@ -734,11 +758,23 @@ impl StutterTracker {
         self.bump_epoch(now_ms);
     }
 
-    fn advance_verification(&mut self, shares: &StutterShares, now_ms: u64) {
+    fn advance_verification(
+        &mut self,
+        sample: &StutterSample,
+        shares: &StutterShares,
+        now_ms: u64,
+    ) {
         let Some(mut v) = self.pending_verify.take() else {
             return;
         };
-        if v.verify_epoch != self.epoch || now_ms.saturating_sub(v.triggered_at_ms) > 15_000 {
+        // Fixed post-window and stable target identity are part of the
+        // experiment. Anything else cancels learning and rolls the clamp
+        // back instead of attributing another process or a later phase.
+        if v.verify_epoch != self.epoch
+            || now_ms.saturating_sub(v.triggered_at_ms) > 10_000
+            || sample.target_pid != v.target_pid
+            || sample.target_starttime != v.target_starttime
+        {
             self.record_cooldown(&v.scope, now_ms);
             if v.action != StutterActionKind::DirectReclaim && self.last_rollback.is_none() {
                 self.last_rollback = Some(StutterRollback {
@@ -1064,7 +1100,6 @@ mod tests {
                 vram_used: 950,
                 vram_total: 1000,
                 gtt_used: (x >> 35) % (128 * 1024 * 1024),
-                mem_busy_pct: 95.0,
                 quality: 0.95,
                 psi_irq_supported: true,
                 ..Default::default()
@@ -1126,6 +1161,7 @@ mod tests {
             &sample(2_000_000_000, 300_000, 0, true, 1_000_000, true),
         );
         assert_eq!(false_psi.io_full_ms, 0.0);
+        assert!(!false_psi.io_corroborated);
         assert_eq!(false_psi.shares[4], 0.0);
         assert_eq!(false_psi.stall_ms, 0.0);
 
@@ -1134,6 +1170,7 @@ mod tests {
             &sample(2_000_000_000, 300_000, 20_000, true, 1_000_000, true),
         );
         assert_eq!(real_fg.io_full_ms, 20.0);
+        assert!(real_fg.io_corroborated);
         assert_eq!(real_fg.stall_ms, 20.0);
         assert_eq!(real_fg.dominant_idx, Some(4));
 
@@ -1143,11 +1180,13 @@ mod tests {
             &sample(2_000_000_000, 20_000, 0, false, 3_097_152, true),
         );
         assert_eq!(disk_active.io_full_ms, 20.0);
+        assert!(disk_active.io_corroborated);
         let disk_idle = compute_attribution(
             &fallback_prev,
             &sample(2_000_000_000, 20_000, 0, false, 1_000_000, true),
         );
         assert_eq!(disk_idle.io_full_ms, 0.0);
+        assert!(!disk_idle.io_corroborated);
 
         let legacy_prev = sample(1_000_000_000, 0, 0, false, 0, false);
         let legacy = compute_attribution(
@@ -1155,6 +1194,76 @@ mod tests {
             &sample(2_000_000_000, 20_000, 0, false, 0, false),
         );
         assert_eq!(legacy.io_full_ms, 20.0);
+    }
+
+    #[test]
+    fn verification_cancels_on_target_identity_change_or_window_expiry() {
+        let sample = |t_mono_ns, target_starttime, psi_mem_full_us| StutterSample {
+            t_mono_ns,
+            target_pid: 42,
+            target_starttime,
+            psi_mem_full_us,
+            quality: 0.95,
+            ..Default::default()
+        };
+        let mut tracker = StutterTracker::default();
+        for i in 0..3 {
+            tracker.observe(sample((i + 1) * 250_000_000, 7, i * 12_000), (i + 1) * 250);
+        }
+        tracker.record_action_with_verify(
+            "game",
+            "bg.scope",
+            "direct_reclaim_stall",
+            StutterActionKind::CpuClamp,
+            750,
+        );
+        // Same PID, different starttime: PID reuse is a different target.
+        tracker.observe(sample(1_000_000_000, 8, 36_000), 1_000);
+        assert!(!tracker.is_verifying());
+        assert!(tracker.take_outcome().is_none());
+        assert!(tracker.take_rollback().is_some());
+
+        let mut tracker = StutterTracker::default();
+        for i in 0..3 {
+            tracker.observe(sample((i + 1) * 250_000_000, 7, i * 12_000), (i + 1) * 250);
+        }
+        tracker.record_action_with_verify(
+            "game",
+            "bg.scope",
+            "direct_reclaim_stall",
+            StutterActionKind::CpuClamp,
+            750,
+        );
+        tracker.observe(sample(11_000_000_000, 7, 36_000), 11_000);
+        assert!(!tracker.is_verifying());
+        assert!(tracker.take_outcome().is_none());
+        assert!(tracker.take_rollback().is_some());
+    }
+
+    #[test]
+    fn thermal_attribution_requires_actual_throttled_state() {
+        let prev = StutterSample {
+            t_mono_ns: 1_000_000_000,
+            target_pid: 42,
+            target_starttime: 7,
+            temp_c: 94.0,
+            temp_crit_c: 95.0,
+            quality: 0.95,
+            ..Default::default()
+        };
+        let hot_but_not_throttled = StutterSample {
+            t_mono_ns: 2_000_000_000,
+            ..prev.clone()
+        };
+        assert_eq!(
+            compute_attribution(&prev, &hot_but_not_throttled).shares[6],
+            0.0
+        );
+        let throttled = StutterSample {
+            thermal_throttled: true,
+            ..hot_but_not_throttled
+        };
+        assert!(compute_attribution(&prev, &throttled).shares[6] > 0.0);
     }
 
     #[test]

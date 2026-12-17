@@ -274,6 +274,7 @@ pub struct ResponsivenessInput {
     pub mem_psi_some10: f64,
     pub cpu_psi_some10: f64,
     pub io_psi_some10: f64,
+    pub io_psi_corroborated: bool,
     pub majflt_per_sec: f64,
     pub gpu_busy_ratio: f64,
     pub canary_p95_ms: f64,
@@ -286,32 +287,51 @@ pub struct ResponsivenessScore {
 }
 
 pub fn compute_responsiveness_risk(inp: &ResponsivenessInput) -> ResponsivenessScore {
+    let clean = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
     let comps: [(&'static str, f64, f64); 7] = [
         (
             "scheduler_wait",
-            (inp.cpu_wait_ratio / 0.15).clamp(0.0, 3.0),
+            (clean(inp.cpu_wait_ratio) / 0.15).clamp(0.0, 3.0),
             0.30,
         ),
         (
             "memory_psi",
-            (inp.mem_psi_some10 / 4.0).clamp(0.0, 3.0),
+            (clean(inp.mem_psi_some10) / 4.0).clamp(0.0, 3.0),
             0.20,
         ),
-        ("cpu_psi", (inp.cpu_psi_some10 / 8.0).clamp(0.0, 3.0), 0.15),
         (
-            "major_faults",
-            (inp.majflt_per_sec / 12.0).clamp(0.0, 3.0),
+            "cpu_psi",
+            (clean(inp.cpu_psi_some10) / 8.0).clamp(0.0, 3.0),
             0.15,
         ),
-        ("io_psi", (inp.io_psi_some10 / 8.0).clamp(0.0, 3.0), 0.10),
+        (
+            "major_faults",
+            (clean(inp.majflt_per_sec) / 12.0).clamp(0.0, 3.0),
+            0.15,
+        ),
+        (
+            "io_psi",
+            if inp.io_psi_corroborated {
+                (clean(inp.io_psi_some10) / 8.0).clamp(0.0, 3.0)
+            } else {
+                0.0
+            },
+            0.10,
+        ),
         (
             "gpu_saturation",
-            ((inp.gpu_busy_ratio - 0.85) / 0.15).clamp(0.0, 2.0),
+            ((clean(inp.gpu_busy_ratio) - 0.85) / 0.15).clamp(0.0, 2.0),
             0.05,
         ),
         (
             "canary_jitter",
-            (inp.canary_p95_ms / 1.5).clamp(0.0, 3.0),
+            (clean(inp.canary_p95_ms) / 1.5).clamp(0.0, 3.0),
             0.05,
         ),
     ];
@@ -439,11 +459,30 @@ mod tests {
             mem_psi_some10: 6.0,
             cpu_psi_some10: 10.0,
             io_psi_some10: 2.0,
+            io_psi_corroborated: true,
             majflt_per_sec: 15.0,
             gpu_busy_ratio: 0.90,
             canary_p95_ms: 1.8,
         });
         assert!(hot.risk_0_100 >= 70);
         assert_eq!(hot.dominant_signal, "scheduler_wait");
+    }
+
+    #[test]
+    fn uncorroborated_io_psi_does_not_dominate_risk() {
+        let uncorroborated = compute_responsiveness_risk(&ResponsivenessInput {
+            io_psi_some10: 80.0,
+            ..Default::default()
+        });
+        assert!(uncorroborated.risk_0_100 < 10);
+        assert_eq!(uncorroborated.dominant_signal, "clean");
+
+        let corroborated = compute_responsiveness_risk(&ResponsivenessInput {
+            io_psi_some10: 80.0,
+            io_psi_corroborated: true,
+            ..Default::default()
+        });
+        assert!(corroborated.risk_0_100 >= 10);
+        assert_eq!(corroborated.dominant_signal, "io_psi");
     }
 }

@@ -236,6 +236,7 @@ struct ScopeCounterState {
     prev_ms: u64,
     last_delta: Option<ScopeDelta>,
     last_delta_ms: u64,
+    sustained_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +314,7 @@ pub struct PolicyEngine {
     last_zram_ms: Option<u64>,
     last_zram_recomp_ms: Option<u64>,
     zram_recomp_skip_until_ms: u64,
+    last_profile_sample_ms: Option<u64>,
     last_profile_save_ms: Option<u64>,
     last_psi_mem_full_us: Option<(u64, u64)>,
     psi_mem_full_stall_ms_s: u64,
@@ -429,6 +431,7 @@ impl PolicyEngine {
             last_zram_ms: None,
             last_zram_recomp_ms: None,
             zram_recomp_skip_until_ms: 0,
+            last_profile_sample_ms: None,
             last_profile_save_ms: None,
             last_psi_mem_full_us: None,
             psi_mem_full_stall_ms_s: 0,
@@ -1003,33 +1006,31 @@ impl PolicyEngine {
                     .filter(|p| self.role_for(p) != Role::Protected)
                     .max_by_key(|p| p.utime_ticks + p.stime_ticks)
             });
-        let (target_pid, target_name, target_cgroup, fg_majflt) = match target {
-            Some(p) => (p.pid, p.comm.clone(), p.cgroup.clone(), p.majflt),
-            None => (0, String::new(), String::new(), 0),
+        let (target_pid, target_starttime, target_name, target_cgroup, fg_majflt) = match target {
+            Some(p) => (
+                p.pid,
+                p.starttime,
+                p.comm.clone(),
+                p.cgroup.clone(),
+                p.majflt,
+            ),
+            None => (0, 0, String::new(), String::new(), 0),
         };
-        let (fg_run_delay_ns, fg_run_delay_sum_ns) = if target_pid > 0 {
-            read_target_schedstat_ns(target_pid)
+        let fg_run_delay_ns = if target_pid > 0 {
+            read_target_schedstat_ns(target_pid).0
         } else {
-            (0, 0)
+            0
         };
-        let (allocstall, pgsteal_direct, pgscan_direct, nr_writeback, nr_dirty) = (
+        let (allocstall, pgsteal_direct, nr_writeback, nr_dirty) = (
             metrics.vmstat.allocstall,
             metrics.vmstat.pgsteal_direct,
-            metrics.vmstat.pgscan_direct,
             metrics.vmstat.nr_writeback,
             metrics.vmstat.nr_dirty,
         );
         let gpu = metrics.gpus.iter().max_by_key(|g| g.vram_total_b);
-        let (vram_used, vram_total, gtt_used, gpu_busy, edge_c) =
-            gpu.map_or((0, 0, 0, 0.0, 0.0), |g| {
-                (
-                    g.vram_used_b,
-                    g.vram_total_b,
-                    g.gtt_used_b,
-                    g.gpu_busy_pct as f64,
-                    g.temp_edge_c,
-                )
-            });
+        let (vram_used, vram_total, gtt_used, edge_c) = gpu.map_or((0, 0, 0, 0.0), |g| {
+            (g.vram_used_b, g.vram_total_b, g.gtt_used_b, g.temp_edge_c)
+        });
         let temp_c = metrics.k10temp_c.unwrap_or(0.0).max(edge_c);
         let fg_app_key = {
             let k = normalize_app_key(&target_name);
@@ -1073,13 +1074,12 @@ impl PolicyEngine {
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
             target_pid,
+            target_starttime,
             target_name,
             fg_run_delay_ns,
-            fg_run_delay_sum_ns,
             psi_cpu_some_us: metrics.psi_cpu.some_total_us,
             psi_mem_some_us: metrics.psi_mem.some_total_us,
             psi_mem_full_us: metrics.psi_mem.full_total_us,
-            psi_io_some_us: metrics.psi_io.some_total_us,
             psi_io_full_us: metrics.psi_io.full_total_us,
             fg_io_psi_full_us: fg_io_total.unwrap_or(0),
             fg_io_psi_supported,
@@ -1088,7 +1088,6 @@ impl PolicyEngine {
             disk_io_supported: !metrics.nvmes.is_empty(),
             psi_irq_us: metrics.psi_irq.some_total_us,
             pgsteal_direct,
-            pgscan_direct,
             allocstall,
             refault_anon: metrics.vmstat.workingset_refault_anon,
             fg_pgmajfault: fg_majflt,
@@ -1097,13 +1096,9 @@ impl PolicyEngine {
             vram_used,
             vram_total,
             gtt_used,
-            gpu_busy_pct: gpu_busy,
-            mem_busy_pct: 0.0,
             temp_c,
             temp_crit_c: 95.0,
-            freq_ratio: 1.0,
-            thermal_throttle_events: u64::from(self.thermal_throttled),
-            irq_rate_zscore: 0.0,
+            thermal_throttled: self.thermal_throttled,
             psi_irq_supported: metrics.psi_irq.present,
             quality: if metrics.psi_mem.present && metrics.psi_cpu.present {
                 0.95
@@ -2244,7 +2239,7 @@ impl PolicyEngine {
                     self.scope_counters
                         .get(&cgroup)
                         .filter(|state| now_ms.saturating_sub(state.last_delta_ms) <= 15_000)
-                        .and_then(|state| state.last_delta.as_ref()),
+                        .is_some_and(|state| state.sustained_active),
                 )
             } else {
                 self.cfg.aggressiveness
@@ -2668,6 +2663,7 @@ impl PolicyEngine {
                     prev_ms: now_ms,
                     last_delta: None,
                     last_delta_ms: 0,
+                    sustained_active: false,
                 },
             );
             return None;
@@ -2681,10 +2677,13 @@ impl PolicyEngine {
         let delta = scope_delta(&state.prev, &counters, dt_ms);
         state.prev = counters;
         state.prev_ms = now_ms;
-        state.last_delta = delta;
+        state.sustained_active = delta
+            .as_ref()
+            .is_some_and(|delta| sustained_active_background(delta, state.sustained_active));
         if delta.is_some() {
             state.last_delta_ms = now_ms;
         }
+        state.last_delta = delta;
         delta
     }
 
@@ -3043,6 +3042,13 @@ impl PolicyEngine {
     }
 
     fn update_profiles(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+        // Sample once every ~10 seconds so EWMA convergence mirrors real
+        // residency time. Sampling and saving have separate timestamps:
+        // a save must not postpone the next sample, and vice versa.
+        if !due(self.last_profile_sample_ms, now_ms, 10_000) {
+            return;
+        }
+        self.last_profile_sample_ms = Some(now_ms);
         let now_unix = now_unix_secs();
         let mut by_key: HashMap<String, u64> = HashMap::new();
         for p in procs {
@@ -3060,15 +3066,8 @@ impl PolicyEngine {
             let pss = p.pss_kb.max(p.rss_kb).saturating_sub(p.swap_pss_kb);
             *by_key.entry(key).or_default() += pss;
         }
-        // Sample once every ~10 seconds so EWMA convergence mirrors real residency time
-        let should_sample = match self.last_profile_save_ms {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= 10_000,
-        };
-        if should_sample {
-            for (k, pss_kb) in by_key {
-                self.profiles.observe(&k, pss_kb, now_unix);
-            }
+        for (k, pss_kb) in by_key {
+            self.profiles.observe(&k, pss_kb, now_unix);
         }
     }
 
@@ -4431,7 +4430,7 @@ fn culprit_score(delta: &ScopeDelta, cause_idx: usize) -> Option<u128> {
     }
 }
 
-fn sustained_active_background(delta: &ScopeDelta) -> bool {
+fn sustained_active_background(delta: &ScopeDelta, was_active: bool) -> bool {
     if delta.dt_ms < 5_000 {
         return false;
     }
@@ -4444,15 +4443,25 @@ fn sustained_active_background(delta: &ScopeDelta) -> bool {
         .saturating_add(delta.io_write_bytes)
         .saturating_mul(1_000)
         / delta.dt_ms;
-    cpu_rate >= 150_000 || (cpu_rate >= 50_000 && (io_rate >= MIB || delta.memory_high_events > 0))
+    // Entry thresholds are unchanged. Once a scope is recognized as
+    // sustained-active, lower exit thresholds keep its profile from
+    // flapping when activity hovers around the entry boundary.
+    let (cpu_threshold, mixed_cpu_threshold, io_threshold) = if was_active {
+        (100_000, 35_000, MIB / 2)
+    } else {
+        (150_000, 50_000, MIB)
+    };
+    cpu_rate >= cpu_threshold
+        || (cpu_rate >= mixed_cpu_threshold
+            && (io_rate >= io_threshold || delta.memory_high_events > 0))
 }
 
 fn background_profile(
     profile: Aggressiveness,
     all_deferrable: bool,
-    delta: Option<&ScopeDelta>,
+    sustained_active: bool,
 ) -> Aggressiveness {
-    if all_deferrable || !delta.is_some_and(sustained_active_background) {
+    if all_deferrable || !sustained_active {
         return profile;
     }
     match profile {
@@ -5587,15 +5596,15 @@ mod tests {
             ..ScopeDelta::default()
         };
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, Some(&active)),
+            background_profile(Aggressiveness::Aggressive, false, true),
             Aggressiveness::Balanced
         );
         assert_eq!(
-            background_profile(Aggressiveness::Extreme, false, Some(&active)),
+            background_profile(Aggressiveness::Extreme, false, true),
             Aggressiveness::Aggressive
         );
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, true, Some(&active)),
+            background_profile(Aggressiveness::Aggressive, true, true),
             Aggressiveness::Aggressive
         );
         let idle = ScopeDelta {
@@ -5604,7 +5613,7 @@ mod tests {
             ..ScopeDelta::default()
         };
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, Some(&idle)),
+            background_profile(Aggressiveness::Aggressive, false, false),
             Aggressiveness::Aggressive
         );
         let heavy = ScopeDelta {
@@ -5614,9 +5623,19 @@ mod tests {
             ..ScopeDelta::default()
         };
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, Some(&heavy)),
+            background_profile(Aggressiveness::Aggressive, false, false),
             Aggressiveness::Aggressive
         );
+        assert!(sustained_active_background(&active, false));
+        let borderline = ScopeDelta {
+            dt_ms: 10_000,
+            cpu_usage_us: 1_200_000,
+            ..ScopeDelta::default()
+        };
+        assert!(!sustained_active_background(&borderline, false));
+        assert!(sustained_active_background(&borderline, true));
+        assert!(!sustained_active_background(&idle, true));
+        assert!(!sustained_active_background(&heavy, true));
         assert_eq!(stutter_weight_dose(100, 20), Some(20));
         assert_eq!(stutter_weight_dose(20, 20), Some(10));
         assert_eq!(stutter_weight_dose(5, 20), Some(2));
@@ -5641,6 +5660,7 @@ mod tests {
                 prev_ms: 0,
                 last_delta: Some(active),
                 last_delta_ms: 10_000,
+                sustained_active: true,
             },
         );
         let procs = vec![
