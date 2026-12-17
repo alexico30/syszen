@@ -1,4 +1,7 @@
-use crate::clean::{clean_dir_max_bytes, clean_dir_safe, clean_user_tmp_top, dir_usage_bytes};
+use crate::clean::{
+    clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted, clean_user_tmp_top_budgeted,
+    dir_usage_bytes_budgeted, CleanBudget,
+};
 use crate::config::{user_config_path, Config};
 use crate::daemon;
 use crate::metrics::{collect_metrics, has_mount_opt, read_cpu_totals, PsiStats, SystemMetrics};
@@ -1511,32 +1514,55 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut errors = 0u64;
-    let tmp = clean_user_tmp_top(current_uid(), 86_400, effective_dry);
+    let mut truncated = false;
+    let mut budget = CleanBudget::new(1_000_000, 200_000);
+    let mut slice = budget.slice(100_000, 20_000);
+    let tmp = clean_user_tmp_top_budgeted(current_uid(), 86_400, effective_dry, &mut slice);
+    budget.merge_slice(slice);
     println!(
-        "/tmp top (uid {}): {} files, {} bytes, {} errors",
+        "/tmp top (uid {}): {} files, {} bytes, {} errors, truncated={}",
         current_uid(),
         tmp.files_removed,
         tmp.bytes_freed,
-        tmp.errors
+        tmp.errors,
+        tmp.truncated
     );
     files += tmp.files_removed;
     bytes += tmp.bytes_freed;
     errors += tmp.errors;
+    truncated |= tmp.truncated;
     let thumbs = PathBuf::from(&home).join(".cache/thumbnails");
-    let thumbs_used = dir_usage_bytes(&thumbs);
-    match clean_dir_max_bytes(&thumbs, 128 * 1024 * 1024, 3 * 86_400, effective_dry) {
+    let mut usage_budget = budget.slice(100_000, 0);
+    let (thumbs_used, thumbs_usage_truncated) =
+        dir_usage_bytes_budgeted(&thumbs, &mut usage_budget);
+    budget.merge_slice(usage_budget);
+    truncated |= thumbs_usage_truncated;
+    let thumbs_prefix = if thumbs_usage_truncated { ">=" } else { "" };
+    let mut slice = budget.slice(100_000, 20_000);
+    let thumbs_result = clean_dir_max_bytes_budgeted(
+        &thumbs,
+        128 * 1024 * 1024,
+        3 * 86_400,
+        effective_dry,
+        &mut slice,
+    );
+    budget.merge_slice(slice);
+    match thumbs_result {
         Ok(s) => {
             println!(
-                "thumbnails {} (used {:.1} MiB, cap 128 MiB): {} files, {} bytes, {} errors",
+                "thumbnails {} (used {}{:.1} MiB, cap 128 MiB): {} files, {} bytes, {} errors, truncated={}",
                 thumbs.display(),
+                thumbs_prefix,
                 thumbs_used as f64 / 1_048_576.0,
                 s.files_removed,
                 s.bytes_freed,
-                s.errors
+                s.errors,
+                s.truncated
             );
             files += s.files_removed;
             bytes += s.bytes_freed;
             errors += s.errors;
+            truncated |= s.truncated;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             println!("thumbnails {}: missing, skipped", thumbs.display());
@@ -1560,20 +1586,30 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
         ),
     ] {
         let p = PathBuf::from(&home).join(rel);
-        let used = dir_usage_bytes(&p);
-        match clean_dir_safe(&p, max_age, effective_dry) {
+        let mut usage_budget = budget.slice(100_000, 0);
+        let (used, usage_truncated) = dir_usage_bytes_budgeted(&p, &mut usage_budget);
+        budget.merge_slice(usage_budget);
+        truncated |= usage_truncated;
+        let used_prefix = if usage_truncated { ">=" } else { "" };
+        let mut slice = budget.slice(100_000, 20_000);
+        let result = clean_dir_safe_budgeted(&p, max_age, effective_dry, &mut slice);
+        budget.merge_slice(slice);
+        match result {
             Ok(s) => {
                 println!(
-                    "{label} {} (used {:.1} MiB): {} files, {} bytes, {} errors",
+                    "{label} {} (used {}{:.1} MiB): {} files, {} bytes, {} errors, truncated={}",
                     p.display(),
+                    used_prefix,
                     used as f64 / 1_048_576.0,
                     s.files_removed,
                     s.bytes_freed,
-                    s.errors
+                    s.errors,
+                    s.truncated
                 );
                 files += s.files_removed;
                 bytes += s.bytes_freed;
                 errors += s.errors;
+                truncated |= s.truncated;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -1591,23 +1627,33 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
         ".cache/radv_builtin_shaders",
     ] {
         let p = PathBuf::from(&home).join(rel);
-        if p.exists() {
+        if fs::symlink_metadata(&p).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+            let mut usage_budget = budget.slice(50_000, 0);
+            let (used, usage_truncated) = dir_usage_bytes_budgeted(&p, &mut usage_budget);
+            budget.merge_slice(usage_budget);
+            truncated |= usage_truncated;
             println!(
-                "protected cache ({:.1} MiB), skipped: {}",
-                dir_usage_bytes(&p) as f64 / 1_048_576.0,
+                "protected cache ({}{:.1} MiB), skipped: {}",
+                if usage_truncated { ">=" } else { "" },
+                used as f64 / 1_048_576.0,
                 p.display()
             );
         }
     }
     println!(
-        "total: {files} files, {bytes} bytes, {errors} errors{}",
+        "total: {files} files, {bytes} bytes, {errors} errors{}{}",
         if effective_dry {
             " (nothing deleted)"
         } else {
             ""
+        },
+        if truncated {
+            " (truncated by clean budget; rerun to continue)"
+        } else {
+            ""
         }
     );
-    if errors == 0 {
+    if errors == 0 && !truncated {
         0
     } else {
         1
