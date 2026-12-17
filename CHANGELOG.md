@@ -5,6 +5,7 @@
 ### Исправлено
 
 - **Anti-thrash Stutter и активный Background**: stutter-clamp больше не записывается как эксперимент, если текущий effective CPU/IO weight уже не выше дозы; доза при необходимости опускается ниже текущего веса, а невозможность применить реальное снижение, отмена или timeout verification и результат без заметного улучшения дают scope 5-минутный cooldown. В Gaming mode устойчиво активный обычный Background scope по существующим cgroup-счётчикам получает дозу профиля на ступень мягче, тогда как idle и очень тяжёлые scope, deferrable scope, Indexer, Game и Protected сохраняют прежнюю дозу. Новых циклов опроса, настроек и зависимостей не добавлено.
+- **Corroboration для I/O PSI**: глобальный I/O PSI больше не создаёт мнимый stall в Stutter DNA и не эскалирует Deferrable Governor без подтверждения. Attribution использует I/O stall target scope, а governor дополнительно принимает активность диска и высокий writeback/dirty; без NVMe-телеметрии сохраняется прежний fallback на глобальный PSI. Дозы `aggressive`, `io.latency` targets, `io.max` и freeze duty-cycle при подтверждённой контенции не ослаблены, новых циклов опроса не добавлено.
 
 ## v1.2.0 (2026-12-17)
 

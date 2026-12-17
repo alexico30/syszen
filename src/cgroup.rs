@@ -1,5 +1,5 @@
 use crate::config::Aggressiveness;
-use crate::metrics::parse_psi_str;
+use crate::metrics::{parse_psi_str, PsiStats};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -592,6 +592,12 @@ impl CgroupManager {
                 Err(error)
             }
         }
+    }
+
+    pub fn read_io_pressure(&self, rel_cgroup: &str) -> Option<PsiStats> {
+        let dir = self.dir_or_err(rel_cgroup).ok()?;
+        let text = fs::read_to_string(dir.join("io.pressure")).ok()?;
+        text.contains("full").then(|| parse_psi_str(&text))
     }
 
     pub fn read_scope_counters(&self, rel_cgroup: &str) -> Option<ScopeCounters> {
@@ -2246,6 +2252,9 @@ mod tests {
         )
         .unwrap();
         let manager = CgroupManager::with_root_and_ram(root.clone(), 0);
+        let io_pressure = manager.read_io_pressure("app.slice").unwrap();
+        assert_eq!(io_pressure.some_total_us, 90);
+        assert_eq!(io_pressure.full_total_us, 20);
         let counters = manager.read_scope_counters("app.slice").unwrap();
         assert_eq!(counters.cpu_psi_some_us, 1200);
         assert_eq!(counters.memory_psi_full_us, 10);
