@@ -20,11 +20,13 @@ source=()
 
 build() {
   cd "$startdir/../.."
+  unset RUSTFLAGS
   cargo build --release --locked --offline
 }
 
 check() {
   cd "$startdir/../.."
+  unset RUSTFLAGS
   cargo test --all-targets --locked --offline
 }
 

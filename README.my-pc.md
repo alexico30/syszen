@@ -20,10 +20,15 @@ make install-applet   # опционально: апплет Cinnamon на па�
 ## Диагностика, Stutter DNA и Web Cockpit
 
 - **`syszen watch`** — live TUI-монитор со sparkline-графиками PSI/Stutter, полосой **Stutter DNA** и топ-процессами.
+- **`syszen why [--json]`** — короткий разбор последнего фриза из **Freeze Black Box** и карточка последнего микро-эксперимента без лишнего цикла опроса.
 - **`syszen explain [live|last|policy|<query>]`** — каузальный разбор статтеров по 7 осям (`cpu_runqueue_contention`, `direct_reclaim_stall`, `swap_thrash_refault`, `vram_gtt_spill`, `io_wait_contention`, `irq_dpc_latency`, `thermal_limit`), проверка Diff-in-Diff результата (`improved` / откат) и таблица **Policy Memory** (`policy`).
 - **`syszen ui --port=7878`** — защищённый локальный Web Cockpit (`127.0.0.1` + `#token=` из OS CSPRNG + строгий CSP, SSE-поток + `?mini=1` HUD).
 - **`syszen export-html report.html`** — автономный offline Flight Recorder HTML без внешних зависимостей.
 - **`syszen bench`** — A/B/B/A бенчмарк задержек wakeup под фоновой нагрузкой.
+
+## Профиль v1.2.0 (`my-pc`)
+
+В `config/syszen.conf.example` по умолчанию активен `aggressiveness = aggressive` с автошкалой порогов памяти (`0 = auto`), а также включены `enable_thp_tuning` (THP defrag -> `defer+madvise` в играх с откатом), `enable_ready_room` (ограниченный прогрев shader-кэшей при старте игры) и `enable_janitor` (безопасная фоновая ревизия кэшей вне Gaming mode). Для точечной маркировки фоновых scope доступен `deferrable_whitelist`.
 
 ## Автодополнение команд (по желанию)
 
