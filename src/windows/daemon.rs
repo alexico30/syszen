@@ -15,20 +15,22 @@ use crate::telemetry::{
 };
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static mut STOP_EVENT: HANDLE = ptr::null_mut();
+static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
-    if !STOP_EVENT.is_null() {
-        SetEvent(STOP_EVENT);
+    let ev = STOP_EVENT.load(Ordering::Acquire);
+    if !ev.is_null() {
+        SetEvent(ev);
     }
     1
 }
@@ -60,7 +62,7 @@ fn now_mono_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn sorted_top_procs<'a>(procs: &'a [WinProc]) -> Vec<&'a WinProc> {
+fn sorted_top_procs(procs: &[WinProc]) -> Vec<&WinProc> {
     let mut sorted: Vec<&WinProc> = procs.iter().collect();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
     sorted
@@ -171,23 +173,63 @@ fn write_stutter_incident(mode: &str, inc: &StutterIncident) {
 }
 
 pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
+    const DAEMON_MUTEX_NAME: [u16; 25] = [
+        b'L' as u16,
+        b'o' as u16,
+        b'c' as u16,
+        b'a' as u16,
+        b'l' as u16,
+        b'\\' as u16,
+        b's' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b'z' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b'-' as u16,
+        b'u' as u16,
+        b's' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'-' as u16,
+        b'd' as u16,
+        b'a' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        0,
+    ];
+    let mutex_raw = unsafe { CreateMutexW(ptr::null(), 0, DAEMON_MUTEX_NAME.as_ptr()) };
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let _instance_mutex = OwnedHandle::from_raw(mutex_raw);
+    if already_running {
+        eprintln!("syszen: another daemon instance is already running");
+        return 1;
+    }
+
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     let stop_raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     let stop_event = OwnedHandle::from_raw(stop_raw);
     if let Some(ref ev) = stop_event {
+        STOP_EVENT.store(ev.as_raw(), Ordering::Release);
         unsafe {
-            STOP_EVENT = ev.as_raw();
             SetConsoleCtrlHandler(Some(ctrl_handler), 1);
         }
     }
+
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let lock = lock_path();
+    if let Some(parent) = lock.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&lock, format!("{self_pid}\n"));
 
     eprintln!(
         "syszen Windows daemon started{} (dry_run={})",
         if foreground { " (foreground)" } else { "" },
         cfg.dry_run
     );
-
-    let self_pid = unsafe { GetCurrentProcessId() };
     let mut last_policy_json = String::new();
     let mut tweaks = ProcessTweaks::default();
     let mut profiles = ProfileStore::load_default();
@@ -671,10 +713,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let _ = fs::remove_file(stutter_state_path());
     let _ = fs::remove_file(policy_state_path());
     let _ = fs::remove_file(telemetry_state_path());
-    unsafe {
-        STOP_EVENT = ptr::null_mut();
-        SetConsoleCtrlHandler(Some(ctrl_handler), 0);
+    let _ = fs::remove_file(lock_path());
+    if stop_event.is_some() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 0);
+        }
     }
+    STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
+    drop(stop_event);
     0
 }
 

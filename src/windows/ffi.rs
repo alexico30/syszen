@@ -36,6 +36,7 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_CLASS: u32 = 20;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
 pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -338,6 +339,8 @@ extern "system" {
         name: *const u16,
     ) -> HANDLE;
     pub fn SetEvent(event: HANDLE) -> BOOL;
+    pub fn CreateMutexW(attrs: *const c_void, initial_owner: BOOL, name: *const u16) -> HANDLE;
+    pub fn GetLastError() -> u32;
     pub fn QueryPerformanceCounter(count: *mut i64) -> BOOL;
     pub fn QueryPerformanceFrequency(frequency: *mut i64) -> BOOL;
     pub fn SetConsoleCtrlHandler(

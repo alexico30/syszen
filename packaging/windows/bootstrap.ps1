@@ -213,6 +213,26 @@ if (-not (Test-Path -LiteralPath $configPath)) {
     Write-Host "Keeping existing config: $configPath"
 }
 
+$stoppedDaemon = $false
+$existingTask = Get-ScheduledTask -TaskName "syszen-user-daemon" -ErrorAction SilentlyContinue
+if ($existingTask -and $existingTask.State -eq "Running") {
+    Write-Step "Stopping running 'syszen-user-daemon' task before rebuild..."
+    Stop-ScheduledTask -TaskName "syszen-user-daemon" -ErrorAction SilentlyContinue
+    $stoppedDaemon = $true
+}
+$runningProcs = Get-Process -Name "syszen" -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+}
+if ($runningProcs) {
+    foreach ($proc in $runningProcs) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+    $stoppedDaemon = $true
+}
+if ($stoppedDaemon) {
+    Start-Sleep -Milliseconds 400
+}
+
 Write-Step "Building syszen (release)..."
 & cargo build --release --locked
 if ($LASTEXITCODE -ne 0) {

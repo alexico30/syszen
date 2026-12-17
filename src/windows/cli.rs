@@ -777,7 +777,7 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
             "apply"
         }
     );
-    let age = cfg.clean_max_age_days.saturating_mul(86_400);
+    let age = cfg.effective_clean_max_age_days().saturating_mul(86_400);
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut skipped = 0u64;

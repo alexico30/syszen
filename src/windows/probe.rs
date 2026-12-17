@@ -268,7 +268,122 @@ pub fn collect_procs() -> Vec<WinProc> {
             break;
         }
     }
+    propagate_active_descendants(&mut procs);
     procs
+}
+
+fn is_shell_launcher_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "explorer.exe"
+            | "svchost.exe"
+            | "services.exe"
+            | "sihost.exe"
+            | "taskmgr.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "windowsterminal.exe"
+            | "runtimebroker.exe"
+            | "applicationframehost.exe"
+    )
+}
+
+fn is_multiprocess_browser_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "vivaldi.exe"
+            | "zen.exe"
+            | "librewolf.exe"
+            | "waterfox.exe"
+    )
+}
+
+/// Propagates foreground/visible window state from non-shell parent apps to their
+/// helper/renderer/audio child processes, and across same-binary processes of an
+/// active multi-process browser in the same session so GPU/audio tabs are not throttled.
+pub fn propagate_active_descendants(procs: &mut [WinProc]) {
+    if procs.is_empty() {
+        return;
+    }
+    let mut fg_exes: HashSet<(u32, String)> = HashSet::new();
+    let mut vis_exes: HashSet<(u32, String)> = HashSet::new();
+    for p in procs.iter() {
+        if is_multiprocess_browser_name(&p.name) {
+            let key = (
+                p.session_id,
+                if p.exe_path.is_empty() {
+                    p.name.to_ascii_lowercase()
+                } else {
+                    p.exe_path.to_ascii_lowercase()
+                },
+            );
+            if p.is_foreground {
+                fg_exes.insert(key.clone());
+            }
+            if p.visible_window {
+                vis_exes.insert(key);
+            }
+        }
+    }
+    for p in procs.iter_mut() {
+        if is_multiprocess_browser_name(&p.name) {
+            let key = (
+                p.session_id,
+                if p.exe_path.is_empty() {
+                    p.name.to_ascii_lowercase()
+                } else {
+                    p.exe_path.to_ascii_lowercase()
+                },
+            );
+            if fg_exes.contains(&key) {
+                p.is_foreground = true;
+            }
+            if vis_exes.contains(&key) {
+                p.visible_window = true;
+            }
+        }
+    }
+
+    let max_hops = procs.len().min(6);
+    for _ in 0..max_hops {
+        let mut fg_parents: HashSet<u32> = HashSet::new();
+        let mut vis_parents: HashSet<u32> = HashSet::new();
+        for p in procs.iter() {
+            if is_shell_launcher_name(&p.name) {
+                continue;
+            }
+            if p.is_foreground {
+                fg_parents.insert(p.pid);
+            }
+            if p.visible_window {
+                vis_parents.insert(p.pid);
+            }
+        }
+        let mut changed = false;
+        for p in procs.iter_mut() {
+            if !p.is_foreground && fg_parents.contains(&p.parent_pid) {
+                p.is_foreground = true;
+                changed = true;
+            }
+            if !p.visible_window && vis_parents.contains(&p.parent_pid) {
+                p.visible_window = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 pub fn is_protected_process(p: &WinProc, self_pid: u32) -> bool {
@@ -277,8 +392,10 @@ pub fn is_protected_process(p: &WinProc, self_pid: u32) -> bool {
 
 pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) -> bool {
     let lower = p.name.to_ascii_lowercase();
+    let lower_path = p.exe_path.to_ascii_lowercase();
     if extra.iter().any(|w| {
-        w == &lower || (!w.is_empty() && p.exe_path.to_ascii_lowercase().contains(w.as_str()))
+        !w.is_empty()
+            && (lower == *w || lower.contains(w.as_str()) || lower_path.contains(w.as_str()))
     }) {
         return true;
     }
@@ -308,11 +425,22 @@ pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) ->
             | "syszen.exe"
             | "discord.exe"
             | "spotify.exe"
+            | "tidal.exe"
+            | "applemusic.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "foobar2000.exe"
+            | "musicbee.exe"
             | "telegram.exe"
+            | "whatsapp.exe"
+            | "signal.exe"
             | "slack.exe"
             | "teams.exe"
             | "ms-teams.exe"
             | "zoom.exe"
+            | "ts3client_win64.exe"
+            | "teamspeak.exe"
+            | "mumble.exe"
             | "obs64.exe"
             | "obs32.exe"
             | "voicemeeter.exe"
@@ -434,4 +562,57 @@ fn is_protected_only_name(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "system" | "svchost.exe" | "dwm.exe" | "audiodg.exe" | "explorer.exe"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_proc(pid: u32, ppid: u32, name: &str, fg: bool, vis: bool) -> WinProc {
+        WinProc {
+            pid,
+            parent_pid: ppid,
+            name: name.to_string(),
+            exe_path: format!(r"C:\Apps\{name}"),
+            working_set_kb: 10_000,
+            private_kb: 8_000,
+            cpu_100ns: 0,
+            creation_100ns: 1,
+            session_id: 1,
+            visible_window: vis,
+            is_foreground: fg,
+            threads: 4,
+            priority_class: 0,
+        }
+    }
+
+    #[test]
+    fn browser_children_and_siblings_inherit_active_protection() {
+        let mut procs = vec![
+            mk_proc(100, 1, "explorer.exe", false, true),
+            mk_proc(200, 100, "chrome.exe", true, true),
+            mk_proc(201, 200, "chrome.exe", false, false),
+            mk_proc(202, 1, "chrome.exe", false, false),
+            mk_proc(300, 100, "background.exe", false, false),
+        ];
+        propagate_active_descendants(&mut procs);
+        assert!(procs[1].is_foreground);
+        assert!(procs[2].is_foreground && procs[2].visible_window);
+        assert!(procs[3].is_foreground && procs[3].visible_window);
+        // explorer.exe must not propagate visible_window to unrelated children.
+        assert!(!procs[4].visible_window && !procs[4].is_foreground);
+    }
+
+    #[test]
+    fn protected_whitelist_matches_substrings_and_media_apps() {
+        let vlc = mk_proc(10, 1, "vlc.exe", false, false);
+        assert!(is_protected_process_cfg(&vlc, 999, &[]));
+
+        let custom = mk_proc(11, 1, "my-audio-daw.exe", false, false);
+        assert!(is_protected_process_cfg(
+            &custom,
+            999,
+            &["audio-daw".to_string()]
+        ));
+    }
 }
