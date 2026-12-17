@@ -64,6 +64,17 @@ fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_m
     }
 }
 
+fn disk_io_totals(metrics: &SystemMetrics) -> (u64, u64) {
+    metrics.nvmes.iter().fold((0, 0), |(bytes, ticks), nvme| {
+        (
+            bytes
+                .saturating_add(nvme.read_bytes)
+                .saturating_add(nvme.write_bytes),
+            ticks.saturating_add(nvme.io_ticks_ms),
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Desktop,
@@ -280,7 +291,9 @@ pub struct PolicyEngine {
     io_governor_hot_since_ms: Option<u64>,
     io_governor_cool_since_ms: Option<u64>,
     io_governor_last_change_ms: u64,
-    io_prev_psi: Option<(u64, u64, u64)>,
+    io_prev_psi: Option<(u64, u64, u64, u64, u64)>,
+    fg_io_prev: Option<(String, u64, u64)>,
+    fg_io_full_ms_s: Option<(u64, u64)>,
     io_devices: Vec<String>,
     io_devices_refreshed_ms: Option<u64>,
     io_governor_applied: HashMap<String, IoGovernorApplied>,
@@ -387,6 +400,8 @@ impl PolicyEngine {
             io_governor_cool_since_ms: None,
             io_governor_last_change_ms: 0,
             io_prev_psi: None,
+            fg_io_prev: None,
+            fg_io_full_ms_s: None,
             io_devices: Vec::new(),
             io_devices_refreshed_ms: None,
             io_governor_applied: HashMap::new(),
@@ -470,6 +485,7 @@ impl PolicyEngine {
         // and drop PSI anchors so a stale delta cannot escalate.
         self.last_role_apply_ms = None;
         self.io_prev_psi = None;
+        self.fg_io_full_ms_s = None;
         self.io_governor_hot_since_ms = None;
         self.io_governor_cool_since_ms = None;
         if self.cfg.dry_run && !was_dry_run {
@@ -496,6 +512,7 @@ impl PolicyEngine {
         self.io_governor_hot_since_ms = None;
         self.io_governor_cool_since_ms = None;
         self.io_prev_psi = None;
+        self.fg_io_full_ms_s = None;
         self.io_devices.clear();
         self.io_devices_refreshed_ms = None;
         self.io_governor_applied.clear();
@@ -724,6 +741,37 @@ impl PolicyEngine {
                 k
             }
         };
+        let (disk_io_bytes, disk_io_ticks_ms) = disk_io_totals(metrics);
+        let fg_io_total = if target_cgroup.is_empty() {
+            None
+        } else {
+            self.cgroup_mgr
+                .read_io_pressure(&target_cgroup)
+                .map(|pressure| pressure.full_total_us)
+        };
+        let prev_fg = self
+            .fg_io_prev
+            .as_ref()
+            .map(|(cgroup, total, ms)| (cgroup == &target_cgroup, *total, *ms));
+        let mut fg_io_psi_supported = false;
+        let mut fg_io_rate = None;
+        if let Some(total) = fg_io_total {
+            match prev_fg {
+                Some((true, prev_total, prev_ms)) if total >= prev_total => {
+                    fg_io_psi_supported = true;
+                    let dt_ms = now_ms.saturating_sub(prev_ms);
+                    if (100..=15_000).contains(&dt_ms) {
+                        fg_io_rate = Some((total - prev_total) / dt_ms);
+                    }
+                }
+                Some(_) => {}
+                None => fg_io_psi_supported = true,
+            }
+            self.fg_io_prev = Some((target_cgroup.clone(), total, now_ms));
+        } else {
+            self.fg_io_prev = None;
+        }
+        self.fg_io_full_ms_s = fg_io_rate.map(|rate| (rate, now_ms));
         let sample = StutterSample {
             t_mono_ns: now_ms.saturating_mul(1_000_000),
             target_pid,
@@ -735,6 +783,11 @@ impl PolicyEngine {
             psi_mem_full_us: metrics.psi_mem.full_total_us,
             psi_io_some_us: metrics.psi_io.some_total_us,
             psi_io_full_us: metrics.psi_io.full_total_us,
+            fg_io_psi_full_us: fg_io_total.unwrap_or(0),
+            fg_io_psi_supported,
+            disk_io_bytes,
+            disk_io_ticks_ms,
+            disk_io_supported: !metrics.nvmes.is_empty(),
             psi_irq_us: metrics.psi_irq.some_total_us,
             pgsteal_direct,
             pgscan_direct,
@@ -1799,6 +1852,7 @@ impl PolicyEngine {
                 self.io_governor_hot_since_ms = None;
                 self.io_governor_cool_since_ms = None;
                 self.io_prev_psi = None;
+                self.fg_io_full_ms_s = None;
                 self.io_governor_applied.clear();
             }
             self.io_resume_queue
@@ -1830,26 +1884,42 @@ impl PolicyEngine {
             self.io_governor_hot_since_ms = None;
             self.io_governor_cool_since_ms = None;
             self.io_prev_psi = None;
+            self.fg_io_full_ms_s = None;
             self.io_governor_applied.clear();
             self.io_devices_refreshed_ms = None;
         }
         let max_tier = if self.cfg.enable_cgroup_freeze { 3 } else { 2 };
+        let (disk_io_bytes, disk_io_ticks_ms) = disk_io_totals(metrics);
         if self.deferrable_scopes.is_empty() {
             self.io_governor_tier = 0;
             self.io_governor_hot_since_ms = None;
             self.io_governor_cool_since_ms = None;
-        } else if let Some((prev_some, prev_full, prev_ms)) = self.io_prev_psi {
+        } else if let Some((prev_some, prev_full, prev_ms, prev_disk_bytes, prev_disk_ticks)) =
+            self.io_prev_psi
+        {
             let dt_ms = now_ms.saturating_sub(prev_ms);
             if (200..=15_000).contains(&dt_ms)
                 && metrics.psi_io.some_total_us >= prev_some
                 && metrics.psi_io.full_total_us >= prev_full
+                && disk_io_bytes >= prev_disk_bytes
+                && disk_io_ticks_ms >= prev_disk_ticks
             {
                 // Stall microseconds per elapsed millisecond is ms/s.
                 let some_ms_s = (metrics.psi_io.some_total_us - prev_some) / dt_ms;
                 let full_ms_s = (metrics.psi_io.full_total_us - prev_full) / dt_ms;
-                let signal = if full_ms_s >= 10 || (full_ms_s >= 5 && some_ms_s >= 100) {
+                let fresh_fg_rate = self.fg_io_full_ms_s.and_then(|(rate, observed_ms)| {
+                    (now_ms.saturating_sub(observed_ms) <= 2_000).then_some(rate)
+                });
+                let corroborated = fresh_fg_rate.is_some_and(|rate| rate >= 5)
+                    || (disk_io_bytes - prev_disk_bytes).saturating_mul(1_000) / dt_ms >= MIB
+                    || (disk_io_ticks_ms - prev_disk_ticks).saturating_mul(1_000) / dt_ms >= 50
+                    || metrics.vmstat.nr_writeback.saturating_mul(4096) >= 16 * MIB
+                    || metrics.vmstat.nr_dirty.saturating_mul(4096) >= 256 * MIB
+                    || (metrics.nvmes.is_empty() && fresh_fg_rate.is_none());
+                let hot = full_ms_s >= 10 || (full_ms_s >= 5 && some_ms_s >= 100);
+                let signal = if hot && corroborated {
                     1
-                } else if full_ms_s < 1 && some_ms_s < 25 {
+                } else if hot || (full_ms_s < 1 && some_ms_s < 25) {
                     -1
                 } else {
                     0
@@ -1873,6 +1943,8 @@ impl PolicyEngine {
             metrics.psi_io.some_total_us,
             metrics.psi_io.full_total_us,
             now_ms,
+            disk_io_bytes,
+            disk_io_ticks_ms,
         ));
 
         let scope_set_changed = self
@@ -4099,6 +4171,79 @@ mod tests {
             read("app.slice/bg2.scope", "io.max"),
             "259:0 rbps=max wbps=max riops=max wiops=max\n"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn io_governor_requires_corroboration_when_disk_is_idle() {
+        let root = std::env::temp_dir().join(format!(
+            "syszen-policy-io-corroboration-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for rel in ["app.slice/game.scope", "app.slice/bg.scope"] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.enable_cgroup_freeze = true;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        engine.phase_since_ms = 9_000;
+        engine.active_roles = vec![
+            ("app.slice/game.scope".to_string(), Role::Game),
+            ("app.slice/bg.scope".to_string(), Role::Background),
+        ];
+        engine.deferrable_scopes = ["app.slice/bg.scope"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut metrics = metrics(16_384);
+        metrics.psi_io.present = true;
+        metrics.nvmes = vec![crate::metrics::NvmeInfo {
+            name: "nvme0n1".to_string(),
+            ..Default::default()
+        }];
+        let read = |rel: &str, name: &str| fs::read_to_string(root.join(rel).join(name)).unwrap();
+        engine.update_io_governor(10_000, &metrics);
+        assert_eq!(
+            read("app.slice/game.scope", "io.latency"),
+            "259:0 target=5000\n"
+        );
+        assert_eq!(
+            read("app.slice/bg.scope", "io.latency"),
+            "259:0 target=75000\n"
+        );
+        for (now_ms, full_us) in [(11_000, 20_000), (13_000, 60_000), (14_000, 80_000)] {
+            metrics.psi_io.full_total_us = full_us;
+            metrics.psi_io.some_total_us = full_us * 3;
+            engine.update_io_governor(now_ms, &metrics);
+        }
+        assert_eq!(engine.io_governor_tier, 0);
+        assert_eq!(read("app.slice/bg.scope", "io.max"), "");
+
+        metrics.psi_io.full_total_us = 100_000;
+        metrics.psi_io.some_total_us = 300_000;
+        metrics.nvmes[0].read_bytes = 2 * MIB;
+        engine.update_io_governor(15_000, &metrics);
+        metrics.psi_io.full_total_us = 140_000;
+        metrics.psi_io.some_total_us = 420_000;
+        metrics.nvmes[0].read_bytes = 6 * MIB;
+        engine.update_io_governor(17_000, &metrics);
+        assert_eq!(engine.io_governor_tier, 1);
+        assert_eq!(
+            read("app.slice/bg.scope", "io.max"),
+            "259:0 rbps=16777216 wbps=8388608 riops=2000 wiops=1000\n"
+        );
+
+        for step in 1..=11 {
+            metrics.psi_io.full_total_us = 140_000 + step * 20_000;
+            metrics.psi_io.some_total_us = metrics.psi_io.full_total_us * 3;
+            engine.update_io_governor(17_000 + step * 1_000, &metrics);
+        }
+        assert_eq!(engine.io_governor_tier, 0);
         let _ = fs::remove_dir_all(root);
     }
 

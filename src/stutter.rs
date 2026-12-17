@@ -22,6 +22,11 @@ pub struct StutterSample {
     pub psi_mem_full_us: u64,
     pub psi_io_some_us: u64,
     pub psi_io_full_us: u64,
+    pub fg_io_psi_full_us: u64,
+    pub fg_io_psi_supported: bool,
+    pub disk_io_bytes: u64,
+    pub disk_io_ticks_ms: u64,
+    pub disk_io_supported: bool,
     pub psi_irq_us: u64,
     pub pgsteal_direct: u64,
     pub pgscan_direct: u64,
@@ -238,6 +243,39 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     let d_psi_mem_some_ms = s_delta(cur.psi_mem_some_us, prev.psi_mem_some_us) as f64 / 1_000.0;
     let d_psi_mem_full_ms = s_delta(cur.psi_mem_full_us, prev.psi_mem_full_us) as f64 / 1_000.0;
     let d_psi_io_full_ms = s_delta(cur.psi_io_full_us, prev.psi_io_full_us) as f64 / 1_000.0;
+    // Global I/O PSI can be dominated by an unrelated scope waiting in
+    // io_uring. Prefer the target scope's own stall; without it, trust the
+    // global counter only when the disk or writeback state corroborates it.
+    // Systems without NVMe telemetry keep the legacy global-PSI fallback.
+    let fg_io_supported = cur.fg_io_psi_supported && prev.fg_io_psi_supported;
+    let d_fg_io_full_ms = if fg_io_supported {
+        s_delta(cur.fg_io_psi_full_us, prev.fg_io_psi_full_us) as f64 / 1_000.0
+    } else {
+        0.0
+    };
+    let disk_supported = cur.disk_io_supported && prev.disk_io_supported;
+    let disk_bytes_s = if disk_supported {
+        s_delta(cur.disk_io_bytes, prev.disk_io_bytes) as f64 / dt_s
+    } else {
+        0.0
+    };
+    let disk_ticks_ms_s = if disk_supported {
+        s_delta(cur.disk_io_ticks_ms, prev.disk_io_ticks_ms) as f64 / dt_s
+    } else {
+        0.0
+    };
+    let global_io_corroborated = !cur.disk_io_supported
+        || disk_bytes_s >= 1_048_576.0
+        || disk_ticks_ms_s >= 50.0
+        || cur.writeback_bytes >= 16 * 1_048_576
+        || cur.file_dirty_bytes >= 256 * 1_048_576;
+    let d_effective_io_full_ms = if fg_io_supported {
+        d_fg_io_full_ms
+    } else if global_io_corroborated {
+        d_psi_io_full_ms
+    } else {
+        0.0
+    };
     let d_psi_irq_ms = if cur.psi_irq_supported {
         s_delta(cur.psi_irq_us, prev.psi_irq_us) as f64 / 1_000.0
     } else {
@@ -294,7 +332,7 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     let z3 = z3.clamp(0.0, 3.0);
 
     // 4: io_wait_contention
-    let z4 = ((d_psi_io_full_ms / 6.0).min(2.0)
+    let z4 = ((d_effective_io_full_ms / 6.0).min(2.0)
         + (writeback_mib_s / 128.0).min(2.0)
         + (file_dirty_mib / 1024.0).min(2.0))
     .clamp(0.0, 3.0);
@@ -359,14 +397,14 @@ pub fn compute_attribution(prev: &StutterSample, cur: &StutterSample) -> Stutter
     let stall_ms = d_runq_ms
         .max(d_psi_mem_full_ms)
         .max(d_psi_mem_some_ms * 0.25)
-        .max(d_psi_io_full_ms)
+        .max(d_effective_io_full_ms)
         .max(d_psi_irq_ms);
 
     StutterShares {
         stall_ms: finite_clamp(stall_ms, 0.0, 10_000.0),
         runq_ms: finite_clamp(d_runq_ms, 0.0, 10_000.0),
         mem_full_ms: finite_clamp(d_psi_mem_full_ms, 0.0, 10_000.0),
-        io_full_ms: finite_clamp(d_psi_io_full_ms, 0.0, 10_000.0),
+        io_full_ms: finite_clamp(d_effective_io_full_ms, 0.0, 10_000.0),
         irq_ms: finite_clamp(d_psi_irq_ms, 0.0, 10_000.0),
         shares,
         unknown,
@@ -1048,6 +1086,64 @@ mod tests {
         let s = compute_attribution(&prev, &cur);
         assert_eq!(s.stall_ms, 0.0);
         assert_eq!(s.dominant_label(), "unattributed");
+    }
+
+    #[test]
+    fn io_psi_requires_target_or_disk_corroboration() {
+        let sample = |t_mono_ns,
+                      psi_io_full_us,
+                      fg_io_psi_full_us,
+                      fg_supported,
+                      disk_bytes,
+                      disk_supported| {
+            StutterSample {
+                t_mono_ns,
+                target_pid: 42,
+                psi_io_full_us,
+                fg_io_psi_full_us,
+                fg_io_psi_supported: fg_supported,
+                disk_io_bytes: disk_bytes,
+                disk_io_ticks_ms: 1_000,
+                disk_io_supported: disk_supported,
+                quality: 0.95,
+                ..Default::default()
+            }
+        };
+        let prev = sample(1_000_000_000, 0, 0, true, 1_000_000, true);
+        let false_psi = compute_attribution(
+            &prev,
+            &sample(2_000_000_000, 300_000, 0, true, 1_000_000, true),
+        );
+        assert_eq!(false_psi.io_full_ms, 0.0);
+        assert_eq!(false_psi.shares[4], 0.0);
+        assert_eq!(false_psi.stall_ms, 0.0);
+
+        let real_fg = compute_attribution(
+            &prev,
+            &sample(2_000_000_000, 300_000, 20_000, true, 1_000_000, true),
+        );
+        assert_eq!(real_fg.io_full_ms, 20.0);
+        assert_eq!(real_fg.stall_ms, 20.0);
+        assert_eq!(real_fg.dominant_idx, Some(4));
+
+        let fallback_prev = sample(1_000_000_000, 0, 0, false, 1_000_000, true);
+        let disk_active = compute_attribution(
+            &fallback_prev,
+            &sample(2_000_000_000, 20_000, 0, false, 3_097_152, true),
+        );
+        assert_eq!(disk_active.io_full_ms, 20.0);
+        let disk_idle = compute_attribution(
+            &fallback_prev,
+            &sample(2_000_000_000, 20_000, 0, false, 1_000_000, true),
+        );
+        assert_eq!(disk_idle.io_full_ms, 0.0);
+
+        let legacy_prev = sample(1_000_000_000, 0, 0, false, 0, false);
+        let legacy = compute_attribution(
+            &legacy_prev,
+            &sample(2_000_000_000, 20_000, 0, false, 0, false),
+        );
+        assert_eq!(legacy.io_full_ms, 20.0);
     }
 
     #[test]
