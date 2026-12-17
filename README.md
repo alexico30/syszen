@@ -53,6 +53,7 @@
 - **Predictive PSI + Refault PD** упреждает давление памяти и мгновенно тормозит вытеснение при всплеске `workingset_refault_anon`.
 - **Resource Arbiter + Culprit Strike:** ограничения cgroup имеют владельцев (`Role`, `Phase`, `Stutter`, `Thermal`, `Freeze`, `Deferrable`, `DynamicMemory`): снятие одного overlay не стирает чужие, внешние изменения systemd/GameMode/администратора не перезаписываются, а виновный scope выбирается по дельтам счётчиков именно для доминирующей причины фриза и никогда не совпадает с foreground.
 - **I/O Latency Shield + Deferrable Governor:** при устойчивом I/O-давлении фоновые deferrable scope ступенчато получают `io.latency`, `io.max`, веса и, на верхнем уровне, ограниченную заморозку с duty-cycle и staggered resume. Существующие caps никогда не ослабляются; `deferrable_whitelist` применяется только когда весь scope deferrable.
+- **Aggressiveness profiles:** `aggressiveness = balanced|aggressive|extreme` задаёт дозу фонового сжатия. По умолчанию включён `aggressive`: reclaim/pageout/pregame начинаются раньше, бюджеты памяти и чувствительность к PSI выше, а в Gaming mode фон получает заметно меньшие CPU/IO веса, `cpu.uclamp.max` и `memory.high`. `balanced` возвращает консервативные дозы, `extreme` включается только явно.
 
 ### Режимы, фазы и железо
 
