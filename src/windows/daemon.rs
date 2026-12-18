@@ -63,10 +63,47 @@ fn now_mono_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn sorted_top_procs(procs: &[WinProc]) -> Vec<&WinProc> {
-    let mut sorted: Vec<&WinProc> = procs.iter().collect();
-    sorted.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
-    sorted
+fn sorted_top_indices(procs: &[WinProc], indices: &mut Vec<usize>) {
+    indices.clear();
+    indices.extend(0..procs.len());
+    indices.sort_by_key(|&idx| std::cmp::Reverse(procs[idx].working_set_kb));
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProcFlags {
+    game: bool,
+    protected: bool,
+    deferrable: bool,
+}
+
+fn classify_procs(
+    procs: &[WinProc],
+    cfg: &Config,
+    self_pid: u32,
+    flags: &mut Vec<ProcFlags>,
+) -> bool {
+    flags.clear();
+    flags.reserve(procs.len());
+    let mut game_active = false;
+    for p in procs {
+        let game = is_game_process_cfg(p, &cfg.game_whitelist);
+        game_active |= game;
+        // Protected is only consulted for non-game processes, deferrable
+        // only for non-protected ones outside dry-run; every consumer
+        // (restore, trim, snapshot kind, stutter candidate) checks game
+        // first, so skipping the unused checks changes no decision.
+        let protected = !game && is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist);
+        let deferrable = !cfg.dry_run
+            && !game
+            && !protected
+            && is_deferrable_process_cfg(p, &cfg.deferrable_whitelist);
+        flags.push(ProcFlags {
+            game,
+            protected,
+            deferrable,
+        });
+    }
+    game_active
 }
 
 fn windows_clean_due(
@@ -125,7 +162,8 @@ fn background_eco_qos(profile: Aggressiveness, deferrable: bool) -> bool {
 }
 
 fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
-    let sorted = sorted_top_procs(procs);
+    let mut sorted = Vec::new();
+    sorted_top_indices(procs, &mut sorted);
     let avail_kb = m.mem.avail_phys_bytes / 1024;
     let mut line = format!(
         r#"{{"ts":{},"mode":"{}","reason":"{}","psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":{},"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0,"procs":["#,
@@ -134,7 +172,8 @@ fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &
         reason,
         avail_kb,
     );
-    for (i, p) in sorted.iter().take(5).enumerate() {
+    for (i, &idx) in sorted.iter().take(5).enumerate() {
+        let p = &procs[idx];
         if i > 0 {
             line.push(',');
         }
@@ -318,6 +357,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut profiles = ProfileStore::load_default();
     let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::new(); // (last_cpu, last_active_ms)
     let mut trim_cooldown: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut proc_flags: Vec<ProcFlags> = Vec::new();
+    let mut trim_candidates: Vec<usize> = Vec::new();
+    let mut top_indices: Vec<usize> = Vec::new();
     let mut trimmed_events: VecDeque<(u64, u64)> = VecDeque::new();
     let mut cold_bytes_total = 0u64;
     let mut seq = 0u64;
@@ -348,9 +390,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let avail_mb = m.mem.avail_phys_bytes / (1024 * 1024);
         let eff = cfg.effective_thresholds(total_mb);
 
-        let game_active = procs
-            .iter()
-            .any(|p| is_game_process_cfg(p, &cfg.game_whitelist));
+        let game_active = classify_procs(&procs, &cfg, self_pid, &mut proc_flags);
         let battery_guard = cfg.enable_battery_guard && m.on_battery;
         let mut mode_changed = false;
         if game_active != gaming_mode {
@@ -386,7 +426,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let profile_observe_due = now_ms.saturating_sub(last_profile_observe_ms) >= 10_000;
         // One journal write for the whole tick, and none when nothing changed.
         tweaks.begin_batch();
-        for p in &procs {
+        for (p, flags) in procs.iter().zip(&proc_flags) {
             let key = (p.pid, p.creation_100ns);
             match proc_activity.get_mut(&key) {
                 Some((prev_cpu, last_act)) => {
@@ -407,20 +447,18 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 );
             }
             if !cfg.dry_run {
-                let game = is_game_process_cfg(p, &cfg.game_whitelist);
-                if gaming_mode && game {
+                if gaming_mode && flags.game {
                     let _ = tweaks.set_priority_saved_at_least(
                         p.pid,
                         p.creation_100ns,
                         ABOVE_NORMAL_PRIORITY_CLASS,
                     );
                     let _ = tweaks.set_eco_qos(p.pid, p.creation_100ns, false);
-                } else if game || is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
+                } else if flags.game || flags.protected {
                     tweaks.restore_key(p.pid, p.creation_100ns);
                 } else {
-                    let deferrable = is_deferrable_process_cfg(p, &cfg.deferrable_whitelist);
                     if let Some(priority) =
-                        background_priority(cfg.aggressiveness, gaming_mode, deferrable)
+                        background_priority(cfg.aggressiveness, gaming_mode, flags.deferrable)
                     {
                         let _ =
                             tweaks.set_priority_saved_at_most(p.pid, p.creation_100ns, priority);
@@ -428,7 +466,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     let _ = tweaks.set_eco_qos(
                         p.pid,
                         p.creation_100ns,
-                        background_eco_qos(cfg.aggressiveness, deferrable),
+                        background_eco_qos(cfg.aggressiveness, flags.deferrable),
                     );
                 }
             }
@@ -448,15 +486,12 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 Aggressiveness::Aggressive => (128 * 1024, 30_000, 60_000),
                 Aggressiveness::Extreme => (64 * 1024, 15_000, 30_000),
             };
-            let mut candidates: Vec<&WinProc> = Vec::new();
-            for p in &procs {
-                if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
-                    || is_game_process_cfg(p, &cfg.game_whitelist)
-                    || p.working_set_kb < min_ws_kb
-                {
+            trim_candidates.clear();
+            for (idx, (p, flags)) in procs.iter().zip(&proc_flags).enumerate() {
+                if flags.protected || flags.game || p.working_set_kb < min_ws_kb {
                     continue;
                 }
-                if gaming_mode && !is_deferrable_process_cfg(p, &cfg.deferrable_whitelist) {
+                if gaming_mode && !flags.deferrable {
                     continue;
                 }
                 let key = (p.pid, p.creation_100ns);
@@ -467,14 +502,16 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     .get(&key)
                     .is_none_or(|&t| now_ms.saturating_sub(t) >= cooldown_ms);
                 if idle_ms >= min_idle_ms && cooled_down {
-                    candidates.push(p);
+                    trim_candidates.push(idx);
                 }
             }
-            candidates.sort_by_key(|p| std::cmp::Reverse(p.working_set_kb));
-            for p in candidates
-                .into_iter()
+            trim_candidates.sort_by_key(|&idx| std::cmp::Reverse(procs[idx].working_set_kb));
+            for idx in trim_candidates
+                .iter()
+                .copied()
                 .take(trim_attempt_budget(cfg.aggressiveness))
             {
+                let p = &procs[idx];
                 let key = (p.pid, p.creation_100ns);
                 match ProcessTweaks::trim_working_set(p.pid, p.creation_100ns) {
                     Ok(()) => {
@@ -571,7 +608,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             cfg.idle_poll_ms
         })
         .min(5_000);
-        let mut top_procs: Option<Vec<&WinProc>> = None;
+        let mut top_indices_ready = false;
         if runtime_write_due {
             seq = seq.saturating_add(1);
             let mut snap = StateSnapshot {
@@ -592,13 +629,18 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_active);
             snap.helper.pp_profile = m.power_scheme_name.clone();
 
-            let top_procs = top_procs.get_or_insert_with(|| sorted_top_procs(&procs));
-            for p in top_procs.iter().take(6) {
+            if !top_indices_ready {
+                sorted_top_indices(&procs, &mut top_indices);
+                top_indices_ready = true;
+            }
+            for &idx in top_indices.iter().take(6) {
+                let p = &procs[idx];
+                let flags = proc_flags[idx];
                 snap.scopes.push(ScopeSnapshot {
                     unit: p.name.clone(),
-                    kind: if is_game_process_cfg(p, &cfg.game_whitelist) {
+                    kind: if flags.game {
                         "game"
-                    } else if is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist) {
+                    } else if flags.protected {
                         "protected"
                     } else {
                         "background"
@@ -610,7 +652,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     cpu_weight: 100,
                     uclamp_min_x1000: 0,
                     io_weight: 100,
-                    boosted: gaming_mode && is_game_process_cfg(p, &cfg.game_whitelist),
+                    boosted: gaming_mode && flags.game,
                     clamped: trim_cooldown
                         .get(&(p.pid, p.creation_100ns))
                         .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000),
@@ -639,7 +681,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
         let fg_target = procs
             .iter()
-            .find(|p| is_game_process_cfg(p, &cfg.game_whitelist))
+            .zip(&proc_flags)
+            .find(|(_, flags)| flags.game)
+            .map(|(p, _)| p)
             .or_else(|| procs.iter().find(|p| p.is_foreground));
         let (tpid, tstart, tname) = fg_target.map_or((0i32, 0u64, String::new()), |p| {
             (p.pid as i32, p.creation_100ns, p.name.clone())
@@ -702,17 +746,23 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         } else if !stutter.is_verifying() && !cfg.dry_run {
             if let Some(cause_idx) = stutter.triggered_cause() {
                 let cause = CAUSES[cause_idx];
-                if let Some(bg) = top_procs
-                    .get_or_insert_with(|| sorted_top_procs(&procs))
+                if !top_indices_ready {
+                    sorted_top_indices(&procs, &mut top_indices);
+                }
+                if let Some(bg) = top_indices
                     .iter()
-                    .find(|p| {
+                    .copied()
+                    .find(|&idx| {
+                        let p = &procs[idx];
+                        let flags = proc_flags[idx];
                         p.pid as i32 != tpid
                             && normalize_app_key(&p.name) != fg_app_key
                             && p.working_set_kb >= 64 * 1024
                             && !p.is_foreground
-                            && !is_protected_process_cfg(p, self_pid, &cfg.protect_whitelist)
-                            && !is_game_process_cfg(p, &cfg.game_whitelist)
+                            && !flags.protected
+                            && !flags.game
                     })
+                    .map(|idx| &procs[idx])
                 {
                     let scope = format!("{}:{}", bg.pid, bg.creation_100ns);
                     if stutter.can_act(&scope, cause, now_ms) {
