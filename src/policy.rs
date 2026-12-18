@@ -838,6 +838,9 @@ impl PolicyEngine {
         } else if freeze_enabled {
             self.pending_freeze_clear = None;
         }
+        if was_dry_run != self.cfg.dry_run {
+            self.probe_helper();
+        }
         if self.mode == Mode::Gaming && !self.cfg.dry_run {
             self.apply_hardware(true);
         }
@@ -3877,6 +3880,39 @@ impl PolicyEngine {
         }
     }
 
+    pub fn probe_helper(&mut self) {
+        if self.cfg.dry_run {
+            self.helper_connected = false;
+            return;
+        }
+        // Ping has no helper-side effects and is exempt from rate limits.
+        // Probe separately from send_helper_resp so startup status is honest
+        // without creating backoff or polluting operation counters/last_action.
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(1));
+        let request = HelperRequest::new(HelperCmd::Ping);
+        let result = seqpacket_connect(HELPER_SOCKET_PATH, timeout).and_then(|fd| {
+            seqpacket_send_fd(fd.as_raw_fd(), request.as_bytes(), None)?;
+            let mut buf = [0u8; 128];
+            let (len, _) = seqpacket_recv_fd(fd.as_raw_fd(), &mut buf)?;
+            Ok(HelperResponse::from_bytes(&buf[..len])
+                .is_some_and(|resp| resp.validate_for(HelperCmd::Ping) && resp.status == 0))
+        });
+        match result {
+            Ok(true) => {
+                self.helper_connected = true;
+                self.helper_last_error.clear();
+            }
+            Ok(false) => {
+                self.helper_connected = false;
+                self.helper_last_error = "ping: invalid response".to_string();
+            }
+            Err(error) => {
+                self.helper_connected = false;
+                self.helper_last_error = format!("ping: {error}");
+            }
+        }
+    }
+
     fn send_helper(&mut self, request: HelperRequest, pid: Option<i32>) -> bool {
         self.send_helper_resp(request, pid, "system")
             .is_some_and(|r| r.status == 0)
@@ -4972,6 +5008,18 @@ mod tests {
         active.flags = HW_FLAG_ACTIVE;
         active.watermark_scale = 50;
         assert!(helper_backoff_blocks(&active, 100, 200));
+    }
+
+    #[test]
+    fn probe_helper_respects_dry_run_without_side_effects() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.helper_connected = true;
+        engine.probe_helper();
+        assert!(!engine.helper_connected);
+        assert_eq!(engine.helper_calls_ok, 0);
+        assert_eq!(engine.helper_calls_err, 0);
+        assert_eq!(engine.helper_backoff_until_ms, 0);
+        assert!(engine.last_action.is_none());
     }
 
     fn metrics(avail_mb: u64) -> SystemMetrics {
