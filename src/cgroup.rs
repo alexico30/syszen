@@ -151,11 +151,11 @@ const FIELD_NAMES: [&str; 8] = [
 const FIELD_DEFAULTS: [&str; 8] = ["100", "100", "0", "0.00", "max", "0", "max", "0"];
 
 #[derive(Clone)]
-struct PlannedWrite {
+struct PlannedWrite<'a> {
     index: usize,
     name: &'static str,
     before: Option<String>,
-    desired: String,
+    desired: &'a str,
 }
 
 /// Monotonic per-scope counters. Policy stores two of these and attributes
@@ -360,15 +360,17 @@ impl CgroupManager {
     }
 
     fn rel_for_dir(&self, dir: &Path) -> Option<String> {
-        let rel = dir.strip_prefix(&self.root).ok()?;
-        let mut parts = Vec::new();
-        for component in rel.components() {
+        let rel_path = dir.strip_prefix(&self.root).ok()?;
+        let mut rel = String::with_capacity(rel_path.as_os_str().len());
+        for component in rel_path.components() {
             let Component::Normal(part) = component else {
                 return None;
             };
-            parts.push(part.to_str()?);
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str(part.to_str()?);
         }
-        let rel = parts.join("/");
         valid_rel_cgroup(&rel).then_some(rel)
     }
 
@@ -757,19 +759,19 @@ impl CgroupManager {
     /// None means the state is not confirmable (missing scope/events).
     pub fn scope_frozen(&self, rel_cgroup: &str) -> Option<bool> {
         self.cgroup_dir(rel_cgroup)?;
-        let components: Vec<Component<'_>> = Path::new(rel_cgroup).components().collect();
-        if components.is_empty() {
-            return None;
-        }
-        let mut current = PathBuf::new();
+        let mut current = self.root.clone();
         let mut confirmed_unfrozen = true;
-        for component in components {
+        let mut seen_component = false;
+        for component in Path::new(rel_cgroup).components() {
+            seen_component = true;
             let Component::Normal(part) = component else {
                 return None;
             };
             current.push(part);
-            let Ok(text) = fs::read_to_string(self.root.join(&current).join("cgroup.events"))
-            else {
+            current.push("cgroup.events");
+            let text = fs::read_to_string(&current);
+            current.pop();
+            let Ok(text) = text else {
                 confirmed_unfrozen = false;
                 continue;
             };
@@ -789,6 +791,9 @@ impl CgroupManager {
                 Some(false) => {}
                 None => confirmed_unfrozen = false,
             }
+        }
+        if !seen_component {
+            return None;
         }
         confirmed_unfrozen.then_some(false)
     }
@@ -1611,7 +1616,7 @@ impl CgroupManager {
         if devices.is_empty() {
             return Ok(0);
         }
-        let mut planned: Vec<IoLatencyPlan> = Vec::new();
+        let mut planned: Vec<IoLatencyPlan> = Vec::with_capacity(devices.len());
         let mut journal_dirty = false;
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
@@ -1619,15 +1624,19 @@ impl CgroupManager {
             })?;
             for device in devices {
                 let current = current_map.get(&device).copied().flatten();
-                let entry =
-                    scope
-                        .io_devices
-                        .entry(device.clone())
-                        .or_insert_with(|| SavedIoDevice {
+                if !scope.io_devices.contains_key(&device) {
+                    scope.io_devices.insert(
+                        device.clone(),
+                        SavedIoDevice {
                             latency_original: current,
                             max_original: max_map.get(&device).copied().unwrap_or_default(),
                             ..SavedIoDevice::default()
-                        });
+                        },
+                    );
+                }
+                let Some(entry) = scope.io_devices.get_mut(&device) else {
+                    continue;
+                };
                 if entry.latency_unsupported {
                     entry.latency_overlay[source.index()] = None;
                     continue;
@@ -1653,7 +1662,7 @@ impl CgroupManager {
         let planned_snapshot = planned.clone();
         if planned.iter().any(|(_, before, desired)| before != desired) {
             let mut overrides = JournalOverrides::default();
-            let mut previous_prevs = Vec::new();
+            let mut previous_prevs = Vec::with_capacity(planned.len());
             if let Some(scope) = self.saved.get_mut(dir) {
                 for (device, before, desired) in &planned {
                     if before != desired {
@@ -1676,8 +1685,8 @@ impl CgroupManager {
                 return Err(error);
             }
         }
-        let mut applied: Vec<IoLatencyApplied> = Vec::new();
-        let mut unchanged: Vec<(String, Option<u64>)> = Vec::new();
+        let mut applied: Vec<IoLatencyApplied> = Vec::with_capacity(planned.len());
+        let mut unchanged: Vec<(String, Option<u64>)> = Vec::with_capacity(planned.len());
         for (device, before, desired) in planned {
             if desired == before {
                 unchanged.push((device, before));
@@ -1709,15 +1718,16 @@ impl CgroupManager {
                         );
                     }
                 }
-                let mut reconcile = applied.clone();
-                reconcile.push((device.clone(), before, desired, desired));
+                let failed = (device.clone(), before, desired, desired);
                 if let Some(scope) = self.saved.get_mut(dir) {
                     for (planned_device, _, _) in &planned_snapshot {
                         if let Some(entry) = scope.io_devices.get_mut(planned_device) {
                             entry.latency_prev = None;
                         }
                     }
-                    for (done_device, done_before, _, done_actual) in &reconcile {
+                    for (done_device, done_before, _, done_actual) in
+                        applied.iter().chain(std::iter::once(&failed))
+                    {
                         let now = read_io_latency_map(dir)
                             .and_then(|map| map.get(done_device).copied().flatten());
                         if let Some(entry) = scope.io_devices.get_mut(done_device) {
@@ -1809,7 +1819,7 @@ impl CgroupManager {
         if devices.is_empty() {
             return Ok(0);
         }
-        let mut planned: Vec<IoMaxPlan> = Vec::new();
+        let mut planned: Vec<IoMaxPlan> = Vec::with_capacity(devices.len());
         let mut journal_dirty = false;
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
@@ -1817,15 +1827,19 @@ impl CgroupManager {
             })?;
             for device in devices {
                 let current = current_map.get(&device).copied().unwrap_or_default();
-                let entry =
-                    scope
-                        .io_devices
-                        .entry(device.clone())
-                        .or_insert_with(|| SavedIoDevice {
+                if !scope.io_devices.contains_key(&device) {
+                    scope.io_devices.insert(
+                        device.clone(),
+                        SavedIoDevice {
                             latency_original: latency_map.get(&device).copied().flatten(),
                             max_original: current,
                             ..SavedIoDevice::default()
-                        });
+                        },
+                    );
+                }
+                let Some(entry) = scope.io_devices.get_mut(&device) else {
+                    continue;
+                };
                 if entry.max_unsupported {
                     entry.max_overlay[source.index()] = None;
                     continue;
@@ -1849,7 +1863,7 @@ impl CgroupManager {
         let planned_snapshot = planned.clone();
         if planned.iter().any(|(_, before, desired)| before != desired) {
             let mut overrides = JournalOverrides::default();
-            let mut previous_prevs = Vec::new();
+            let mut previous_prevs = Vec::with_capacity(planned.len());
             if let Some(scope) = self.saved.get_mut(dir) {
                 for (device, before, desired) in &planned {
                     if before != desired {
@@ -1872,8 +1886,8 @@ impl CgroupManager {
                 return Err(error);
             }
         }
-        let mut applied: Vec<IoMaxApplied> = Vec::new();
-        let mut unchanged: Vec<(String, IoLimits)> = Vec::new();
+        let mut applied: Vec<IoMaxApplied> = Vec::with_capacity(planned.len());
+        let mut unchanged: Vec<(String, IoLimits)> = Vec::with_capacity(planned.len());
         for (device, before, desired) in planned {
             if desired == before {
                 unchanged.push((device, before));
@@ -1903,15 +1917,16 @@ impl CgroupManager {
                             fs::write(dir.join("io.max"), io_max_line(done_device, *done_before));
                     }
                 }
-                let mut reconcile = applied.clone();
-                reconcile.push((device.clone(), before, desired, desired));
+                let failed = (device.clone(), before, desired, desired);
                 if let Some(scope) = self.saved.get_mut(dir) {
                     for (planned_device, _, _) in &planned_snapshot {
                         if let Some(entry) = scope.io_devices.get_mut(planned_device) {
                             entry.max_prev = None;
                         }
                     }
-                    for (done_device, done_before, _, done_actual) in &reconcile {
+                    for (done_device, done_before, _, done_actual) in
+                        applied.iter().chain(std::iter::once(&failed))
+                    {
                         let now = read_io_max_map(dir)
                             .and_then(|map| map.get(done_device).copied())
                             .unwrap_or_default();
@@ -2074,7 +2089,7 @@ impl CgroupManager {
                     index,
                     name,
                     before: current,
-                    desired: desired.clone(),
+                    desired: desired.as_str(),
                 });
             }
         }
@@ -2092,10 +2107,10 @@ impl CgroupManager {
             return Ok(());
         }
         let mut overrides = JournalOverrides::default();
-        let mut previous_prevs = Vec::new();
+        let mut previous_prevs = Vec::with_capacity(planned.len());
         if let Some(scope) = self.saved.get_mut(dir) {
             for write in &planned {
-                overrides.fields[write.index] = Some(write.desired.clone());
+                overrides.fields[write.index] = Some(write.desired.to_owned());
                 previous_prevs.push((write.index, scope.journal_prev[write.index].clone()));
                 scope.journal_prev[write.index] = Some(write.before.clone());
             }
@@ -2113,7 +2128,7 @@ impl CgroupManager {
         for pos in 0..planned.len() {
             let write = &planned[pos];
             field_path.push(write.name);
-            let write_result = fs::write(&field_path, &write.desired);
+            let write_result = fs::write(&field_path, write.desired);
             if let Err(error) = write_result {
                 field_path.pop();
                 for &(done_pos, ref actual) in applied.iter().rev() {
@@ -2127,12 +2142,11 @@ impl CgroupManager {
                     }
                 }
                 if let Some(scope) = self.saved.get_mut(dir) {
-                    let reconcile: Vec<(usize, &str)> = applied
+                    for (done_pos, actual) in applied
                         .iter()
                         .map(|(done_pos, actual)| (*done_pos, actual.as_str()))
-                        .chain([(pos, write.desired.as_str())])
-                        .collect();
-                    for (done_pos, actual) in reconcile {
+                        .chain([(pos, write.desired)])
+                    {
                         let done = &planned[done_pos];
                         let now = read_trim(dir, done.name);
                         scope.journal_prev[done.index] = None;
@@ -2163,7 +2177,7 @@ impl CgroupManager {
             let actual = read_trim_path(&field_path)
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| write.desired.clone());
+                .unwrap_or_else(|| write.desired.to_owned());
             field_path.pop();
             applied.push((pos, actual));
         }

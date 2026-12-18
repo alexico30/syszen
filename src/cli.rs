@@ -8,7 +8,7 @@ use crate::metrics::{
     collect_metrics, has_mount_opt, iocost_enabled, memory_low_cap, read_cpu_totals, PsiStats,
     SystemMetrics,
 };
-use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
+use crate::procfs::{collect_procs_light, enrich_proc_with_scratch, ProcEntry, ProcfsScratch};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
 use crate::render;
@@ -115,8 +115,9 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     let m1 = collect_metrics();
     let mut p1 = collect_procs_light(Some(uid));
     p1.sort_by_key(|p| Reverse(p.rss_kb));
+    let mut scratch = ProcfsScratch::default();
     for p in p1.iter_mut().take(25) {
-        enrich_proc(p);
+        enrich_proc_with_scratch(p, &mut scratch);
     }
     std::thread::sleep(Duration::from_millis(250));
     let cpu2 = read_cpu_totals();
@@ -134,7 +135,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     let prev = prev_map(&p1);
     procs.sort_by_key(|p| Reverse(p.rss_kb));
     for p in procs.iter_mut().take(15) {
-        enrich_proc(p);
+        enrich_proc_with_scratch(p, &mut scratch);
     }
     let nvme_busy: Vec<(String, f64)> = m
         .nvmes
@@ -465,6 +466,7 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
     let mut psi_hist: Vec<f64> = Vec::with_capacity(32);
     let mut stall_hist: Vec<f64> = Vec::with_capacity(32);
     let style = render::UiStyle::detect();
+    let mut scratch = ProcfsScratch::default();
     loop {
         let m = collect_metrics();
         let mut procs = collect_procs_light(Some(uid));
@@ -472,7 +474,7 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
         let dt = (now_ms.saturating_sub(prev_ms) as f64 / 1000.0).max(0.001);
         procs.sort_by_key(|p| Reverse(p.rss_kb));
         for p in procs.iter_mut().take(30) {
-            enrich_proc(p);
+            enrich_proc_with_scratch(p, &mut scratch);
         }
         let mut rows: Vec<(usize, f64, f64, f64)> = procs
             .iter()
