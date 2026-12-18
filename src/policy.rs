@@ -8,7 +8,9 @@ use crate::clean::{
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
-use crate::procfs::{list_tids, read_proc_exe, read_proc_pss, ProcEntry};
+use crate::procfs::{
+    list_tids_into, read_proc_exe_into, read_proc_pss_into, ProcEntry, ProcfsScratch,
+};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
 use crate::proto::{
     HelperCmd, HelperRequest, HelperResponse, HELPER_MAX_MADV_BYTES, HELPER_SOCKET_PATH,
@@ -430,6 +432,7 @@ pub struct PolicyEngine {
     enrich_cache: HashMap<(i32, u64), CachedEnrichment>,
     current_proc_keys: HashSet<(i32, u64)>,
     heavy_proc_indices: Vec<usize>,
+    procfs_scratch: ProcfsScratch,
     shutdown_done: bool,
 }
 
@@ -550,6 +553,7 @@ impl PolicyEngine {
             enrich_cache: HashMap::new(),
             current_proc_keys: HashSet::new(),
             heavy_proc_indices: Vec::new(),
+            procfs_scratch: ProcfsScratch::default(),
             shutdown_done: false,
         }
     }
@@ -1785,7 +1789,7 @@ impl PolicyEngine {
             return;
         }
         // Pick heaviest idle Background scope cleanly
-        let mut bg_load: HashMap<&str, u64> = HashMap::new();
+        let mut bg_load: HashMap<&str, u64> = HashMap::with_capacity(procs.len().min(64));
         for (p, role) in procs.iter().zip(roles) {
             if !p.cgroup.is_empty() && *role == Role::Background {
                 *bg_load.entry(p.cgroup.as_str()).or_default() += p.rss_kb;
@@ -1991,11 +1995,16 @@ impl PolicyEngine {
         }
     }
 
-    fn refresh_pss_cache(&mut self, proc_entry: &mut ProcEntry, now_ms: u64) {
+    fn refresh_pss_cache(
+        &mut self,
+        proc_entry: &mut ProcEntry,
+        now_ms: u64,
+        scratch: &mut ProcfsScratch,
+    ) {
         // Cache failed attempts as well. A dying process or a kernel
         // without smaps_rollup must not turn the bounded refresh back into
         // an unbounded retry on every tick; the TTL is also the backoff.
-        read_proc_pss(proc_entry);
+        read_proc_pss_into(proc_entry, scratch);
         proc_entry.enriched = true;
         let key = (proc_entry.pid, proc_entry.starttime);
         if let Some(cached) = self.enrich_cache.get_mut(&key) {
@@ -2049,7 +2058,8 @@ impl PolicyEngine {
                 .map(|(idx, _)| idx),
         );
         heavy.sort_by(|a, b| procs[*b].rss_kb.cmp(&procs[*a].rss_kb));
-        let mut stale = Vec::new();
+        let mut stale = Vec::with_capacity(heavy.len().min(25));
+        let mut scratch = std::mem::take(&mut self.procfs_scratch);
         for &idx in heavy.iter().take(25) {
             // Classification comes first and uses a fresh executable.
             // Only if readlink fails do we fall back to the cached path:
@@ -2059,9 +2069,9 @@ impl PolicyEngine {
             // candidates consume PSS in memory actions, so a game or
             // desktop shell no longer pays for a smaps_rollup walk.
             let key = (procs[idx].pid, procs[idx].starttime);
-            if !read_proc_exe(&mut procs[idx]) && procs[idx].exe.is_empty() {
+            if !read_proc_exe_into(&mut procs[idx], &mut scratch) && procs[idx].exe.is_empty() {
                 if let Some(cached) = self.enrich_cache.get(&key) {
-                    procs[idx].exe = cached.exe.clone();
+                    procs[idx].exe.clone_from(&cached.exe);
                 }
             }
             if self.role_for(&procs[idx]) != Role::Background {
@@ -2109,11 +2119,11 @@ impl PolicyEngine {
                 // to recurring refreshes of known processes, not to the
                 // data a new Background candidate needs for its first
                 // correct dose.
-                self.refresh_pss_cache(&mut procs[idx], now_ms);
+                self.refresh_pss_cache(&mut procs[idx], now_ms, &mut scratch);
             }
         }
         for idx in select_pss_refreshes(stale, refresh_budget) {
-            self.refresh_pss_cache(&mut procs[idx], now_ms);
+            self.refresh_pss_cache(&mut procs[idx], now_ms, &mut scratch);
         }
         for proc_entry in procs {
             if proc_entry.pss_kb == 0 {
@@ -2122,6 +2132,7 @@ impl PolicyEngine {
         }
         heavy.clear();
         self.heavy_proc_indices = heavy;
+        self.procfs_scratch = scratch;
     }
 
     fn update_proc_states(&mut self, now_ms: u64, procs: &[ProcEntry]) {
@@ -2318,7 +2329,8 @@ impl PolicyEngine {
                 }
             }
         }
-        let mut by_cgroup: HashMap<&str, (Role, bool, bool)> = HashMap::new();
+        let mut by_cgroup: HashMap<&str, (Role, bool, bool)> =
+            HashMap::with_capacity(procs.len().min(128));
         for (proc_entry, role) in procs.iter().zip(roles) {
             if proc_entry.cgroup.is_empty() {
                 continue;
@@ -2347,9 +2359,11 @@ impl PolicyEngine {
                     now_ms.saturating_sub(*applied_ms) >= IOPRIO_REFRESH_MS
                 });
                 if due {
-                    for tid in list_tids(proc_entry.pid) {
+                    let mut scratch = std::mem::take(&mut self.procfs_scratch);
+                    for &tid in list_tids_into(proc_entry.pid, &mut scratch) {
                         let _ = ioprio_set_tid(tid, true);
                     }
+                    self.procfs_scratch = scratch;
                     self.ioprio_applied_ms.insert(key, now_ms);
                 }
             }
@@ -2410,7 +2424,7 @@ impl PolicyEngine {
         let gaming_active = self.mode == Mode::Gaming;
         let allow_freeze = self.cfg.enable_cgroup_freeze && gaming_active;
         let mut active: Vec<(String, Role)> = Vec::with_capacity(by_cgroup.len());
-        let mut deferrable_scopes = HashSet::new();
+        let mut deferrable_scopes = HashSet::with_capacity(by_cgroup.len().min(64));
         for (cgroup, (role, all_deferrable, has_background)) in by_cgroup {
             let game_low = if role == Role::Game {
                 let key = normalize_app_key(cgroup);
@@ -2690,7 +2704,7 @@ impl PolicyEngine {
                 now_ms.saturating_sub(refreshed_ms) >= IO_DEVICES_REFRESH_MS
             })
         {
-            let mut devices = Vec::new();
+            let mut devices = Vec::with_capacity(self.active_roles.len().min(64));
             for (cgroup, _) in &self.active_roles {
                 devices.extend(self.cgroup_mgr.io_devices(cgroup));
             }
@@ -2705,7 +2719,8 @@ impl PolicyEngine {
             .retain(|cgroup| self.active_roles.iter().any(|(active, _)| active == cgroup));
         let devices_hash = io_devices_hash(&self.io_devices);
 
-        let mut changed: Vec<(String, Role, bool, u8, bool, IoGovernorApplied)> = Vec::new();
+        let mut changed: Vec<(String, Role, bool, u8, bool, IoGovernorApplied)> =
+            Vec::with_capacity(self.active_roles.len().min(64));
         for (cgroup, role) in &self.active_roles {
             let deferrable = self.deferrable_scopes.contains(cgroup);
             let tier = if deferrable { self.io_governor_tier } else { 0 };
@@ -2881,29 +2896,27 @@ impl PolicyEngine {
         fg_scopes: &HashSet<&str>,
         fg_app_key: &str,
     ) -> HashMap<String, ScopeDelta> {
-        let eligible: Vec<String> = self
-            .active_roles
-            .iter()
-            .filter(|(cgroup, role)| {
-                *role == Role::Background
-                    && !fg_scopes.contains(cgroup.as_str())
-                    && normalize_app_key(cgroup) != fg_app_key
-            })
-            .map(|(cgroup, _)| cgroup.clone())
-            .collect();
-        let mut deltas = HashMap::with_capacity(eligible.len());
-        for cgroup in eligible {
-            match self.cgroup_mgr.read_scope_counters(&cgroup) {
+        let active_roles = std::mem::take(&mut self.active_roles);
+        let mut deltas = HashMap::with_capacity(active_roles.len().min(64));
+        for (cgroup, role) in &active_roles {
+            if *role != Role::Background
+                || fg_scopes.contains(cgroup.as_str())
+                || normalize_app_key(cgroup) == fg_app_key
+            {
+                continue;
+            }
+            match self.cgroup_mgr.read_scope_counters(cgroup) {
                 Some(counters) => {
-                    if let Some(delta) = self.update_scope_counter(&cgroup, now_ms, counters) {
-                        deltas.insert(cgroup, delta);
+                    if let Some(delta) = self.update_scope_counter(cgroup, now_ms, counters) {
+                        deltas.insert(cgroup.clone(), delta);
                     }
                 }
                 None => {
-                    self.scope_counters.remove(&cgroup);
+                    self.scope_counters.remove(cgroup.as_str());
                 }
             }
         }
+        self.active_roles = active_roles;
         deltas
     }
 
@@ -2924,7 +2937,8 @@ impl PolicyEngine {
                 || backoff.next_ms > now_ms
                 || now_ms.saturating_sub(backoff.last_ms) < 1_800_000
         });
-        let mut due: Vec<(String, bool)> = Vec::new();
+        let mut due: Vec<(String, bool)> =
+            Vec::with_capacity(self.stutter_clamp_expiry.len().min(64));
         for (cgroup, fields) in &self.stutter_clamp_expiry {
             for (index, expiry) in fields.iter().enumerate() {
                 if expiry.is_some_and(|expiry| expiry.deadline_ms <= now_ms) {
@@ -3016,7 +3030,7 @@ impl PolicyEngine {
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.resident_pss_kb));
         let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
-        let mut reclaimed: HashSet<&str> = HashSet::new();
+        let mut reclaimed: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
         for candidate in candidates {
             if budget == 0 {
                 break;
@@ -3054,7 +3068,7 @@ impl PolicyEngine {
         candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
         let per_proc = self.scaled_batch_bytes(self.cfg.effective_madv_batch_mb());
         let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
-        let mut reclaimed: HashSet<&str> = HashSet::new();
+        let mut reclaimed: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
         for candidate in candidates {
             if budget == 0 {
                 break;
@@ -3151,38 +3165,39 @@ impl PolicyEngine {
         }
         let now_ms = self.current_now_ms;
         self.unclamp_good_since_ms = None;
-        let background_scopes: HashSet<&str> = self
-            .active_roles
-            .iter()
-            .filter(|(_, role)| *role == Role::Background)
-            .map(|(cgroup, _)| cgroup.as_str())
-            .collect();
-        let retained: HashSet<&str> = candidates
-            .iter()
-            .filter(|candidate| {
-                candidate.role == Role::Background
-                    && background_scopes.contains(candidate.cgroup)
-                    && is_bloated_background(candidate.comm)
-            })
-            .map(|candidate| candidate.cgroup)
-            .collect();
-        let stale: Vec<String> = self
-            .clamped_cgroups
-            .iter()
-            .filter(|cgroup| !retained.contains(cgroup.as_str()))
-            .cloned()
-            .collect();
-        for cgroup in stale {
-            if self
+        let mut background_scopes: HashSet<&str> =
+            HashSet::with_capacity(self.active_roles.len().min(64));
+        background_scopes.extend(
+            self.active_roles
+                .iter()
+                .filter(|(_, role)| *role == Role::Background)
+                .map(|(cgroup, _)| cgroup.as_str()),
+        );
+        let mut retained: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
+        retained.extend(
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.role == Role::Background
+                        && background_scopes.contains(candidate.cgroup)
+                        && is_bloated_background(candidate.comm)
+                })
+                .map(|candidate| candidate.cgroup),
+        );
+        for cgroup in std::mem::take(&mut self.clamped_cgroups) {
+            if retained.contains(cgroup.as_str()) {
+                self.clamped_cgroups.insert(cgroup);
+            } else if self
                 .cgroup_mgr
                 .set_memory_high(&cgroup, ClampSource::DynamicMemory, None)
                 .is_ok()
             {
-                self.clamped_cgroups.remove(&cgroup);
                 self.clamp_levels.remove(&cgroup);
+            } else {
+                self.clamped_cgroups.insert(cgroup);
             }
         }
-        let mut by_cgroup: HashMap<&str, u64> = HashMap::new();
+        let mut by_cgroup: HashMap<&str, u64> = HashMap::with_capacity(candidates.len().min(64));
         for candidate in candidates {
             if candidate.role == Role::Background
                 && !candidate.cgroup.is_empty()
@@ -3227,18 +3242,17 @@ impl PolicyEngine {
         if self.cfg.dry_run {
             return self.clamped_cgroups.is_empty();
         }
-        let clamped: Vec<String> = self.clamped_cgroups.iter().cloned().collect();
         let mut all_cleared = true;
-        for cgroup in clamped {
+        for cgroup in std::mem::take(&mut self.clamped_cgroups) {
             if self
                 .cgroup_mgr
                 .set_memory_high(&cgroup, ClampSource::DynamicMemory, None)
                 .is_ok()
             {
-                self.clamped_cgroups.remove(&cgroup);
                 self.clamp_levels.remove(&cgroup);
             } else {
                 all_cleared = false;
+                self.clamped_cgroups.insert(cgroup);
             }
         }
         all_cleared
@@ -3313,7 +3327,7 @@ impl PolicyEngine {
         }
         self.last_profile_sample_ms = Some(now_ms);
         let now_unix = now_unix_secs();
-        let mut by_key: HashMap<String, u64> = HashMap::new();
+        let mut by_key: HashMap<String, u64> = HashMap::with_capacity(procs.len().min(128));
         for p in procs {
             if p.rss_kb < 32 * 1024 {
                 continue;
@@ -3435,13 +3449,15 @@ impl PolicyEngine {
                 _ => 100,
             };
             if self.thermal_horizon_tier > 0 {
-                for (cg, role) in self.active_roles.clone() {
-                    if role == Role::Background {
+                let active_roles = std::mem::take(&mut self.active_roles);
+                for (cg, role) in &active_roles {
+                    if *role == Role::Background {
                         let _ =
                             self.cgroup_mgr
-                                .set_cpu_weight(&cg, ClampSource::Thermal, Some(cap_w));
+                                .set_cpu_weight(cg, ClampSource::Thermal, Some(cap_w));
                     }
                 }
+                self.active_roles = active_roles;
             } else {
                 self.cgroup_mgr.clear_source(ClampSource::Thermal);
             }

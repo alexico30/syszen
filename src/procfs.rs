@@ -1,5 +1,6 @@
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write as IoWrite};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,37 @@ impl ProcEntry {
         ProcKey {
             pid: self.pid,
             starttime: self.starttime,
+        }
+    }
+}
+
+/// Reusable buffers for periodic /proc reads. Keeping these in the policy
+/// engine avoids allocating a path string and a file-content buffer for
+/// every executable/PSS refresh and every indexer TID scan.
+#[derive(Debug)]
+pub struct ProcfsScratch {
+    path: String,
+    bytes: Vec<u8>,
+    tids: Vec<i32>,
+}
+
+impl Default for ProcfsScratch {
+    fn default() -> Self {
+        Self {
+            path: String::with_capacity(64),
+            bytes: Vec::with_capacity(4096),
+            tids: Vec::with_capacity(64),
+        }
+    }
+}
+
+impl ProcfsScratch {
+    fn set_proc_path(&mut self, pid: i32, suffix: &str) {
+        self.path.clear();
+        let _ = write!(self.path, "/proc/{pid}");
+        if !suffix.is_empty() {
+            self.path.push('/');
+            self.path.push_str(suffix);
         }
     }
 }
@@ -113,8 +145,36 @@ fn read_small_file(path: &Path, buf: &mut Vec<u8>) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut limited = f.by_ref().take(8192);
+    let mut limited = Read::by_ref(&mut f).take(8192);
     limited.read_to_end(buf).is_ok()
+}
+
+fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    f.read_to_end(buf).is_ok()
+}
+
+/// Build a short /proc path on the stack for one-off identity checks.
+/// All callers use fixed short suffixes, so 48 bytes is ample.
+fn with_proc_path<R>(pid: i32, suffix: &str, f: impl for<'a> FnOnce(&'a Path) -> R) -> R {
+    let mut buf = [0u8; 48];
+    let len = {
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        if suffix.is_empty() {
+            let _ = write!(cursor, "/proc/{pid}");
+        } else {
+            let _ = write!(cursor, "/proc/{pid}/{suffix}");
+        }
+        cursor.position() as usize
+    };
+    debug_assert!(len < buf.len());
+    match std::str::from_utf8(&buf[..len]) {
+        Ok(path) => f(Path::new(path)),
+        Err(_) => f(Path::new("/proc")),
+    }
 }
 
 fn extract_cgroup_from_bytes_into(buf: &[u8], out: &mut String) {
@@ -156,12 +216,14 @@ fn extract_cmdline_from_bytes_into(buf: &[u8], out: &mut String) {
 }
 
 pub fn read_pid_starttime(pid: i32) -> Option<u64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let text = with_proc_path(pid, "stat", |path| fs::read_to_string(path)).ok()?;
     parse_proc_stat(&text).map(|v| v.6)
 }
 
 pub fn read_pid_uid(pid: i32) -> Option<u32> {
-    fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid())
+    with_proc_path(pid, "", |path| fs::metadata(path))
+        .ok()
+        .map(|m| m.uid())
 }
 
 pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
@@ -281,7 +343,7 @@ pub fn collect_procs_light_into(filter_uid: Option<u32>, out: &mut Vec<ProcEntry
 }
 
 pub fn read_proc_cgroup(pid: i32) -> Option<String> {
-    let raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let raw = with_proc_path(pid, "cgroup", |path| fs::read_to_string(path)).ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
             return Some(rest.trim().to_string());
@@ -291,7 +353,7 @@ pub fn read_proc_cgroup(pid: i32) -> Option<String> {
 }
 
 pub fn read_proc_cmdline(pid: i32) -> Option<String> {
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let bytes = with_proc_path(pid, "cmdline", |path| fs::read(path)).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -330,74 +392,113 @@ fn apply_smaps_rollup(p: &mut ProcEntry, text: &str) -> bool {
 /// Refresh only the executable path. This is cheap enough for the policy
 /// hot path and keeps whitelist/game classification current across execve,
 /// which preserves both the PID and its starttime.
-pub fn read_proc_exe(p: &mut ProcEntry) -> bool {
-    match fs::read_link(format!("/proc/{}/exe", p.pid)) {
+pub fn read_proc_exe_into(p: &mut ProcEntry, scratch: &mut ProcfsScratch) -> bool {
+    scratch.set_proc_path(p.pid, "exe");
+    match fs::read_link(Path::new(&scratch.path)) {
         Ok(exe) => {
-            p.exe = exe.to_string_lossy().to_string();
+            p.exe.clear();
+            match exe.to_str() {
+                Some(path) => p.exe.push_str(path),
+                None => p.exe.push_str(&exe.to_string_lossy()),
+            }
             true
         }
         Err(_) => false,
     }
 }
 
+pub fn read_proc_exe(p: &mut ProcEntry) -> bool {
+    read_proc_exe_into(p, &mut ProcfsScratch::default())
+}
+
 /// Refresh only PSS attribution from smaps_rollup. Reading that file walks
 /// the target's page tables, so callers on a periodic path should bound how
 /// many processes they refresh at once.
-pub fn read_proc_pss(p: &mut ProcEntry) -> bool {
-    fs::read_to_string(format!("/proc/{}/smaps_rollup", p.pid))
-        .is_ok_and(|smaps| apply_smaps_rollup(p, &smaps))
+pub fn read_proc_pss_into(p: &mut ProcEntry, scratch: &mut ProcfsScratch) -> bool {
+    scratch.set_proc_path(p.pid, "smaps_rollup");
+    if !read_file_into(Path::new(&scratch.path), &mut scratch.bytes) {
+        return false;
+    }
+    match std::str::from_utf8(&scratch.bytes) {
+        Ok(smaps) => apply_smaps_rollup(p, smaps),
+        Err(_) => false,
+    }
 }
 
-pub fn enrich_proc(p: &mut ProcEntry) {
+pub fn read_proc_pss(p: &mut ProcEntry) -> bool {
+    read_proc_pss_into(p, &mut ProcfsScratch::default())
+}
+
+pub fn enrich_proc_with_scratch(p: &mut ProcEntry, scratch: &mut ProcfsScratch) {
     if p.enriched {
         return;
     }
-    read_proc_exe(p);
-    read_proc_pss(p);
-    let base = Path::new("/proc").join(p.pid.to_string());
-    if let Ok(io_raw) = fs::read_to_string(base.join("io")) {
-        for line in io_raw.lines() {
-            let Some((k, v)) = line.split_once(':') else {
-                continue;
-            };
-            let val = v.trim().parse::<u64>().unwrap_or(0);
-            match k.trim() {
-                "read_bytes" => p.read_bytes = val,
-                "write_bytes" => p.write_bytes = val,
-                _ => {}
-            }
-        }
-    }
-    if let Ok(status_raw) = fs::read_to_string(base.join("status")) {
-        let mut ctxt = 0u64;
-        for line in status_raw.lines() {
-            if let Some((_, v)) = line.split_once(':') {
-                if line.starts_with("voluntary_ctxt_switches:")
-                    || line.starts_with("nonvoluntary_ctxt_switches:")
-                {
-                    ctxt += v.trim().parse::<u64>().unwrap_or(0);
+    read_proc_exe_into(p, scratch);
+    read_proc_pss_into(p, scratch);
+    scratch.set_proc_path(p.pid, "io");
+    if read_file_into(Path::new(&scratch.path), &mut scratch.bytes) {
+        if let Ok(io_raw) = std::str::from_utf8(&scratch.bytes) {
+            for line in io_raw.lines() {
+                let Some((k, v)) = line.split_once(':') else {
+                    continue;
+                };
+                let val = v.trim().parse::<u64>().unwrap_or(0);
+                match k.trim() {
+                    "read_bytes" => p.read_bytes = val,
+                    "write_bytes" => p.write_bytes = val,
+                    _ => {}
                 }
             }
         }
-        p.ctxt_switches = ctxt;
     }
-    if let Ok(oom) = fs::read_to_string(base.join("oom_score_adj")) {
-        p.oom_score_adj = oom.trim().parse::<i32>().unwrap_or(0);
+    scratch.set_proc_path(p.pid, "status");
+    if read_file_into(Path::new(&scratch.path), &mut scratch.bytes) {
+        if let Ok(status_raw) = std::str::from_utf8(&scratch.bytes) {
+            let mut ctxt = 0u64;
+            for line in status_raw.lines() {
+                if let Some((_, v)) = line.split_once(':') {
+                    if line.starts_with("voluntary_ctxt_switches:")
+                        || line.starts_with("nonvoluntary_ctxt_switches:")
+                    {
+                        ctxt += v.trim().parse::<u64>().unwrap_or(0);
+                    }
+                }
+            }
+            p.ctxt_switches = ctxt;
+        }
+    }
+    scratch.set_proc_path(p.pid, "oom_score_adj");
+    if read_file_into(Path::new(&scratch.path), &mut scratch.bytes) {
+        if let Ok(oom) = std::str::from_utf8(&scratch.bytes) {
+            p.oom_score_adj = oom.trim().parse::<i32>().unwrap_or(0);
+        }
     }
     p.enriched = true;
 }
 
-pub fn list_tids(pid: i32) -> Vec<i32> {
-    let mut tids = Vec::new();
-    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return tids;
+pub fn enrich_proc(p: &mut ProcEntry) {
+    enrich_proc_with_scratch(p, &mut ProcfsScratch::default())
+}
+
+pub fn list_tids_into(pid: i32, scratch: &mut ProcfsScratch) -> &[i32] {
+    scratch.tids.clear();
+    scratch.set_proc_path(pid, "task");
+    let Ok(rd) = fs::read_dir(Path::new(&scratch.path)) else {
+        return &scratch.tids;
     };
     for entry in rd.flatten() {
-        if let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() {
-            tids.push(tid);
+        let name = entry.file_name();
+        if let Some(tid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) {
+            scratch.tids.push(tid);
         }
     }
-    tids
+    &scratch.tids
+}
+
+pub fn list_tids(pid: i32) -> Vec<i32> {
+    let mut scratch = ProcfsScratch::default();
+    list_tids_into(pid, &mut scratch);
+    scratch.tids
 }
 
 #[cfg(test)]
@@ -429,5 +530,16 @@ mod tests {
         assert_eq!(proc_entry.pss_file_kb, 550);
         assert_eq!(proc_entry.pss_shmem_kb, 50);
         assert_eq!(proc_entry.swap_pss_kb, 20);
+    }
+
+    #[test]
+    fn scratch_reuses_proc_path_buffer() {
+        let mut scratch = ProcfsScratch::default();
+        scratch.set_proc_path(1234, "smaps_rollup");
+        assert_eq!(scratch.path, "/proc/1234/smaps_rollup");
+        let capacity = scratch.path.capacity();
+        scratch.set_proc_path(42, "exe");
+        assert_eq!(scratch.path, "/proc/42/exe");
+        assert_eq!(scratch.path.capacity(), capacity);
     }
 }

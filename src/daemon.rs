@@ -1,7 +1,10 @@
 use crate::config::{env_dir, Config};
-use crate::metrics::{collect_metrics_with_scratch, SystemMetrics};
+use crate::metrics::{collect_metrics_into, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
-use crate::procfs::{collect_procs_light, collect_procs_light_into, enrich_proc, ProcEntry};
+use crate::procfs::{
+    collect_procs_light, collect_procs_light_into, enrich_proc_with_scratch, ProcEntry,
+    ProcfsScratch,
+};
 use crate::state::state_path;
 use crate::sys::{
     acquire_flock, clock_ticks_per_second, current_uid, disk_free_bytes, now_monotonic_ms,
@@ -91,11 +94,12 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
         gpu_vram_mb,
         gpu_edge
     );
+    let mut scratch = ProcfsScratch::default();
     for (i, p) in procs.iter_mut().take(5).enumerate() {
         // Policy enrichment covers exe/PSS only; incident records still
         // need the full io/status/oom enrichment.
         p.enriched = false;
-        enrich_proc(p);
+        enrich_proc_with_scratch(p, &mut scratch);
         if i > 0 {
             line.push(',');
         }
@@ -283,6 +287,7 @@ struct DaemonTelemetry {
     last_telemetry_check_ms: u64,
     last_telemetry_hash: u64,
     metrics_scratch: String,
+    metrics: SystemMetrics,
     procs: Vec<ProcEntry>,
 }
 
@@ -495,7 +500,8 @@ fn tick_once(
     if scratch.capacity() < 8192 {
         scratch.reserve(8192 - scratch.len());
     }
-    let m = collect_metrics_with_scratch(&mut scratch);
+    let mut m = std::mem::take(&mut telemetry.metrics);
+    collect_metrics_into(&mut scratch, &mut m);
     telemetry.metrics_scratch = scratch;
     let mut procs = std::mem::take(&mut telemetry.procs);
     collect_procs_light_into(Some(current_uid()), &mut procs);
@@ -691,6 +697,7 @@ fn tick_once(
         notify_issues(&issues, mode, enable_notify, notify_last, children);
     }
     telemetry.procs = procs;
+    telemetry.metrics = m;
     mode
 }
 
