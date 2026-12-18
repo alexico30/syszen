@@ -189,6 +189,7 @@ pub struct CgroupManager {
     journal: Option<JournalConfig>,
     journal_cache: HashMap<PathBuf, Vec<u8>>,
     io_weight_effective: bool,
+    cpu_controls_effective: bool,
 }
 
 pub fn default_journal_dir() -> PathBuf {
@@ -232,6 +233,7 @@ impl CgroupManager {
             // Policy overwrites this from detected metrics before any
             // role, governor or stutter write on every tick.
             io_weight_effective: true,
+            cpu_controls_effective: true,
         }
     }
 
@@ -539,6 +541,7 @@ impl CgroupManager {
             self.total_ram
         };
         let io_weight_effective = self.io_weight_effective;
+        let cpu_controls_effective = self.cpu_controls_effective;
         let saved = self.ensure_saved(&dir);
         let reserve = (2 * 1024 * 1024 * 1024u64).min(total / 3);
         let max_low_budget = total.saturating_sub(reserve);
@@ -659,6 +662,21 @@ impl CgroupManager {
                 }
             }
         }
+        if !cpu_controls_effective {
+            // sched_ext may ignore proportional CPU controls (measured with
+            // lavd: weight/idle/uclamp did not change the CPU share). Keep
+            // the pre-syszen values instead of recording a fictitious dose;
+            // cpuset/freeze remain the effective CPU mechanisms.
+            for (name, desired) in &mut writes {
+                *desired = match *name {
+                    "cpu.weight" => saved_or(&saved.cpu_weight, "100"),
+                    "cpu.idle" => saved_or(&saved.cpu_idle, "0"),
+                    "cpu.uclamp.min" => saved_or(&saved.cpu_uclamp_min, "0.00"),
+                    "cpu.uclamp.max" => saved_or(&saved.cpu_uclamp_max, "max"),
+                    _ => continue,
+                };
+            }
+        }
         let mut base_updates = Vec::with_capacity(writes.len());
         if let Some(scope) = self.saved.get(&dir) {
             for (name, desired) in &mut writes {
@@ -715,12 +733,25 @@ impl CgroupManager {
         }
     }
 
+    pub fn set_cpu_controls_effective(&mut self, effective: bool) {
+        self.cpu_controls_effective = effective;
+    }
+
+    pub fn cpu_controls_effective(&self) -> bool {
+        self.cpu_controls_effective
+    }
+
     pub fn set_cpu_weight(
         &mut self,
         rel_cgroup: &str,
         source: ClampSource,
         weight: Option<u32>,
     ) -> io::Result<()> {
+        let weight = if self.cpu_controls_effective {
+            weight
+        } else {
+            None
+        };
         self.set_weight_file(rel_cgroup, "cpu.weight", source, weight, |s| &s.cpu_weight)
     }
 
@@ -827,6 +858,11 @@ impl CgroupManager {
         source: ClampSource,
         idle: Option<bool>,
     ) -> io::Result<()> {
+        let idle = if self.cpu_controls_effective {
+            idle
+        } else {
+            None
+        };
         self.set_bool_field(rel_cgroup, "cpu.idle", source, idle)
     }
 
@@ -1357,15 +1393,46 @@ impl CgroupManager {
             .is_some_and(|scope| scope.overlay[if cpu { 0 } else { 1 }][source.index()].is_some())
     }
 
-    /// Scopes where a CPU/IO weight overlay from `source` is still tracked
-    /// after a blanket clear, as `[cpu_remaining, io_remaining]`.
-    pub fn source_weight_overlay_scopes(&self, source: ClampSource) -> Vec<(String, [bool; 2])> {
+    /// Whether `source` still owns a nested-keyed IO overlay
+    /// (`io.max` or `io.latency`) on this scope.
+    pub fn has_source_io_overlay(&self, rel_cgroup: &str, source: ClampSource) -> bool {
+        let Some(dir) = self.cgroup_dir(rel_cgroup) else {
+            return false;
+        };
+        self.saved.get(&dir).is_some_and(|scope| {
+            scope.io_devices.values().any(|device| {
+                device.latency_overlay[source.index()].is_some()
+                    || device.max_overlay[source.index()].is_some()
+            })
+        })
+    }
+
+    /// Clear only one owner's nested-keyed IO overlays on one scope.
+    /// Field overlays of the same owner (for example a CPU clamp) stay.
+    pub fn clear_io_source_scope(
+        &mut self,
+        rel_cgroup: &str,
+        source: ClampSource,
+    ) -> io::Result<()> {
+        let dir = self.dir_or_err(rel_cgroup)?;
+        self.clear_io_source_dir(&dir, source).map(|_| ())
+    }
+
+    /// Scopes where a CPU or IO overlay from `source` is still tracked
+    /// after a blanket clear, as `[cpu_remaining, io_remaining]`. The IO
+    /// side covers `io.weight` and the nested `io.max`/`io.latency`
+    /// fallback alike, so a failed fallback clear keeps its retry.
+    pub fn source_overlay_scopes(&self, source: ClampSource) -> Vec<(String, [bool; 2])> {
         self.saved
             .iter()
             .filter_map(|(dir, scope)| {
                 let remaining = [
                     scope.overlay[0][source.index()].is_some(),
-                    scope.overlay[1][source.index()].is_some(),
+                    scope.overlay[1][source.index()].is_some()
+                        || scope.io_devices.values().any(|device| {
+                            device.latency_overlay[source.index()].is_some()
+                                || device.max_overlay[source.index()].is_some()
+                        }),
                 ];
                 if !remaining[0] && !remaining[1] {
                     return None;
@@ -1637,7 +1704,7 @@ impl CgroupManager {
                 let Some(entry) = scope.io_devices.get_mut(&device) else {
                     continue;
                 };
-                if entry.latency_unsupported {
+                if entry.latency_unsupported && candidate.is_some() {
                     entry.latency_overlay[source.index()] = None;
                     continue;
                 }
@@ -1694,7 +1761,7 @@ impl CgroupManager {
             }
             let line = format!("{} target={}\n", device, desired.unwrap_or(0));
             if let Err(error) = fs::write(dir.join("io.latency"), line) {
-                if io_unsupported_error(&error) {
+                if candidate.is_some() && io_unsupported_error(&error) {
                     if let Some(entry) = self
                         .saved
                         .get_mut(dir)
@@ -1786,6 +1853,7 @@ impl CgroupManager {
                     entry.latency_written = Some(actual);
                     entry.latency_prev = None;
                     entry.latency_foreign = false;
+                    entry.latency_unsupported = false;
                 }
             }
         }
@@ -1840,7 +1908,7 @@ impl CgroupManager {
                 let Some(entry) = scope.io_devices.get_mut(&device) else {
                     continue;
                 };
-                if entry.max_unsupported {
+                if entry.max_unsupported && candidate.is_some() {
                     entry.max_overlay[source.index()] = None;
                     continue;
                 }
@@ -1894,7 +1962,7 @@ impl CgroupManager {
                 continue;
             }
             if let Err(error) = fs::write(dir.join("io.max"), io_max_line(&device, desired)) {
-                if io_unsupported_error(&error) {
+                if candidate.is_some() && io_unsupported_error(&error) {
                     if let Some(entry) = self
                         .saved
                         .get_mut(dir)
@@ -1986,6 +2054,7 @@ impl CgroupManager {
                     entry.max_written = Some(actual);
                     entry.max_prev = None;
                     entry.max_foreign = false;
+                    entry.max_unsupported = false;
                 }
             }
         }
@@ -3077,12 +3146,15 @@ fn io_max_line(device: &str, limits: IoLimits) -> String {
 }
 
 fn io_unsupported_error(error: &io::Error) -> bool {
+    // PermissionDenied is not proof that the controller is unsupported:
+    // it can be transient delegation or a read-only test fixture, and
+    // treating it as unsupported would forget a dose that is still
+    // installed in the kernel. Callers only consult this for a new dose;
+    // clearing an installed dose always preserves its overlay on error
+    // so the bounded retry can finish the rollback.
     matches!(
         error.kind(),
-        io::ErrorKind::PermissionDenied
-            | io::ErrorKind::Unsupported
-            | io::ErrorKind::NotFound
-            | io::ErrorKind::InvalidInput
+        io::ErrorKind::Unsupported | io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
     )
 }
 

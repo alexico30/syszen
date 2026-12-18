@@ -385,6 +385,12 @@ pub struct PolicyEngine {
     maintenance_deferred: bool,
     scope_counters: HashMap<String, ScopeCounterState>,
     stutter_clamp_expiry: HashMap<String, [Option<StutterExpiry>; 2]>,
+    // Scope -> narrowed cpuset mask owned by a CPU stutter clamp while
+    // sched_ext makes cpu.weight ineffective. Cpuset has one value per
+    // scope, so this map is the arbiter: topology steering skips these
+    // scopes, and clearing the clamp restores the topology mask when
+    // topology still wants the scope, otherwise the original value.
+    stutter_cpuset_scopes: HashMap<String, String>,
     pending_role_clear: HashMap<String, RetryState>,
     pending_deferrable_clear: HashMap<String, RetryState>,
     pending_shield_clear: Option<RetryState>,
@@ -506,6 +512,7 @@ impl PolicyEngine {
             maintenance_deferred: false,
             scope_counters: HashMap::new(),
             stutter_clamp_expiry: HashMap::new(),
+            stutter_cpuset_scopes: HashMap::new(),
             pending_role_clear: HashMap::new(),
             pending_deferrable_clear: HashMap::new(),
             pending_shield_clear: None,
@@ -603,47 +610,261 @@ impl PolicyEngine {
         }
     }
 
-    fn clear_stutter_field(&mut self, cgroup: &str, cpu: bool, now_ms: u64) -> bool {
-        if self.cfg.dry_run {
-            self.remove_stutter_expiry_field(cgroup, cpu);
+    /// Release a CPU stutter cpuset. When topology steering still wants
+    /// this Background/Indexer scope, hand the cpuset back to the
+    /// topology mask instead of the original value; the next topology
+    /// tick reconciles it if the mode has meanwhile changed. Returns
+    /// false only on a real write error, so the caller keeps a retry.
+    fn release_stutter_cpuset(&mut self, cgroup: &str) -> bool {
+        if !self.stutter_cpuset_scopes.contains_key(cgroup) {
             return true;
         }
-        if !self
-            .cgroup_mgr
-            .has_source_overlay_field(cgroup, ClampSource::Stutter, cpu)
-        {
-            // Already cleared by a blanket clear, role change or foreign
-            // takeover: do not write the base back over someone else's value
-            // and do not recreate a retry for a clamp that no longer exists.
-            self.remove_stutter_expiry_field(cgroup, cpu);
-            return true;
-        }
-        let result = if cpu {
-            self.cgroup_mgr
-                .set_cpu_weight(cgroup, ClampSource::Stutter, None)
-        } else {
-            self.cgroup_mgr
-                .set_io_weight(cgroup, ClampSource::Stutter, None)
-        };
-        match result {
-            Ok(()) => {
-                self.remove_stutter_expiry_field(cgroup, cpu);
+        let target = (!self.desired_bg_cpuset.is_empty()
+            && self.active_roles.iter().any(|(scope, role)| {
+                scope == cgroup && matches!(role, Role::Background | Role::Indexer)
+            }))
+        .then(|| self.desired_bg_cpuset.clone());
+        match self.cgroup_mgr.set_cpuset_cpus(cgroup, target.as_deref()) {
+            Ok(applied) => {
+                self.stutter_cpuset_scopes.remove(cgroup);
+                match target {
+                    Some(mask) if applied => {
+                        self.topo_steered_scopes.insert(
+                            cgroup.to_string(),
+                            TopoScopeState {
+                                applied_mask: Some(mask),
+                                ..TopoScopeState::default()
+                            },
+                        );
+                    }
+                    Some(mask) => {
+                        self.topo_steered_scopes.insert(
+                            cgroup.to_string(),
+                            TopoScopeState {
+                                blocked_mask: Some(mask),
+                                ..TopoScopeState::default()
+                            },
+                        );
+                    }
+                    None => {
+                        self.topo_steered_scopes.remove(cgroup);
+                    }
+                }
                 true
             }
+            Err(_) => false,
+        }
+    }
+
+    /// CPU stutter dose while sched_ext makes cpu.weight, cpu.idle and
+    /// uclamp unproven: narrow the culprit's cpuset below the topology
+    /// background mask for the clamp TTL. Measured on lavd, cpuset really
+    /// moves affinity while the proportional controls did not change CPU
+    /// share at all. The dose keeps a throughput floor (at least one CPU,
+    /// two below the top escalation) and respects a disabled topology
+    /// steering setting as an opt-out from cpuset writes.
+    fn apply_stutter_cpuset(&mut self, cgroup: &str, escalation: u64, now_ms: u64) -> bool {
+        if self.cfg.dry_run || !self.cfg.enable_topology_steering {
+            return false;
+        }
+        let topo = cached_topology();
+        let base_mask = if self.desired_bg_cpuset.is_empty() {
+            let effective = self
+                .cgroup_mgr
+                .effective_cpuset_str(cgroup)
+                .map(|list| parse_cpulist_mask(&list))
+                .filter(|mask| *mask != 0)
+                .unwrap_or(topo.online_mask);
+            pick_bg_cpumask(topo, effective, 0, 0).0
+        } else {
+            parse_cpulist_mask(&self.desired_bg_cpuset)
+        };
+        let base_count = base_mask.count_ones();
+        if base_count < 2 {
+            return false;
+        }
+        let target = match escalation {
+            0 => (base_count / 2).max(2),
+            1 => 2,
+            _ => 1,
+        }
+        .min(base_count);
+        // Keep SMT siblings together where the base mask allows it: a
+        // split pair would leave the culprit on the sibling of a CPU the
+        // foreground can still use at full width.
+        let mut chosen = 0u128;
+        for (cpu, sibling_mask) in topo.siblings.iter().enumerate() {
+            if chosen.count_ones() >= target {
+                break;
+            }
+            if (base_mask >> cpu) & 1 == 0 || (chosen >> cpu) & 1 == 1 {
+                continue;
+            }
+            chosen |= 1u128 << cpu;
+            let siblings = *sibling_mask & base_mask;
+            for sibling in 0..128usize {
+                if chosen.count_ones() >= target {
+                    break;
+                }
+                if (siblings >> sibling) & 1 == 1 {
+                    chosen |= 1u128 << sibling;
+                }
+            }
+        }
+        let mask = format_cpulist(chosen);
+        if mask.is_empty()
+            || self.stutter_cpuset_scopes.get(cgroup) == Some(&mask)
+            || self
+                .topo_steered_scopes
+                .get(cgroup)
+                .and_then(|state| state.applied_mask.as_ref())
+                == Some(&mask)
+        {
+            // Already at least this narrow: no real dose to verify.
+            return false;
+        }
+        match self.cgroup_mgr.set_cpuset_cpus(cgroup, Some(&mask)) {
+            Ok(true) => {
+                self.stutter_cpuset_scopes.insert(cgroup.to_string(), mask);
+                true
+            }
+            // Foreign, unsupported or vanished cpuset is respected and
+            // never becomes a recorded experiment.
+            Ok(false) => false,
             Err(_) => {
-                let index = if cpu { 0 } else { 1 };
-                let entry = self
-                    .stutter_clamp_expiry
-                    .entry(cgroup.to_string())
-                    .or_insert([None, None]);
-                let attempts = entry[index].map_or(1, |expiry| expiry.attempts.saturating_add(1));
-                entry[index] = Some(StutterExpiry {
-                    deadline_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
-                    attempts,
-                });
+                // The write may have landed before the error surfaced.
+                // Track the mask with a bounded retry expiry so cleanup
+                // is guaranteed, but do not verify an unproven dose.
+                self.stutter_cpuset_scopes.insert(cgroup.to_string(), mask);
+                self.set_stutter_expiry(cgroup, true, now_ms.saturating_add(retry_delay_ms(1)));
                 false
             }
         }
+    }
+
+    /// IO stutter dose without iocost: bounded `io.max` caps plus a
+    /// deprioritizing `io.latency` target, both owned by Stutter so the
+    /// arbiter keeps the strongest value across Phase, Deferrable and
+    /// this clamp. Measured on kyber without iocost, io.max really caps
+    /// direct reads while io.weight has no executor. Caps stay above
+    /// zero, so background work always makes progress.
+    fn apply_stutter_io_fallback(&mut self, cgroup: &str, escalation: u64, now_ms: u64) -> bool {
+        if self.cfg.dry_run {
+            return false;
+        }
+        let devices = self.cgroup_mgr.io_devices(cgroup);
+        if devices.is_empty() {
+            return false;
+        }
+        let (read_mib, write_mib, read_iops, write_iops, latency_us) = match escalation {
+            0 => (8, 4, 1_000, 500, 150_000),
+            1 => (4, 2, 500, 250, 250_000),
+            _ => (2, 1, 250, 125, 400_000),
+        };
+        let limits = IoLimits {
+            rbps: Some(read_mib * MIB),
+            wbps: Some(write_mib * MIB),
+            riops: Some(read_iops),
+            wiops: Some(write_iops),
+        };
+        let capped = self
+            .cgroup_mgr
+            .set_io_max(cgroup, ClampSource::Stutter, Some(limits), &devices)
+            .unwrap_or(0);
+        let deprioritized = self
+            .cgroup_mgr
+            .set_io_latency(cgroup, ClampSource::Stutter, Some(latency_us), &devices)
+            .unwrap_or(0);
+        if capped == 0 && deprioritized == 0 {
+            // Nothing executable landed; drop any partial overlay rather
+            // than leaving an untracked dose without an expiry. If even
+            // the cleanup fails, keep a bounded retry expiry instead.
+            let cleared = self
+                .cgroup_mgr
+                .clear_io_source_scope(cgroup, ClampSource::Stutter)
+                .is_ok()
+                && !self
+                    .cgroup_mgr
+                    .has_source_io_overlay(cgroup, ClampSource::Stutter);
+            if !cleared {
+                self.set_stutter_expiry(cgroup, false, now_ms.saturating_add(retry_delay_ms(1)));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn clear_stutter_field(&mut self, cgroup: &str, cpu: bool, now_ms: u64) -> bool {
+        if self.cfg.dry_run {
+            if cpu {
+                self.stutter_cpuset_scopes.remove(cgroup);
+            }
+            self.remove_stutter_expiry_field(cgroup, cpu);
+            return true;
+        }
+        // A clamp may live in either mechanism, and the mechanism may
+        // have changed since it was installed, so clear whichever parts
+        // still exist. Already cleared by a blanket clear, role change
+        // or foreign takeover: do not write the base back over someone
+        // else's value and do not recreate a retry for a clamp that no
+        // longer exists.
+        let mut existed = false;
+        let mut cleared = true;
+        if cpu {
+            if self.stutter_cpuset_scopes.contains_key(cgroup) {
+                existed = true;
+                cleared = self.release_stutter_cpuset(cgroup) && cleared;
+            }
+            if self
+                .cgroup_mgr
+                .has_source_overlay_field(cgroup, ClampSource::Stutter, true)
+            {
+                existed = true;
+                cleared = self
+                    .cgroup_mgr
+                    .set_cpu_weight(cgroup, ClampSource::Stutter, None)
+                    .is_ok()
+                    && cleared;
+            }
+        } else {
+            if self
+                .cgroup_mgr
+                .has_source_overlay_field(cgroup, ClampSource::Stutter, false)
+            {
+                existed = true;
+                cleared = self
+                    .cgroup_mgr
+                    .set_io_weight(cgroup, ClampSource::Stutter, None)
+                    .is_ok()
+                    && cleared;
+            }
+            if self
+                .cgroup_mgr
+                .has_source_io_overlay(cgroup, ClampSource::Stutter)
+            {
+                existed = true;
+                cleared = self
+                    .cgroup_mgr
+                    .clear_io_source_scope(cgroup, ClampSource::Stutter)
+                    .is_ok()
+                    && cleared;
+            }
+        }
+        if !existed || cleared {
+            self.remove_stutter_expiry_field(cgroup, cpu);
+            return true;
+        }
+        let index = if cpu { 0 } else { 1 };
+        let entry = self
+            .stutter_clamp_expiry
+            .entry(cgroup.to_string())
+            .or_insert([None, None]);
+        let attempts = entry[index].map_or(1, |expiry| expiry.attempts.saturating_add(1));
+        entry[index] = Some(StutterExpiry {
+            deadline_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+            attempts,
+        });
+        false
     }
 
     /// Blanket-clear every Stutter clamp and reconcile expiry with what
@@ -653,20 +874,31 @@ impl PolicyEngine {
     fn clear_all_stutter_clamps(&mut self, now_ms: u64) {
         if self.cfg.dry_run {
             self.stutter_clamp_expiry.clear();
+            self.stutter_cpuset_scopes.clear();
             return;
         }
         self.cgroup_mgr.clear_source(ClampSource::Stutter);
+        for cgroup in self
+            .stutter_cpuset_scopes
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            self.release_stutter_cpuset(&cgroup);
+        }
         let mut scopes: HashMap<String, [bool; 2]> = self
             .stutter_clamp_expiry
             .keys()
             .cloned()
             .map(|scope| (scope, [false, false]))
             .collect();
-        for (scope, remaining) in self
-            .cgroup_mgr
-            .source_weight_overlay_scopes(ClampSource::Stutter)
-        {
-            scopes.insert(scope, remaining);
+        for (scope, remaining) in self.cgroup_mgr.source_overlay_scopes(ClampSource::Stutter) {
+            let entry = scopes.entry(scope).or_insert([false, false]);
+            entry[0] |= remaining[0];
+            entry[1] |= remaining[1];
+        }
+        for scope in self.stutter_cpuset_scopes.keys() {
+            scopes.entry(scope.clone()).or_insert([false, false])[0] = true;
         }
         for (scope, remaining) in scopes {
             for (index, cpu) in [(0, true), (1, false)] {
@@ -804,6 +1036,10 @@ impl PolicyEngine {
             self.reset_io_governor();
             self.scope_counters.clear();
             self.stutter_clamp_expiry.clear();
+            self.stutter_cpuset_scopes.clear();
+            self.topo_steered_scopes.clear();
+            self.desired_bg_cpuset.clear();
+            self.active_bg_cpuset.clear();
         } else if !self.cfg.dry_run && was_dry_run {
             if let Err(error) = self.cgroup_mgr.activate_journal() {
                 eprintln!("syszen: cgroup journal recovery: {error}");
@@ -960,6 +1196,10 @@ impl PolicyEngine {
         }
         self.cgroup_mgr
             .set_io_weight_effective(metrics.io_weight_effective);
+        // sched_ext may not implement proportional CPU controls; do not
+        // treat cpu.weight as an effective dose while it is enabled.
+        self.cgroup_mgr
+            .set_cpu_controls_effective(metrics.sched.sched_ext_state != "enabled");
         self.enrich_procs(now_ms, procs);
         let mut roles = std::mem::take(&mut self.proc_roles);
         roles.clear();
@@ -1322,21 +1562,29 @@ impl PolicyEngine {
                                                     1 => 15,
                                                     _ => 10,
                                                 };
-                                                let dose = self
-                                                    .cgroup_mgr
-                                                    .effective_weight(&cg, true)
-                                                    .and_then(|current| {
-                                                        stutter_weight_dose(current, cap)
-                                                    });
-                                                let applied = dose.is_some_and(|w| {
-                                                    self.cgroup_mgr
-                                                        .set_cpu_weight(
+                                                let applied =
+                                                    if self.cgroup_mgr.cpu_controls_effective() {
+                                                        self.cgroup_mgr
+                                                            .effective_weight(&cg, true)
+                                                            .and_then(|current| {
+                                                                stutter_weight_dose(current, cap)
+                                                            })
+                                                            .is_some_and(|w| {
+                                                                self.cgroup_mgr
+                                                                    .set_cpu_weight(
+                                                                        &cg,
+                                                                        ClampSource::Stutter,
+                                                                        Some(w),
+                                                                    )
+                                                                    .is_ok()
+                                                            })
+                                                    } else {
+                                                        self.apply_stutter_cpuset(
                                                             &cg,
-                                                            ClampSource::Stutter,
-                                                            Some(w),
+                                                            dec.escalation_level as u64,
+                                                            now_ms,
                                                         )
-                                                        .is_ok()
-                                                });
+                                                    };
                                                 if applied {
                                                     self.set_stutter_expiry(
                                                         &cg,
@@ -1431,25 +1679,29 @@ impl PolicyEngine {
                                                     1 => 20,
                                                     _ => 10,
                                                 };
-                                                let dose = if self.cgroup_mgr.io_weight_effective()
-                                                {
-                                                    self.cgroup_mgr
-                                                        .effective_weight(&cg, false)
-                                                        .and_then(|current| {
-                                                            stutter_weight_dose(current, cap)
-                                                        })
-                                                } else {
-                                                    None
-                                                };
-                                                let applied = dose.is_some_and(|w| {
-                                                    self.cgroup_mgr
-                                                        .set_io_weight(
+                                                let applied =
+                                                    if self.cgroup_mgr.io_weight_effective() {
+                                                        self.cgroup_mgr
+                                                            .effective_weight(&cg, false)
+                                                            .and_then(|current| {
+                                                                stutter_weight_dose(current, cap)
+                                                            })
+                                                            .is_some_and(|w| {
+                                                                self.cgroup_mgr
+                                                                    .set_io_weight(
+                                                                        &cg,
+                                                                        ClampSource::Stutter,
+                                                                        Some(w),
+                                                                    )
+                                                                    .is_ok()
+                                                            })
+                                                    } else {
+                                                        self.apply_stutter_io_fallback(
                                                             &cg,
-                                                            ClampSource::Stutter,
-                                                            Some(w),
+                                                            dec.escalation_level as u64,
+                                                            now_ms,
                                                         )
-                                                        .is_ok()
-                                                });
+                                                    };
                                                 if applied {
                                                     self.set_stutter_expiry(
                                                         &cg,
@@ -1874,6 +2126,13 @@ impl PolicyEngine {
             let Some(state) = self.topo_steered_scopes.get(&cgroup).cloned() else {
                 continue;
             };
+            if self.stutter_cpuset_scopes.contains_key(&cgroup) {
+                // A stutter clamp owns the cpuset until its expiry; drop
+                // only the topology claim so clearing the clamp restores
+                // the original value instead of a stale topology mask.
+                self.topo_steered_scopes.remove(&cgroup);
+                continue;
+            }
             if state.applied_mask.is_none() {
                 self.topo_steered_scopes.remove(&cgroup);
                 continue;
@@ -1926,6 +2185,9 @@ impl PolicyEngine {
         }
         let mask = self.desired_bg_cpuset.clone();
         for cgroup in &desired_scopes {
+            if self.stutter_cpuset_scopes.contains_key(cgroup) {
+                continue;
+            }
             let state = self
                 .topo_steered_scopes
                 .get(cgroup)
@@ -2378,6 +2640,8 @@ impl PolicyEngine {
                     self.deferrable_scopes.remove(&cgroup);
                     self.scope_counters.remove(&cgroup);
                     self.stutter_clamp_expiry.remove(&cgroup);
+                    self.stutter_cpuset_scopes.remove(&cgroup);
+                    self.topo_steered_scopes.remove(&cgroup);
                     self.pending_role_clear.remove(&cgroup);
                     self.pending_deferrable_clear.remove(&cgroup);
                     self.reclaim_backoff
@@ -2390,6 +2654,11 @@ impl PolicyEngine {
                     if current_role != old_role {
                         self.reclaim_backoff
                             .retain(|(scope, _), _| scope != &cgroup);
+                        // Cpuset is not an overlay, so a clamp made for
+                        // Background needs an explicit release before the
+                        // scope can serve as Game or Protected. On a write
+                        // error the expiry stays and keeps retrying.
+                        self.release_stutter_cpuset(&cgroup);
                     }
                     let pending = self.pending_role_clear.get(&cgroup).copied();
                     if pending.is_none_or(|retry| now_ms >= retry.next_ms) {
@@ -2401,6 +2670,13 @@ impl PolicyEngine {
                                     self.scope_counters.remove(&cgroup);
                                 }
                                 self.stutter_clamp_expiry.remove(&cgroup);
+                                if self.stutter_cpuset_scopes.contains_key(&cgroup) {
+                                    self.set_stutter_expiry(
+                                        &cgroup,
+                                        true,
+                                        now_ms.saturating_add(retry_delay_ms(1)),
+                                    );
+                                }
                             }
                             Err(_) => {
                                 let attempts =
@@ -5276,6 +5552,114 @@ mod tests {
             fs::read_to_string(root.join(scope).join("cpu.weight")).unwrap(),
             "100"
         );
+        assert!(engine.stutter_clamp_expiry.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stutter_fallbacks_use_executable_mechanisms() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_io_scope(&root, "app.slice/bg.scope");
+        write_io_scope(&root, "app.slice/foreign.scope");
+        fs::write(root.join("app.slice/bg.scope/cpuset.cpus"), "").unwrap();
+        fs::write(
+            root.join("app.slice/bg.scope/cpuset.cpus.effective"),
+            "0-15",
+        )
+        .unwrap();
+        fs::write(root.join("app.slice/foreign.scope/cpuset.cpus"), "0-1").unwrap();
+        fs::write(
+            root.join("app.slice/foreign.scope/cpuset.cpus.effective"),
+            "0-15",
+        )
+        .unwrap();
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.cgroup_mgr.set_cpu_controls_effective(false);
+        engine.cgroup_mgr.set_io_weight_effective(false);
+        let scope = "app.slice/bg.scope";
+        engine.desired_bg_cpuset = "8-15".to_string();
+        engine.active_roles = vec![(scope.to_string(), Role::Background)];
+        engine.topo_steered_scopes.insert(
+            scope.to_string(),
+            TopoScopeState {
+                applied_mask: Some("8-15".to_string()),
+                ..TopoScopeState::default()
+            },
+        );
+        // CPU fallback narrows below the topology mask, then expiry hands
+        // the cpuset back to topology instead of the original value.
+        assert!(engine.apply_stutter_cpuset(scope, 0, 10_000));
+        let narrowed = fs::read_to_string(root.join(scope).join("cpuset.cpus")).unwrap();
+        assert_ne!(narrowed, "8-15");
+        assert_eq!(parse_cpulist_mask(&narrowed).count_ones(), 4);
+        engine.set_stutter_expiry(scope, true, 55_000);
+        engine.expire_stutter_clamps(55_000);
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("cpuset.cpus")).unwrap(),
+            "8-15"
+        );
+        assert!(engine.stutter_cpuset_scopes.is_empty());
+        assert!(engine.stutter_clamp_expiry.is_empty());
+        // A foreign cpuset is respected, never fought over.
+        assert!(!engine.apply_stutter_cpuset("app.slice/foreign.scope", 0, 60_000));
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/foreign.scope/cpuset.cpus")).unwrap(),
+            "0-1"
+        );
+        // IO fallback caps through io.max and deprioritizes through
+        // io.latency; io.weight stays untouched without iocost.
+        assert!(engine.apply_stutter_io_fallback(scope, 1, 20_000));
+        let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
+        assert!(io_max.contains("rbps=4194304"), "{io_max}");
+        assert!(io_max.contains("wbps=2097152"), "{io_max}");
+        assert!(io_max.contains("riops=500"), "{io_max}");
+        assert!(io_max.contains("wiops=250"), "{io_max}");
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.latency")).unwrap(),
+            "259:0 target=250000\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.weight")).unwrap(),
+            "default 100"
+        );
+        engine.set_stutter_expiry(scope, false, 65_000);
+        engine.expire_stutter_clamps(65_000);
+        let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
+        assert!(io_max.contains("rbps=max"), "{io_max}");
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.latency")).unwrap(),
+            "259:0 target=0\n"
+        );
+        assert!(engine.stutter_clamp_expiry.is_empty());
+        // A blanket clear that cannot write io.max keeps only the IO
+        // retry; the next expiry finishes the cleanup.
+        assert!(engine.apply_stutter_io_fallback(scope, 1, 80_000));
+        engine.set_stutter_expiry(scope, false, 125_000);
+        fs::set_permissions(
+            root.join(scope).join("io.max"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        engine.clear_all_stutter_clamps(90_000);
+        let fields = engine.stutter_clamp_expiry[scope];
+        assert!(fields[0].is_none());
+        assert_eq!(fields[1].map(|expiry| expiry.attempts), Some(1));
+        assert_eq!(fields[1].map(|expiry| expiry.deadline_ms), Some(95_000));
+        fs::set_permissions(
+            root.join(scope).join("io.max"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        engine.expire_stutter_clamps(95_000);
+        let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
+        assert!(io_max.contains("rbps=max"), "{io_max}");
         assert!(engine.stutter_clamp_expiry.is_empty());
         let _ = fs::remove_dir_all(root);
     }
