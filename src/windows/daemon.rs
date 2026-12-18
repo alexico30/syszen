@@ -5,8 +5,9 @@ use super::clean::{
 use super::ffi::*;
 use super::power::{ProcessTweaks, TimerResolutionGuard};
 use super::probe::{
-    collect_metrics, collect_procs, compute_cpu_pct, is_deferrable_process_cfg,
-    is_game_process_cfg, is_protected_process_cfg, WinProc, WinSystemMetrics,
+    collect_metrics_into, collect_procs_into, compute_cpu_pct, is_deferrable_process_cfg,
+    is_game_process_cfg, is_protected_process_cfg, visible_window_pids_into, WinProc,
+    WinSystemMetrics,
 };
 use crate::config::{Aggressiveness, Config};
 use crate::profile::{normalize_app_key, profiles_path, ProfileStore};
@@ -19,6 +20,7 @@ use crate::telemetry::{
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -162,10 +164,12 @@ fn background_eco_qos(profile: Aggressiveness, deferrable: bool) -> bool {
 }
 
 fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &str) {
-    let mut sorted = Vec::new();
+    let mut sorted = Vec::with_capacity(procs.len());
     sorted_top_indices(procs, &mut sorted);
     let avail_kb = m.mem.avail_phys_bytes / 1024;
-    let mut line = format!(
+    let mut line = String::with_capacity(512);
+    let _ = write!(
+        line,
         r#"{{"ts":{},"mode":"{}","reason":"{}","psi_mem_full_total_us":0,"psi_io_full_total_us":0,"mem_avail_kb":{},"zram_used_kb":0,"swap_disk_kb":0,"refault_anon":0,"gpu_busy":-1,"gpu_vram_mb":0,"procs":["#,
         now_unix_secs(),
         mode,
@@ -177,11 +181,15 @@ fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &
         if i > 0 {
             line.push(',');
         }
-        let clean_name = p.name.replace('"', "'");
-        line.push_str(&format!(
-            r#"{{"pid":{},"comm":"{}","rss_kb":{},"pss_kb":{},"swap_pss_kb":0,"oom_score_adj":0}}"#,
-            p.pid, clean_name, p.working_set_kb, p.private_kb
-        ));
+        let _ = write!(line, r#"{{"pid":{},"comm":""#, p.pid);
+        for ch in p.name.chars() {
+            line.push(if ch == '"' { '\'' } else { ch });
+        }
+        let _ = write!(
+            line,
+            r#"","rss_kb":{},"pss_kb":{},"swap_pss_kb":0,"oom_score_adj":0}}"#,
+            p.working_set_kb, p.private_kb
+        );
     }
     line.push_str("]}\n");
     append_incident_line(&line);
@@ -358,10 +366,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::with_capacity(256); // (last_cpu, last_active_ms)
     let mut trim_cooldown: HashMap<(u32, u64), u64> = HashMap::with_capacity(256);
     let mut current_keys: HashSet<(u32, u64)> = HashSet::with_capacity(256);
-    let mut proc_flags: Vec<ProcFlags> = Vec::new();
-    let mut trim_candidates: Vec<usize> = Vec::new();
-    let mut top_indices: Vec<usize> = Vec::new();
-    let mut trimmed_events: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut metrics = WinSystemMetrics::default();
+    let mut procs_buf: Vec<WinProc> = Vec::with_capacity(256);
+    let mut visible_pids: HashSet<u32> = HashSet::with_capacity(64);
+    let mut snap = StateSnapshot::default();
+    let mut proc_flags: Vec<ProcFlags> = Vec::with_capacity(256);
+    let mut trim_candidates: Vec<usize> = Vec::with_capacity(256);
+    let mut top_indices: Vec<usize> = Vec::with_capacity(256);
+    let mut trimmed_events: VecDeque<(u64, u64)> = VecDeque::with_capacity(64);
     let mut cold_bytes_total = 0u64;
     let mut seq = 0u64;
     let mut gaming_mode = false;
@@ -376,7 +388,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut last_policy_check_ms = mode_since_ms.saturating_sub(60_000);
     let mut last_prune_ms = mode_since_ms;
     let mut stutter = StutterTracker::default();
-    let mut prev_cpu_times = collect_metrics().cpu_times;
+    let foreground_pid = visible_window_pids_into(&mut visible_pids);
+    collect_metrics_into(&mut metrics, foreground_pid);
+    let mut prev_cpu_times = metrics.cpu_times;
     let mut prev_sample_ms = now_mono_ms();
     let mut win_cpu_cont_us = 0u64;
     let mut win_mem_full_us = 0u64;
@@ -385,13 +399,16 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now_ms = now_mono_ms();
-        let m = collect_metrics();
-        let procs = collect_procs();
+        let foreground_pid = visible_window_pids_into(&mut visible_pids);
+        collect_metrics_into(&mut metrics, foreground_pid);
+        let proc_count = collect_procs_into(&mut procs_buf, &visible_pids, foreground_pid);
+        let m = &metrics;
+        let procs = &procs_buf[..proc_count];
         let total_mb = (m.mem.total_phys_bytes / (1024 * 1024)).max(512);
         let avail_mb = m.mem.avail_phys_bytes / (1024 * 1024);
         let eff = cfg.effective_thresholds(total_mb);
 
-        let game_active = classify_procs(&procs, &cfg, self_pid, &mut proc_flags);
+        let game_active = classify_procs(procs, &cfg, self_pid, &mut proc_flags);
         let battery_guard = cfg.enable_battery_guard && m.on_battery;
         let mut mode_changed = false;
         if game_active != gaming_mode {
@@ -413,13 +430,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                         }
                     }
                 }
-                write_incident(&m, &procs, "gaming", "mode_enter_gaming");
+                write_incident(m, procs, "gaming", "mode_enter_gaming");
                 eprintln!("syszen: entered gaming mode");
             } else {
                 timer_guard = None;
                 power_active = false;
                 tweaks.restore_all();
-                write_incident(&m, &procs, "desktop", "mode_restore_desktop");
+                write_incident(m, procs, "desktop", "mode_restore_desktop");
                 eprintln!("syszen: restored desktop mode");
             }
         }
@@ -612,53 +629,70 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let mut top_indices_ready = false;
         if runtime_write_due {
             seq = seq.saturating_add(1);
-            let mut snap = StateSnapshot {
-                seq,
-                pid: self_pid as i32,
-                ts_mono_ms: now_ms,
-                ts_wall_s: now_unix_secs(),
-                mode: if gaming_mode { "gaming" } else { "desktop" }.to_string(),
-                mode_since_mono_ms: mode_since_ms,
-                tick_ms,
-                mem_total_kb: m.mem.total_phys_bytes / 1024,
-                mem_available_kb: m.mem.avail_phys_bytes / 1024,
-                learned_profiles: profiles.len(),
-                ..StateSnapshot::default()
-            };
+            snap.seq = seq;
+            snap.pid = self_pid as i32;
+            snap.ts_mono_ms = now_ms;
+            snap.ts_wall_s = now_unix_secs();
+            snap.mode.clear();
+            snap.mode
+                .push_str(if gaming_mode { "gaming" } else { "desktop" });
+            snap.mode_since_mono_ms = mode_since_ms;
+            snap.tick_ms = tick_ms;
+            snap.mem_total_kb = m.mem.total_phys_bytes / 1024;
+            snap.mem_available_kb = m.mem.avail_phys_bytes / 1024;
+            snap.learned_profiles = profiles.len();
             snap.advised.cold_bytes_total = cold_bytes_total;
             snap.advised.cold_bytes_5m = cold_5m;
             snap.helper.hw_boost = gaming_mode && (timer_guard.is_some() || power_active);
-            snap.helper.pp_profile = m.power_scheme_name.clone();
+            snap.helper.pp_profile.clear();
+            snap.helper.pp_profile.push_str(&m.power_scheme_name);
 
             if !top_indices_ready {
-                sorted_top_indices(&procs, &mut top_indices);
+                sorted_top_indices(procs, &mut top_indices);
                 top_indices_ready = true;
             }
+            let mut scope_count = 0usize;
             for &idx in top_indices.iter().take(6) {
                 let p = &procs[idx];
                 let flags = proc_flags[idx];
-                snap.scopes.push(ScopeSnapshot {
-                    unit: p.name.clone(),
-                    kind: if flags.game {
-                        "game"
-                    } else if flags.protected {
-                        "protected"
-                    } else {
-                        "background"
-                    }
-                    .to_string(),
-                    memory_current_kb: p.working_set_kb,
-                    memory_low_kb: 0,
-                    memory_high_kb: u64::MAX,
-                    cpu_weight: 100,
-                    uclamp_min_x1000: 0,
-                    io_weight: 100,
-                    boosted: gaming_mode && flags.game,
-                    clamped: trim_cooldown
-                        .get(&(p.pid, p.creation_100ns))
-                        .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000),
+                if scope_count == snap.scopes.len() {
+                    snap.scopes.push(ScopeSnapshot {
+                        unit: String::new(),
+                        kind: String::new(),
+                        memory_current_kb: 0,
+                        memory_low_kb: 0,
+                        memory_high_kb: u64::MAX,
+                        cpu_weight: 100,
+                        uclamp_min_x1000: 0,
+                        io_weight: 100,
+                        boosted: false,
+                        clamped: false,
+                    });
+                }
+                let scope = &mut snap.scopes[scope_count];
+                scope.unit.clear();
+                scope.unit.push_str(&p.name);
+                scope.kind.clear();
+                scope.kind.push_str(if flags.game {
+                    "game"
+                } else if flags.protected {
+                    "protected"
+                } else {
+                    "background"
                 });
+                scope.memory_current_kb = p.working_set_kb;
+                scope.memory_low_kb = 0;
+                scope.memory_high_kb = u64::MAX;
+                scope.cpu_weight = 100;
+                scope.uclamp_min_x1000 = 0;
+                scope.io_weight = 100;
+                scope.boosted = gaming_mode && flags.game;
+                scope.clamped = trim_cooldown
+                    .get(&(p.pid, p.creation_100ns))
+                    .is_some_and(|&t| now_ms.saturating_sub(t) < 60_000);
+                scope_count += 1;
             }
+            snap.scopes.truncate(scope_count);
             let _ = snap.write_atomic(&state_path());
             last_runtime_write_ms = now_ms;
         }
@@ -748,7 +782,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             if let Some(cause_idx) = stutter.triggered_cause() {
                 let cause = CAUSES[cause_idx];
                 if !top_indices_ready {
-                    sorted_top_indices(&procs, &mut top_indices);
+                    sorted_top_indices(procs, &mut top_indices);
                 }
                 if let Some(bg) = top_indices
                     .iter()

@@ -12,7 +12,7 @@ pub struct WinMemInfo {
     pub avail_page_bytes: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WinProc {
     pub pid: u32,
     pub parent_pid: u32,
@@ -93,19 +93,53 @@ pub fn active_power_scheme() -> Option<GUID> {
     Some(guid)
 }
 
+fn assign_str(dst: &mut String, src: &str) {
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
 pub fn scheme_label(g: &GUID) -> String {
+    let mut label = String::new();
+    scheme_label_into(g, &mut label);
+    label
+}
+
+pub fn scheme_label_into(g: &GUID, dst: &mut String) {
     if *g == GUID_BALANCED {
-        "Balanced".to_string()
+        assign_str(dst, "Balanced");
     } else if *g == GUID_HIGH_PERFORMANCE {
-        "High performance".to_string()
+        assign_str(dst, "High performance");
     } else if *g == GUID_ULTIMATE_PERFORMANCE {
-        "Ultimate Performance".to_string()
+        assign_str(dst, "Ultimate Performance");
     } else {
-        g.format_hyphenated()
+        use std::fmt::Write as _;
+        dst.clear();
+        let _ = write!(
+            dst,
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            g.Data1,
+            g.Data2,
+            g.Data3,
+            g.Data4[0],
+            g.Data4[1],
+            g.Data4[2],
+            g.Data4[3],
+            g.Data4[4],
+            g.Data4[5],
+            g.Data4[6],
+            g.Data4[7]
+        );
     }
 }
 
 pub fn is_elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(is_elevated_uncached)
+}
+
+fn is_elevated_uncached() -> bool {
     let mut token: HANDLE = ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 {
@@ -140,29 +174,41 @@ unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: isize) -> BOOL {
     1
 }
 
-pub fn visible_window_pids() -> (u32, HashSet<u32>) {
+pub fn foreground_pid() -> u32 {
     let mut fg_pid = 0u32;
     let fg = unsafe { GetForegroundWindow() };
     if !fg.is_null() {
         unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
     }
-    let mut visible = HashSet::new();
-    let ptr = (&mut visible as *mut HashSet<u32>) as isize;
+    fg_pid
+}
+
+pub fn visible_window_pids_into(visible: &mut HashSet<u32>) -> u32 {
+    visible.clear();
+    let fg_pid = foreground_pid();
+    let ptr = (visible as *mut HashSet<u32>) as isize;
     unsafe { EnumWindows(Some(enum_window_cb), ptr) };
+    fg_pid
+}
+
+pub fn visible_window_pids() -> (u32, HashSet<u32>) {
+    let mut visible = HashSet::with_capacity(64);
+    let fg_pid = visible_window_pids_into(&mut visible);
     (fg_pid, visible)
 }
 
 pub fn collect_metrics() -> WinSystemMetrics {
+    let mut metrics = WinSystemMetrics::default();
+    collect_metrics_into(&mut metrics, foreground_pid());
+    metrics
+}
+
+pub fn collect_metrics_into(metrics: &mut WinSystemMetrics, foreground_pid: u32) {
     let mut sys_info = SYSTEM_INFO::default();
     unsafe { GetNativeSystemInfo(&mut sys_info) };
     let mem = read_mem_info().unwrap_or_default();
     let cpu_times = read_system_times().unwrap_or((0, 0, 0));
     let power_scheme_guid = active_power_scheme();
-    let power_scheme_name = power_scheme_guid
-        .as_ref()
-        .map(scheme_label)
-        .unwrap_or_else(|| "unknown".to_string());
-    let (foreground_pid, _) = visible_window_pids();
     let mut sps = SYSTEM_POWER_STATUS::default();
     let (has_battery, on_battery, battery_pct) = if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
         let has = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255;
@@ -176,50 +222,60 @@ pub fn collect_metrics() -> WinSystemMetrics {
     } else {
         (false, false, None)
     };
-    WinSystemMetrics {
-        mem,
-        cpu_count: sys_info.dwNumberOfProcessors.max(1),
-        cpu_times,
-        power_scheme_name,
-        power_scheme_guid,
-        has_battery,
-        on_battery,
-        battery_pct,
-        elevated: is_elevated(),
-        foreground_pid,
+    metrics.mem = mem;
+    metrics.cpu_count = sys_info.dwNumberOfProcessors.max(1);
+    metrics.cpu_times = cpu_times;
+    match power_scheme_guid.as_ref() {
+        Some(guid) => scheme_label_into(guid, &mut metrics.power_scheme_name),
+        None => assign_str(&mut metrics.power_scheme_name, "unknown"),
     }
+    metrics.power_scheme_guid = power_scheme_guid;
+    metrics.has_battery = has_battery;
+    metrics.on_battery = on_battery;
+    metrics.battery_pct = battery_pct;
+    metrics.elevated = is_elevated();
+    metrics.foreground_pid = foreground_pid;
 }
 
 pub fn collect_procs() -> Vec<WinProc> {
+    let mut procs = Vec::with_capacity(256);
+    let mut visible = HashSet::with_capacity(64);
+    let fg_pid = visible_window_pids_into(&mut visible);
+    let count = collect_procs_into(&mut procs, &visible, fg_pid);
+    procs.truncate(count);
+    procs
+}
+
+pub fn collect_procs_into(procs: &mut Vec<WinProc>, visible: &HashSet<u32>, fg_pid: u32) -> usize {
     let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     let Some(snap) = OwnedHandle::from_raw(snap_raw) else {
-        return Vec::new();
+        return 0;
     };
-    let (fg_pid, visible) = visible_window_pids();
     let mut entry = PROCESSENTRY32W::default();
-    let mut procs = Vec::with_capacity(256);
     if unsafe { Process32FirstW(snap.as_raw(), &mut entry) } == 0 {
-        return procs;
+        return 0;
     }
+    let mut count = 0usize;
     loop {
         let pid = entry.th32ProcessID;
         if pid > 0 {
-            let name = utf16_slice_to_string(&entry.szExeFile);
-            let mut proc_item = WinProc {
-                pid,
-                parent_pid: entry.th32ParentProcessID,
-                name,
-                exe_path: String::new(),
-                working_set_kb: 0,
-                private_kb: 0,
-                cpu_100ns: 0,
-                creation_100ns: 0,
-                session_id: 0,
-                visible_window: visible.contains(&pid),
-                is_foreground: pid == fg_pid,
-                threads: entry.cntThreads,
-                priority_class: 0,
-            };
+            if count == procs.len() {
+                procs.push(WinProc::default());
+            }
+            let proc_item = &mut procs[count];
+            proc_item.pid = pid;
+            proc_item.parent_pid = entry.th32ParentProcessID;
+            utf16_slice_to_string_into(&entry.szExeFile, &mut proc_item.name);
+            proc_item.exe_path.clear();
+            proc_item.working_set_kb = 0;
+            proc_item.private_kb = 0;
+            proc_item.cpu_100ns = 0;
+            proc_item.creation_100ns = 0;
+            proc_item.session_id = 0;
+            proc_item.visible_window = visible.contains(&pid);
+            proc_item.is_foreground = pid == fg_pid;
+            proc_item.threads = entry.cntThreads;
+            proc_item.priority_class = 0;
             unsafe {
                 let mut sid = 0u32;
                 if ProcessIdToSessionId(pid, &mut sid) != 0 {
@@ -239,7 +295,7 @@ pub fn collect_procs() -> Vec<WinProc> {
                 if unsafe { QueryFullProcessImageNameW(h.as_raw(), 0, buf.as_mut_ptr(), &mut len) }
                     != 0
                 {
-                    proc_item.exe_path = utf16_slice_to_string(&buf[..len as usize]);
+                    utf16_slice_to_string_into(&buf[..len as usize], &mut proc_item.exe_path);
                 }
                 let mut memc = PROCESS_MEMORY_COUNTERS_EX {
                     cb: core::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
@@ -262,14 +318,14 @@ pub fn collect_procs() -> Vec<WinProc> {
                 }
                 proc_item.priority_class = unsafe { GetPriorityClass(h.as_raw()) };
             }
-            procs.push(proc_item);
+            count += 1;
         }
         if unsafe { Process32NextW(snap.as_raw(), &mut entry) } == 0 {
             break;
         }
     }
-    propagate_active_descendants(&mut procs);
-    procs
+    propagate_active_descendants(&mut procs[..count]);
+    count
 }
 
 fn eq_lower_ascii(value: &str, lower: &str) -> bool {
@@ -352,52 +408,74 @@ pub fn propagate_active_descendants(procs: &mut [WinProc]) {
     if procs.is_empty() {
         return;
     }
-    let mut browser_keys: Vec<(usize, u32, String)> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct AsciiKey<'a>(&'a str);
+    impl PartialEq for AsciiKey<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.eq_ignore_ascii_case(other.0)
+        }
+    }
+    impl Eq for AsciiKey<'_> {}
+    impl std::hash::Hash for AsciiKey<'_> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_usize(self.0.len());
+            for byte in self.0.bytes() {
+                state.write_u8(byte.to_ascii_lowercase());
+            }
+        }
+    }
+    let mut browser_keys: Vec<(usize, u32, &str)> = Vec::new();
     for (idx, p) in procs.iter().enumerate() {
         if is_multiprocess_browser_name(&p.name) {
             browser_keys.push((
                 idx,
                 p.session_id,
                 if p.exe_path.is_empty() {
-                    p.name.to_ascii_lowercase()
+                    p.name.as_str()
                 } else {
-                    p.exe_path.to_ascii_lowercase()
+                    p.exe_path.as_str()
                 },
             ));
         }
     }
-    let mut fg_exes: HashSet<(u32, &str)> = HashSet::new();
-    let mut vis_exes: HashSet<(u32, &str)> = HashSet::new();
+    let mut fg_exes: HashSet<(u32, AsciiKey<'_>)> =
+        HashSet::with_capacity(browser_keys.len().min(16));
+    let mut vis_exes: HashSet<(u32, AsciiKey<'_>)> =
+        HashSet::with_capacity(browser_keys.len().min(16));
     for (idx, session_id, exe) in &browser_keys {
         let p = &procs[*idx];
         if p.is_foreground {
-            fg_exes.insert((*session_id, exe.as_str()));
+            fg_exes.insert((*session_id, AsciiKey(exe)));
         }
         if p.visible_window {
-            vis_exes.insert((*session_id, exe.as_str()));
+            vis_exes.insert((*session_id, AsciiKey(exe)));
         }
     }
+    let mut browser_flags: Vec<(usize, bool, bool)> = Vec::with_capacity(browser_keys.len());
     for (idx, session_id, exe) in &browser_keys {
-        if fg_exes.contains(&(*session_id, exe.as_str())) {
-            procs[*idx].is_foreground = true;
+        browser_flags.push((
+            *idx,
+            fg_exes.contains(&(*session_id, AsciiKey(exe))),
+            vis_exes.contains(&(*session_id, AsciiKey(exe))),
+        ));
+    }
+    for (idx, foreground, visible) in browser_flags {
+        if foreground {
+            procs[idx].is_foreground = true;
         }
-        if vis_exes.contains(&(*session_id, exe.as_str())) {
-            procs[*idx].visible_window = true;
+        if visible {
+            procs[idx].visible_window = true;
         }
     }
 
-    let shell_launchers: Vec<bool> = procs
-        .iter()
-        .map(|p| is_shell_launcher_name(&p.name))
-        .collect();
-    let mut fg_parents: HashSet<u32> = HashSet::new();
-    let mut vis_parents: HashSet<u32> = HashSet::new();
+    let mut fg_parents: HashSet<u32> = HashSet::with_capacity(procs.len().min(64));
+    let mut vis_parents: HashSet<u32> = HashSet::with_capacity(procs.len().min(64));
     let max_hops = procs.len().min(6);
     for _ in 0..max_hops {
         fg_parents.clear();
         vis_parents.clear();
-        for (p, shell_launcher) in procs.iter().zip(&shell_launchers) {
-            if *shell_launcher {
+        for p in procs.iter() {
+            if !(p.is_foreground || p.visible_window) || is_shell_launcher_name(&p.name) {
                 continue;
             }
             if p.is_foreground {

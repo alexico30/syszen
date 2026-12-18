@@ -436,3 +436,12 @@ pub fn utf16_slice_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
+
+pub fn utf16_slice_to_string_into(buf: &[u16], dst: &mut String) {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    dst.clear();
+    dst.reserve(end);
+    for decoded in char::decode_utf16(buf[..end].iter().copied()) {
+        dst.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
