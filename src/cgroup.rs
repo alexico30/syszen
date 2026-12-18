@@ -540,7 +540,7 @@ impl CgroupManager {
         let saved = self.ensure_saved(&dir);
         let reserve = (2 * 1024 * 1024 * 1024u64).min(total / 3);
         let max_low_budget = total.saturating_sub(reserve);
-        let mut writes: Vec<(&str, String)> = Vec::new();
+        let mut writes: Vec<(&str, String)> = Vec::with_capacity(8);
         match role {
             ScopeRole::Protected => {
                 let low = (total / 32)
@@ -657,7 +657,7 @@ impl CgroupManager {
                 }
             }
         }
-        let mut base_updates = Vec::new();
+        let mut base_updates = Vec::with_capacity(writes.len());
         if let Some(scope) = self.saved.get(&dir) {
             for (name, desired) in &mut writes {
                 if let Some(index) = field_index(name) {
