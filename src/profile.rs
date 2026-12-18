@@ -315,19 +315,15 @@ pub struct ProfileStore {
 pub fn profiles_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            if !local.is_empty() {
-                return PathBuf::from(local).join("syszen").join("profiles.tsv");
-            }
+        if let Some(local) = crate::config::env_dir("LOCALAPPDATA") {
+            return local.join("syszen").join("profiles.tsv");
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("syszen/profiles.tsv");
-        }
+    if let Some(xdg) = crate::config::env_dir("XDG_STATE_HOME") {
+        return xdg.join("syszen/profiles.tsv");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".local/state/syszen/profiles.tsv")
+    let home = crate::config::env_dir("HOME").unwrap_or_else(std::env::temp_dir);
+    home.join(".local/state/syszen/profiles.tsv")
 }
 
 pub fn normalize_app_key(cgroup_or_comm: &str) -> String {

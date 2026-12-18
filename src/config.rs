@@ -590,16 +590,20 @@ impl Config {
     }
 }
 
+pub(crate) fn validated_env_dir(value: Option<String>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?);
+    (path.is_absolute() && path.parent().is_some()).then_some(path)
+}
+
+pub(crate) fn env_dir(name: &str) -> Option<PathBuf> {
+    validated_env_dir(std::env::var(name).ok())
+}
+
 pub fn user_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("syszen/config"));
-        }
+    if let Some(xdg) = env_dir("XDG_CONFIG_HOME") {
+        return Some(xdg.join("syszen/config"));
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config/syszen/config"))
+    env_dir("HOME").map(|h| h.join(".config/syszen/config"))
 }
 
 #[cfg(test)]
@@ -666,6 +670,15 @@ mod tests {
 
     #[test]
     fn validate_cross_field_invariants() {
+        assert_eq!(validated_env_dir(None), None);
+        assert_eq!(validated_env_dir(Some(String::new())), None);
+        assert_eq!(validated_env_dir(Some("relative/path".into())), None);
+        assert_eq!(validated_env_dir(Some("/".into())), None);
+        let temp = std::env::temp_dir();
+        assert_eq!(
+            validated_env_dir(Some(temp.to_string_lossy().into_owned())),
+            Some(temp)
+        );
         let mut cfg = Config::default();
         assert!(cfg.validate().is_empty());
         cfg.low_mem_cold_mb = 2000;

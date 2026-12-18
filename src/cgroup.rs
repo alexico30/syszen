@@ -191,11 +191,8 @@ pub struct CgroupManager {
 }
 
 pub fn default_journal_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let path = PathBuf::from(dir);
-        if path.is_absolute() {
-            return path.join("syszen-cgroup-journal");
-        }
+    if let Some(dir) = crate::config::env_dir("XDG_RUNTIME_DIR") {
+        return dir.join("syszen-cgroup-journal");
     }
     let uid = current_uid();
     let run_dir = PathBuf::from(format!("/run/user/{uid}"));
