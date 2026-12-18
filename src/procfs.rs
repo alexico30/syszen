@@ -94,17 +94,18 @@ pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32
     Some((st, ppid, maj, ut, stime, thr, start))
 }
 
-fn parse_proc_comm(stat_text: &str) -> String {
+fn parse_proc_comm_into(stat_text: &str, out: &mut String) {
+    out.clear();
     let Some(lp) = stat_text.find('(') else {
-        return String::new();
+        return;
     };
     let Some(rp) = stat_text.rfind(')') else {
-        return String::new();
+        return;
     };
     if rp <= lp + 1 {
-        return String::new();
+        return;
     }
-    stat_text[lp + 1..rp].trim().to_string()
+    out.push_str(stat_text[lp + 1..rp].trim());
 }
 
 fn read_small_file(path: &Path, buf: &mut Vec<u8>) -> bool {
@@ -116,21 +117,23 @@ fn read_small_file(path: &Path, buf: &mut Vec<u8>) -> bool {
     limited.read_to_end(buf).is_ok()
 }
 
-fn extract_cgroup_from_bytes(buf: &[u8]) -> String {
+fn extract_cgroup_from_bytes_into(buf: &[u8], out: &mut String) {
+    out.clear();
     let Ok(text) = std::str::from_utf8(buf) else {
-        return String::new();
+        return;
     };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
-            return rest.trim().to_string();
+            out.push_str(rest.trim());
+            return;
         }
     }
-    String::new()
 }
 
-fn extract_cmdline_from_bytes(buf: &[u8]) -> String {
+fn extract_cmdline_from_bytes_into(buf: &[u8], out: &mut String) {
+    out.clear();
     if buf.is_empty() {
-        return String::new();
+        return;
     }
     let slice = &buf[..buf.len().min(256)];
     let mut start = 0;
@@ -141,20 +144,15 @@ fn extract_cmdline_from_bytes(buf: &[u8]) -> String {
     while end > start && matches!(slice[end - 1], 0 | b' ') {
         end -= 1;
     }
-    let mut bytes = slice[start..end].to_vec();
-    for b in &mut bytes {
-        if *b == 0 {
-            *b = b' ';
+    if let Ok(text) = std::str::from_utf8(&slice[start..end]) {
+        for c in text.chars() {
+            out.push(if c == '\0' { ' ' } else { c });
         }
+        return;
     }
-    if let Ok(s) = String::from_utf8(bytes) {
-        return s;
-    }
-    let mut s = String::with_capacity(end - start);
     for &b in &slice[start..end] {
-        s.push(if b == 0 { ' ' } else { b as char });
+        out.push(if b == 0 { ' ' } else { b as char });
     }
-    s
 }
 
 pub fn read_pid_starttime(pid: i32) -> Option<u64> {
@@ -168,12 +166,25 @@ pub fn read_pid_uid(pid: i32) -> Option<u32> {
 
 pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     let mut out = Vec::with_capacity(256);
+    collect_procs_light_into(filter_uid, &mut out);
+    out
+}
+
+/// Fill `out` with the current process list, reusing the capacity of the
+/// vector and of each retained entry's strings. Entries beyond the new
+/// length are dropped, so no stale process can survive into the next tick.
+pub fn collect_procs_light_into(filter_uid: Option<u32>, out: &mut Vec<ProcEntry>) {
+    if out.capacity() < 256 {
+        out.reserve(256 - out.len());
+    }
     let page_kb = (page_size_bytes() / 1024).max(1);
     let Ok(rd) = fs::read_dir("/proc") else {
-        return out;
+        out.clear();
+        return;
     };
     let mut dir_buf = PathBuf::with_capacity(64);
     let mut scratch = Vec::with_capacity(4096);
+    let mut count = 0usize;
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
@@ -220,53 +231,53 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
         else {
             continue;
         };
-        let comm = parse_proc_comm(stat_raw);
         let rss_kb = rss_pages.saturating_mul(page_kb);
+
+        if count == out.len() {
+            out.push(ProcEntry::default());
+        }
+        let slot = &mut out[count];
+        slot.pid = pid;
+        slot.ppid = ppid;
+        slot.uid = uid;
+        slot.starttime = starttime;
+        parse_proc_comm_into(stat_raw, &mut slot.comm);
+        slot.exe.clear();
+        slot.state = state;
+        slot.rss_kb = rss_kb;
+        slot.pss_kb = rss_kb;
+        slot.pss_anon_kb = rss_kb;
+        slot.pss_file_kb = 0;
+        slot.pss_shmem_kb = 0;
+        slot.swap_pss_kb = 0;
+        slot.read_bytes = 0;
+        slot.write_bytes = 0;
+        slot.utime_ticks = utime;
+        slot.stime_ticks = stime;
+        slot.ctxt_switches = 0;
+        slot.majflt = majflt;
+        slot.num_threads = num_threads;
+        slot.oom_score_adj = 0;
+        slot.enriched = false;
 
         dir_buf.pop();
         dir_buf.push("cgroup");
-        let cgroup = if read_small_file(&dir_buf, &mut scratch) {
-            extract_cgroup_from_bytes(&scratch)
+        if read_small_file(&dir_buf, &mut scratch) {
+            extract_cgroup_from_bytes_into(&scratch, &mut slot.cgroup);
         } else {
-            String::new()
-        };
+            slot.cgroup.clear();
+        }
 
         dir_buf.pop();
         dir_buf.push("cmdline");
-        let cmdline = if read_small_file(&dir_buf, &mut scratch) {
-            extract_cmdline_from_bytes(&scratch)
+        if read_small_file(&dir_buf, &mut scratch) {
+            extract_cmdline_from_bytes_into(&scratch, &mut slot.cmdline);
         } else {
-            String::new()
-        };
-
-        out.push(ProcEntry {
-            pid,
-            ppid,
-            uid,
-            starttime,
-            comm,
-            exe: String::new(),
-            cmdline,
-            cgroup,
-            state,
-            rss_kb,
-            pss_kb: rss_kb,
-            pss_anon_kb: rss_kb,
-            pss_file_kb: 0,
-            pss_shmem_kb: 0,
-            swap_pss_kb: 0,
-            read_bytes: 0,
-            write_bytes: 0,
-            utime_ticks: utime,
-            stime_ticks: stime,
-            ctxt_switches: 0,
-            majflt,
-            num_threads,
-            oom_score_adj: 0,
-            enriched: false,
-        });
+            slot.cmdline.clear();
+        }
+        count += 1;
     }
-    out
+    out.truncate(count);
 }
 
 pub fn read_proc_cgroup(pid: i32) -> Option<String> {

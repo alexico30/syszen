@@ -428,6 +428,8 @@ pub struct PolicyEngine {
     oomd_avoid_applied: HashSet<String>,
     stutter: StutterTracker,
     enrich_cache: HashMap<(i32, u64), CachedEnrichment>,
+    current_proc_keys: HashSet<(i32, u64)>,
+    heavy_proc_indices: Vec<usize>,
     shutdown_done: bool,
 }
 
@@ -546,6 +548,8 @@ impl PolicyEngine {
             oomd_avoid_applied: HashSet::new(),
             stutter: StutterTracker::default(),
             enrich_cache: HashMap::new(),
+            current_proc_keys: HashSet::new(),
+            heavy_proc_indices: Vec::new(),
             shutdown_done: false,
         }
     }
@@ -1993,41 +1997,60 @@ impl PolicyEngine {
         // an unbounded retry on every tick; the TTL is also the backoff.
         read_proc_pss(proc_entry);
         proc_entry.enriched = true;
-        self.enrich_cache.insert(
-            (proc_entry.pid, proc_entry.starttime),
-            CachedEnrichment {
-                exe: proc_entry.exe.clone(),
-                pss_kb: proc_entry.pss_kb,
-                pss_anon_kb: proc_entry.pss_anon_kb,
-                pss_file_kb: proc_entry.pss_file_kb,
-                pss_shmem_kb: proc_entry.pss_shmem_kb,
-                swap_pss_kb: proc_entry.swap_pss_kb,
-                attempted_at_ms: now_ms,
-            },
-        );
+        let key = (proc_entry.pid, proc_entry.starttime);
+        if let Some(cached) = self.enrich_cache.get_mut(&key) {
+            if cached.exe != proc_entry.exe {
+                cached.exe.clone_from(&proc_entry.exe);
+            }
+            cached.pss_kb = proc_entry.pss_kb;
+            cached.pss_anon_kb = proc_entry.pss_anon_kb;
+            cached.pss_file_kb = proc_entry.pss_file_kb;
+            cached.pss_shmem_kb = proc_entry.pss_shmem_kb;
+            cached.swap_pss_kb = proc_entry.swap_pss_kb;
+            cached.attempted_at_ms = now_ms;
+        } else {
+            self.enrich_cache.insert(
+                key,
+                CachedEnrichment {
+                    exe: proc_entry.exe.clone(),
+                    pss_kb: proc_entry.pss_kb,
+                    pss_anon_kb: proc_entry.pss_anon_kb,
+                    pss_file_kb: proc_entry.pss_file_kb,
+                    pss_shmem_kb: proc_entry.pss_shmem_kb,
+                    swap_pss_kb: proc_entry.swap_pss_kb,
+                    attempted_at_ms: now_ms,
+                },
+            );
+        }
     }
 
     fn enrich_procs(&mut self, now_ms: u64, procs: &mut [ProcEntry]) {
-        let current_keys: HashSet<(i32, u64)> =
-            procs.iter().map(|p| (p.pid, p.starttime)).collect();
+        let mut current_keys = std::mem::take(&mut self.current_proc_keys);
+        current_keys.clear();
+        current_keys.extend(procs.iter().map(|p| (p.pid, p.starttime)));
         self.enrich_cache.retain(|key, cached| {
             current_keys.contains(key) && now_ms.saturating_sub(cached.attempted_at_ms) < 120_000
         });
+        current_keys.clear();
+        self.current_proc_keys = current_keys;
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
         let calm = self.mode == Mode::Desktop
             && self.last_avail_mb >= eff.low_mem_cold_mb
             && self.gaming_candidate_since.is_none()
             && self.gaming_absent_since.is_none();
         let (ttl_ms, refresh_budget) = pss_refresh_policy(calm);
-        let mut heavy: Vec<usize> = procs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.rss_kb >= self.cfg.effective_min_rss_kb() && !p.enriched)
-            .map(|(idx, _)| idx)
-            .collect();
+        let mut heavy = std::mem::take(&mut self.heavy_proc_indices);
+        heavy.clear();
+        heavy.extend(
+            procs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.rss_kb >= self.cfg.effective_min_rss_kb() && !p.enriched)
+                .map(|(idx, _)| idx),
+        );
         heavy.sort_by(|a, b| procs[*b].rss_kb.cmp(&procs[*a].rss_kb));
         let mut stale = Vec::new();
-        for idx in heavy.into_iter().take(25) {
+        for &idx in heavy.iter().take(25) {
             // Classification comes first and uses a fresh executable.
             // Only if readlink fails do we fall back to the cached path:
             // that keeps whitelist, Protected and Game decisions
@@ -2047,20 +2070,39 @@ impl PolicyEngine {
             let cached = self
                 .enrich_cache
                 .get(&key)
-                .cloned()
-                .filter(|cached| cached_pss_matches_exe(&cached.exe, &procs[idx].exe));
-            if let Some(cached) = cached {
-                if procs[idx].exe.is_empty() {
-                    procs[idx].exe = cached.exe.clone();
+                .filter(|cached| cached_pss_matches_exe(&cached.exe, &procs[idx].exe))
+                .map(|cached| {
+                    (
+                        cached.pss_kb,
+                        cached.pss_anon_kb,
+                        cached.pss_file_kb,
+                        cached.pss_shmem_kb,
+                        cached.swap_pss_kb,
+                        cached.attempted_at_ms,
+                        procs[idx].exe.is_empty().then(|| cached.exe.clone()),
+                    )
+                });
+            if let Some((
+                pss_kb,
+                pss_anon_kb,
+                pss_file_kb,
+                pss_shmem_kb,
+                swap_pss_kb,
+                attempted_at_ms,
+                cached_exe,
+            )) = cached
+            {
+                if let Some(exe) = cached_exe {
+                    procs[idx].exe = exe;
                 }
-                procs[idx].pss_kb = cached.pss_kb;
-                procs[idx].pss_anon_kb = cached.pss_anon_kb;
-                procs[idx].pss_file_kb = cached.pss_file_kb;
-                procs[idx].pss_shmem_kb = cached.pss_shmem_kb;
-                procs[idx].swap_pss_kb = cached.swap_pss_kb;
+                procs[idx].pss_kb = pss_kb;
+                procs[idx].pss_anon_kb = pss_anon_kb;
+                procs[idx].pss_file_kb = pss_file_kb;
+                procs[idx].pss_shmem_kb = pss_shmem_kb;
+                procs[idx].swap_pss_kb = swap_pss_kb;
                 procs[idx].enriched = true;
-                if now_ms.saturating_sub(cached.attempted_at_ms) >= ttl_ms {
-                    stale.push((idx, cached.attempted_at_ms, procs[idx].rss_kb));
+                if now_ms.saturating_sub(attempted_at_ms) >= ttl_ms {
+                    stale.push((idx, attempted_at_ms, procs[idx].rss_kb));
                 }
             } else {
                 // First sight and execve stay immediate: the bound applies
@@ -2078,6 +2120,8 @@ impl PolicyEngine {
                 proc_entry.pss_kb = proc_entry.rss_kb;
             }
         }
+        heavy.clear();
+        self.heavy_proc_indices = heavy;
     }
 
     fn update_proc_states(&mut self, now_ms: u64, procs: &[ProcEntry]) {
