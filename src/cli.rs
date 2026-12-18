@@ -2,13 +2,14 @@ use crate::clean::{
     clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted, clean_user_tmp_top_budgeted,
     dir_usage_bytes_budgeted, CleanBudget,
 };
+use crate::config::parse_probe_target;
 use crate::config::{user_config_path, Config};
 use crate::daemon;
 use crate::metrics::{
     collect_metrics, has_mount_opt, iocost_enabled, memory_low_cap, read_cpu_totals, PsiStats,
     SystemMetrics,
 };
-use crate::net::{parse_probe_target, percentile_f64, send_net_guard, NetGuardCommand, NetInfo};
+use crate::net::{percentile_f64, send_net_guard, NetGuardCommand, NetInfo};
 use crate::procfs::{collect_procs_light, enrich_proc_with_scratch, ProcEntry, ProcfsScratch};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};

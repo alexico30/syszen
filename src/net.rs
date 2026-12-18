@@ -292,31 +292,6 @@ pub fn parse_resolv_conf(text: &str) -> Vec<String> {
     out
 }
 
-/// Parse a configured probe target. Empty means active probes are off.
-/// Supported forms are `host:port` and `[ipv6]:port`.
-pub fn parse_probe_target(raw: &str) -> Option<(String, u16)> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.len() > 255 || raw.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (host, port_raw) = if let Some(rest) = raw.strip_prefix('[') {
-        let (host, rest) = rest.split_once(']')?;
-        (host, rest.strip_prefix(':')?)
-    } else {
-        raw.rsplit_once(':')?
-    };
-    if host.is_empty()
-        || host.contains('/')
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
-    {
-        return None;
-    }
-    let port = port_raw.parse::<u16>().ok()?;
-    (port != 0).then(|| (host.to_string(), port))
-}
-
 pub fn percentile_f64(samples: &[f64], percentile: f64) -> Option<f64> {
     let mut values: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
     if values.is_empty() {
@@ -1084,16 +1059,6 @@ mod tests {
             ),
             vec!["192.168.0.1".to_string()]
         );
-        assert_eq!(
-            parse_probe_target("1.1.1.1:443"),
-            Some(("1.1.1.1".to_string(), 443))
-        );
-        assert_eq!(
-            parse_probe_target("[2606:4700:4700::1111]:443"),
-            Some(("2606:4700:4700::1111".to_string(), 443))
-        );
-        assert_eq!(parse_probe_target(""), None);
-        assert_eq!(parse_probe_target("example.com:0"), None);
         assert_eq!(percentile_f64(&[1.0, 2.0, 100.0], 50.0), Some(2.0));
         assert_eq!(percentile_f64(&[], 95.0), None);
         assert!(valid_interface_name("enp9s0"));

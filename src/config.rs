@@ -31,6 +31,35 @@ impl Aggressiveness {
     }
 }
 
+/// Parse a configured probe target. Empty means active probes are off.
+/// Supported forms are `host:port` and `[ipv6]:port`.
+///
+/// This lives in `config` rather than `net` because it is pure string
+/// parsing: `config` is compiled on every platform while `net` is
+/// Linux-only, and `Config::validate` needs it on all targets.
+pub fn parse_probe_target(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (host, port_raw) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        (host, rest.strip_prefix(':')?)
+    } else {
+        raw.rsplit_once(':')?
+    };
+    if host.is_empty()
+        || host.contains('/')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
+    {
+        return None;
+    }
+    let port = port_raw.parse::<u16>().ok()?;
+    (port != 0).then(|| (host.to_string(), port))
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub aggressiveness: Aggressiveness,
@@ -552,8 +581,7 @@ impl Config {
                 "net_bufferbloat_guard requires net_up_mbps and net_down_mbps > 0".to_string(),
             );
         }
-        if !self.net_probe_target.is_empty()
-            && crate::net::parse_probe_target(&self.net_probe_target).is_none()
+        if !self.net_probe_target.is_empty() && parse_probe_target(&self.net_probe_target).is_none()
         {
             errs.push(format!(
                 "net_probe_target ({}) must be empty or host:port",
@@ -795,5 +823,21 @@ mod tests {
         // Default profile is aggressive: earlier reclaim than balanced.
         assert!(e16.low_mem_cold_mb > 6000 && e16.low_mem_cold_mb < 7000);
         assert_eq!(e64.low_mem_cold_mb, 16_384);
+    }
+
+    #[test]
+    fn probe_target_parsing_is_strict() {
+        assert_eq!(
+            parse_probe_target("1.1.1.1:443"),
+            Some(("1.1.1.1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_probe_target("[2606:4700:4700::1111]:443"),
+            Some(("2606:4700:4700::1111".to_string(), 443))
+        );
+        assert_eq!(parse_probe_target(""), None);
+        assert_eq!(parse_probe_target("example.com:0"), None);
+        assert_eq!(parse_probe_target("host with space:443"), None);
+        assert_eq!(parse_probe_target("noPort"), None);
     }
 }
