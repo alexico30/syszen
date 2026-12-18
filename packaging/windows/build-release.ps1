@@ -42,7 +42,8 @@ try {
     Copy-Item "target\release\syszen.exe", "README.md", "README.windows.md", "CHANGELOG.md", "LICENSE" $Stage
     Copy-Item "config\syszen.conf.example" (Join-Path $Stage "syszen.conf.example")
     Copy-Item -Recurse "assets" (Join-Path $Stage "assets")
-    Copy-Item -Recurse "packaging\windows" (Join-Path $Stage "packaging-windows")
+    New-Item -ItemType Directory -Force (Join-Path $Stage "packaging") | Out-Null
+    Copy-Item -Recurse "packaging\windows" (Join-Path $Stage "packaging\windows")
 
     $ZipPath = Join-Path $Dist "syszen-$Version-windows-x86_64.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

@@ -112,24 +112,28 @@ fn creation_matches(expected: u64, actual: u64) -> bool {
     expected != 0 && expected == actual
 }
 
-fn priority_already_applied(applied: &HashMap<Key, u32>, key: Key, priority_class: u32) -> bool {
-    applied.get(&key) == Some(&priority_class)
-}
-
 fn eco_already_applied(applied: &HashMap<Key, EcoState>, key: Key, desired: EcoState) -> bool {
     applied.get(&key) == Some(&desired)
 }
 
 fn priority_rank(priority_class: u32) -> u8 {
     match priority_class {
-        0x0000_0040 => 0, // IDLE_PRIORITY_CLASS
-        0x0000_4000 => 1, // BELOW_NORMAL_PRIORITY_CLASS
-        0x0000_0020 => 2, // NORMAL_PRIORITY_CLASS
-        0x0000_8000 => 3, // ABOVE_NORMAL_PRIORITY_CLASS
-        0x0000_0080 => 4, // HIGH_PRIORITY_CLASS
-        0x0000_0100 => 5, // REALTIME_PRIORITY_CLASS
+        IDLE_PRIORITY_CLASS => 0,
+        BELOW_NORMAL_PRIORITY_CLASS => 1,
+        NORMAL_PRIORITY_CLASS => 2,
+        ABOVE_NORMAL_PRIORITY_CLASS => 3,
+        HIGH_PRIORITY_CLASS => 4,
+        REALTIME_PRIORITY_CLASS => 5,
         _ => 2,
     }
+}
+
+fn priority_at_least(current: u32, minimum: u32) -> bool {
+    priority_rank(current) >= priority_rank(minimum)
+}
+
+fn priority_at_most(current: u32, maximum: u32) -> bool {
+    priority_rank(current) <= priority_rank(maximum)
 }
 
 fn valid_priority(value: u32) -> bool {
@@ -307,14 +311,14 @@ fn parse_journal(text: &str) -> Option<JournalState> {
                 last_p = Some(key);
                 let original = u32::try_from(parse_u64_token(f[3])?)
                     .ok()
-                    .filter(|v| *v != 0)?;
+                    .filter(|v| valid_priority(*v))?;
                 let prev = if f[4] == "-" {
                     None
                 } else {
                     Some(
                         u32::try_from(parse_u64_token(f[4])?)
                             .ok()
-                            .filter(|v| *v != 0)?,
+                            .filter(|v| valid_priority(*v))?,
                     )
                 };
                 let written = u32::try_from(parse_u64_token(f[5])?).ok()?;
@@ -728,28 +732,68 @@ impl ProcessTweaks {
         Ok(())
     }
 
-    pub fn set_priority_saved(
+    pub fn set_priority_saved_at_least(
         &mut self,
         pid: u32,
         creation_100ns: u64,
         priority_class: u32,
     ) -> io::Result<()> {
+        self.set_priority_saved_bounded(pid, creation_100ns, priority_class, true)
+    }
+
+    pub fn set_priority_saved_at_most(
+        &mut self,
+        pid: u32,
+        creation_100ns: u64,
+        priority_class: u32,
+    ) -> io::Result<()> {
+        self.set_priority_saved_bounded(pid, creation_100ns, priority_class, false)
+    }
+
+    fn set_priority_saved_bounded(
+        &mut self,
+        pid: u32,
+        creation_100ns: u64,
+        priority_class: u32,
+        at_least: bool,
+    ) -> io::Result<()> {
         let key = (pid, creation_100ns);
-        if priority_already_applied(&self.applied_priorities, key, priority_class) {
-            return Ok(());
+        if let Some(&applied) = self.applied_priorities.get(&key) {
+            if (at_least && priority_at_least(applied, priority_class))
+                || (!at_least && priority_at_most(applied, priority_class))
+            {
+                return Ok(());
+            }
         }
-        match self.priorities.get_mut(&key) {
+        let desired = match self.priorities.get_mut(&key) {
             Some(rec) => {
+                let desired = if at_least {
+                    if priority_rank(rec.original) > priority_rank(priority_class) {
+                        rec.original
+                    } else {
+                        priority_class
+                    }
+                } else if priority_rank(rec.original) < priority_rank(priority_class) {
+                    rec.original
+                } else {
+                    priority_class
+                };
                 if rec.prev.is_none() {
                     rec.prev = Some(rec.written);
                 }
-                rec.written = priority_class;
+                rec.written = desired;
+                desired
             }
             None => {
                 let handle = open_verified_process(pid, creation_100ns, PROCESS_SET_INFORMATION)?;
                 let current = unsafe { GetPriorityClass(handle.as_raw()) };
                 if current == 0 {
                     return Err(last_os_error());
+                }
+                if (at_least && priority_at_least(current, priority_class))
+                    || (!at_least && priority_at_most(current, priority_class))
+                {
+                    return Ok(());
                 }
                 self.priorities.insert(
                     key,
@@ -759,26 +803,10 @@ impl ProcessTweaks {
                         written: priority_class,
                     },
                 );
+                priority_class
             }
-        }
-        self.queue(PendingOp::Priority {
-            key,
-            desired: priority_class,
-        })
-    }
-
-    pub fn set_priority_saved_stronger_or_equal(
-        &mut self,
-        pid: u32,
-        creation_100ns: u64,
-        priority_class: u32,
-    ) -> io::Result<()> {
-        if let Some(&applied) = self.applied_priorities.get(&(pid, creation_100ns)) {
-            if priority_rank(applied) < priority_rank(priority_class) {
-                return Ok(());
-            }
-        }
-        self.set_priority_saved(pid, creation_100ns, priority_class)
+        };
+        self.queue(PendingOp::Priority { key, desired })
     }
 
     pub fn set_eco_qos(&mut self, pid: u32, creation_100ns: u64, enable: bool) -> io::Result<()> {
@@ -968,24 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn applied_state_cache_only_hits_same_state() {
-        let mut priorities = HashMap::new();
-        priorities.insert((7, 99), ABOVE_NORMAL_PRIORITY_CLASS);
-        assert!(priority_already_applied(
-            &priorities,
-            (7, 99),
-            ABOVE_NORMAL_PRIORITY_CLASS
-        ));
-        assert!(!priority_already_applied(
-            &priorities,
-            (7, 99),
-            BELOW_NORMAL_PRIORITY_CLASS
-        ));
-        assert!(!priority_already_applied(
-            &priorities,
-            (7, 100),
-            ABOVE_NORMAL_PRIORITY_CLASS
-        ));
+    fn applied_eco_cache_only_hits_same_state() {
         let mut eco = HashMap::new();
         eco.insert((7, 99), EcoState::ON);
         assert!(eco_already_applied(&eco, (7, 99), EcoState::ON));
@@ -1000,6 +1011,26 @@ mod tests {
         assert!(
             priority_rank(BELOW_NORMAL_PRIORITY_CLASS) < priority_rank(ABOVE_NORMAL_PRIORITY_CLASS)
         );
+        assert!(priority_at_least(
+            HIGH_PRIORITY_CLASS,
+            ABOVE_NORMAL_PRIORITY_CLASS
+        ));
+        assert!(priority_at_least(
+            REALTIME_PRIORITY_CLASS,
+            ABOVE_NORMAL_PRIORITY_CLASS
+        ));
+        assert!(!priority_at_least(
+            NORMAL_PRIORITY_CLASS,
+            ABOVE_NORMAL_PRIORITY_CLASS
+        ));
+        assert!(priority_at_most(
+            IDLE_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS
+        ));
+        assert!(!priority_at_most(
+            NORMAL_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS
+        ));
     }
 
     #[test]

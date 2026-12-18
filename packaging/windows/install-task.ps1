@@ -1,14 +1,24 @@
 param(
-    [string]$ExePath = (Join-Path $PSScriptRoot "..\..\target\release\syszen.exe"),
+    [string]$ExePath = "",
     [ValidateRange(0, 3600)]
     [int]$DelaySeconds = 15
 )
 
 $ErrorActionPreference = "Stop"
-if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-    throw "syszen.exe was not found at '$ExePath'. Build it first from the repository root (cargo build --release --locked) or run packaging/windows/bootstrap.ps1."
+if ($ExePath) {
+    $Candidates = @($ExePath)
+} else {
+    $Candidates = @(
+        (Join-Path $PSScriptRoot "..\..\target\release\syszen.exe"),
+        (Join-Path $PSScriptRoot "..\..\syszen.exe"),
+        (Join-Path $PSScriptRoot "..\syszen.exe")
+    )
 }
-$Resolved = (Resolve-Path -LiteralPath $ExePath).Path
+$Found = $Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $Found) {
+    throw "syszen.exe was not found. Checked: $($Candidates -join '; '). Build it first from the repository root (cargo build --release --locked), run packaging/windows/bootstrap.ps1, or pass -ExePath <path-to-syszen.exe>."
+}
+$Resolved = (Resolve-Path -LiteralPath $Found).Path
 $TaskName = "syszen-user-daemon"
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 

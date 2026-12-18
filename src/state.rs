@@ -199,10 +199,8 @@ impl Default for StateSnapshot {
 }
 
 pub fn state_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("syszen-state.json");
-        }
+    if let Some(dir) = crate::config::env_dir("XDG_RUNTIME_DIR") {
+        return dir.join("syszen-state.json");
     }
     #[cfg(target_os = "linux")]
     {
@@ -215,12 +213,8 @@ pub fn state_path() -> PathBuf {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            if !local.is_empty() {
-                return PathBuf::from(local)
-                    .join("syszen")
-                    .join("syszen-state.json");
-            }
+        if let Some(local) = crate::config::env_dir("LOCALAPPDATA") {
+            return local.join("syszen").join("syszen-state.json");
         }
         std::env::temp_dir().join("syszen-state.json")
     }

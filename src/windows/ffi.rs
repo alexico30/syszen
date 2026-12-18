@@ -22,6 +22,8 @@ pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x0000_0100;
 pub const THREAD_PRIORITY_LOWEST: i32 = -2;
 pub const THREAD_PRIORITY_NORMAL: i32 = 0;
 pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
@@ -38,6 +40,10 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_CLASS: u32 = 20;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const EVENT_MODIFY_STATE: u32 = 0x0002;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 258;
 
 pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -344,6 +350,8 @@ extern "system" {
         name: *const u16,
     ) -> HANDLE;
     pub fn SetEvent(event: HANDLE) -> BOOL;
+    pub fn ResetEvent(event: HANDLE) -> BOOL;
+    pub fn OpenEventW(access: u32, inherit: BOOL, name: *const u16) -> HANDLE;
     pub fn CreateMutexW(attrs: *const c_void, initial_owner: BOOL, name: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn QueryPerformanceCounter(count: *mut i64) -> BOOL;

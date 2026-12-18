@@ -64,7 +64,7 @@ fn print_help() {
     {
         println!("  completions <sh>    generate shell completions (powershell|bash|zsh|fish)");
         println!("  clean               audit/clean temp & shader caches (dry-run unless --apply)");
-        println!("  daemon              run Win32 background governor (--foreground)");
+        println!("  daemon [--foreground|stop]  run Win32 governor or stop it gracefully");
     }
     println!("  help                show this help");
     println!();
@@ -111,7 +111,7 @@ fn run() -> i32 {
                 if command.is_some() {
                     if matches!(
                         command.as_deref(),
-                        Some("explain" | "config" | "completions" | "export-html")
+                        Some("explain" | "config" | "completions" | "export-html" | "daemon")
                     ) && extra_arg.is_none()
                     {
                         extra_arg = Some(arg);
@@ -126,7 +126,7 @@ fn run() -> i32 {
             other => {
                 if matches!(
                     command.as_deref(),
-                    Some("explain" | "config" | "completions" | "export-html")
+                    Some("explain" | "config" | "completions" | "export-html" | "daemon")
                 ) && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
@@ -163,7 +163,28 @@ fn run() -> i32 {
         "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
         "bench" => cli::cmd_bench(json),
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
-        "daemon" => daemon::run_daemon(cfg, foreground),
+        "daemon" => {
+            #[cfg(target_os = "windows")]
+            {
+                match extra_arg.as_deref() {
+                    None => daemon::run_daemon(cfg, foreground),
+                    Some("stop") => daemon::stop_daemon(),
+                    Some(other) => {
+                        eprintln!("syszen daemon: unknown argument '{other}' (expected stop)");
+                        2
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if extra_arg.is_some() {
+                    eprintln!("syszen daemon: unexpected argument");
+                    2
+                } else {
+                    daemon::run_daemon(cfg, foreground)
+                }
+            }
+        }
         _ => 2,
     }
 }

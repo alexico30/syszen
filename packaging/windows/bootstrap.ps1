@@ -213,24 +213,49 @@ if (-not (Test-Path -LiteralPath $configPath)) {
     Write-Host "Keeping existing config: $configPath"
 }
 
-$stoppedDaemon = $false
+$exePath = Join-Path $Root "target/release/syszen.exe"
 $existingTask = Get-ScheduledTask -TaskName "syszen-user-daemon" -ErrorAction SilentlyContinue
-if ($existingTask -and $existingTask.State -eq "Running") {
-    Write-Step "Stopping running 'syszen-user-daemon' task before rebuild..."
-    Stop-ScheduledTask -TaskName "syszen-user-daemon" -ErrorAction SilentlyContinue
-    $stoppedDaemon = $true
-}
-$runningProcs = Get-Process -Name "syszen" -ErrorAction SilentlyContinue | Where-Object {
-    try { $_.Path -and $_.Path.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
-}
-if ($runningProcs) {
-    foreach ($proc in $runningProcs) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+$taskRunning = $existingTask -and $existingTask.State -eq "Running"
+$exactProcs = @(Get-Process -Name "syszen" -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and [string]::Equals($_.Path, $exePath, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+})
+if ($taskRunning -or $exactProcs.Count -gt 0) {
+    Write-Step "Stopping running syszen daemon gracefully before rebuild..."
+    $stopExe = $null
+    if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+        $stopExe = $exePath
+    } elseif ($existingTask) {
+        $actions = @($existingTask.Actions)
+        if ($actions.Count -gt 0 -and $actions[0].Execute -and (Test-Path -LiteralPath $actions[0].Execute -PathType Leaf)) {
+            $stopExe = $actions[0].Execute
+        }
     }
-    $stoppedDaemon = $true
-}
-if ($stoppedDaemon) {
-    Start-Sleep -Milliseconds 400
+    $graceful = $false
+    if ($stopExe) {
+        & $stopExe daemon stop
+        $graceful = ($LASTEXITCODE -eq 0)
+    }
+    if (-not $graceful) {
+        Write-Warning "Graceful daemon stop was not confirmed; using the scheduled task / exact daemon executable as a fallback. Applied tweaks will be recovered from the journal on the next daemon start."
+        if ($taskRunning) {
+            Stop-ScheduledTask -TaskName "syszen-user-daemon" -ErrorAction SilentlyContinue
+        }
+        foreach ($proc in $exactProcs) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $remaining = $exactProcs
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $remaining = @(Get-Process -Name "syszen" -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -and [string]::Equals($_.Path, $exePath, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+        })
+        if ($remaining.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($remaining.Count -gt 0) {
+        throw "The syszen daemon executable is still running ($exePath), so it cannot be rebuilt safely. Stop it and run bootstrap again."
+    }
 }
 
 Write-Step "Building syszen (release)..."
@@ -238,7 +263,6 @@ Write-Step "Building syszen (release)..."
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed, exit code $LASTEXITCODE."
 }
-$exePath = Join-Path $Root "target/release/syszen.exe"
 if (-not (Test-Path -LiteralPath $exePath)) {
     throw "Build finished but $exePath was not produced."
 }

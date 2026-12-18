@@ -39,10 +39,8 @@ unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("syszen");
-        }
+    if let Some(local) = crate::config::env_dir("LOCALAPPDATA") {
+        return local.join("syszen");
     }
     std::env::temp_dir().join("syszen")
 }
@@ -200,50 +198,87 @@ fn write_stutter_incident(mode: &str, inc: &StutterIncident) {
     append_incident_line(&(line + "\n"));
 }
 
+const DAEMON_MUTEX_NAME: &str = "Local\\syszen-user-daemon";
+const DAEMON_STOP_EVENT_NAME: &str = "Local\\syszen-user-daemon-stop";
+const DAEMON_DONE_EVENT_NAME: &str = "Local\\syszen-user-daemon-done";
+
+fn wide_name(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain([0]).collect()
+}
+
+pub fn stop_daemon() -> i32 {
+    let stop_name = wide_name(DAEMON_STOP_EVENT_NAME);
+    let stop_raw = unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, 0, stop_name.as_ptr()) };
+    let Some(stop_event) = OwnedHandle::from_raw(stop_raw) else {
+        eprintln!("syszen: Windows daemon is not running (stop event unavailable)");
+        return 1;
+    };
+    let done_name = wide_name(DAEMON_DONE_EVENT_NAME);
+    let done_raw = unsafe { OpenEventW(SYNCHRONIZE, 0, done_name.as_ptr()) };
+    let done_event = OwnedHandle::from_raw(done_raw);
+    if unsafe { SetEvent(stop_event.as_raw()) } == 0 {
+        eprintln!("syszen: failed to signal Windows daemon stop");
+        return 1;
+    }
+    let Some(done_event) = done_event else {
+        eprintln!("syszen: stop was signalled, but daemon completion could not be confirmed");
+        return 1;
+    };
+    match unsafe { WaitForSingleObject(done_event.as_raw(), 15_000) } {
+        WAIT_OBJECT_0 => {
+            println!("syszen Windows daemon stopped and restored its tweaks");
+            0
+        }
+        WAIT_TIMEOUT => {
+            eprintln!("syszen: Windows daemon did not finish restoring within 15 seconds");
+            1
+        }
+        _ => {
+            eprintln!("syszen: failed while waiting for Windows daemon to stop");
+            1
+        }
+    }
+}
+
 pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
-    const DAEMON_MUTEX_NAME: [u16; 25] = [
-        b'L' as u16,
-        b'o' as u16,
-        b'c' as u16,
-        b'a' as u16,
-        b'l' as u16,
-        b'\\' as u16,
-        b's' as u16,
-        b'y' as u16,
-        b's' as u16,
-        b'z' as u16,
-        b'e' as u16,
-        b'n' as u16,
-        b'-' as u16,
-        b'u' as u16,
-        b's' as u16,
-        b'e' as u16,
-        b'r' as u16,
-        b'-' as u16,
-        b'd' as u16,
-        b'a' as u16,
-        b'e' as u16,
-        b'm' as u16,
-        b'o' as u16,
-        b'n' as u16,
-        0,
-    ];
-    let mutex_raw = unsafe { CreateMutexW(ptr::null(), 0, DAEMON_MUTEX_NAME.as_ptr()) };
-    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let _instance_mutex = OwnedHandle::from_raw(mutex_raw);
-    if already_running {
+    let mutex_name = wide_name(DAEMON_MUTEX_NAME);
+    let mutex_raw = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+    let mutex_error = unsafe { GetLastError() };
+    let Some(_instance_mutex) = OwnedHandle::from_raw(mutex_raw) else {
+        eprintln!("syszen: failed to create daemon mutex (error {mutex_error})");
+        return 1;
+    };
+    if mutex_error == ERROR_ALREADY_EXISTS {
         eprintln!("syszen: another daemon instance is already running");
         return 1;
     }
 
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-    let stop_raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-    let stop_event = OwnedHandle::from_raw(stop_raw);
-    if let Some(ref ev) = stop_event {
-        STOP_EVENT.store(ev.as_raw(), Ordering::Release);
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-        }
+    let stop_name = wide_name(DAEMON_STOP_EVENT_NAME);
+    let stop_raw = unsafe { CreateEventW(ptr::null(), 1, 0, stop_name.as_ptr()) };
+    let stop_error = unsafe { GetLastError() };
+    let Some(stop_event) = OwnedHandle::from_raw(stop_raw) else {
+        eprintln!("syszen: failed to create daemon stop event (error {stop_error})");
+        return 1;
+    };
+    let done_name = wide_name(DAEMON_DONE_EVENT_NAME);
+    let done_raw = unsafe { CreateEventW(ptr::null(), 1, 0, done_name.as_ptr()) };
+    let done_error = unsafe { GetLastError() };
+    let Some(done_event) = OwnedHandle::from_raw(done_raw) else {
+        eprintln!("syszen: failed to create daemon done event (error {done_error})");
+        return 1;
+    };
+    if unsafe { ResetEvent(stop_event.as_raw()) } == 0
+        || unsafe { ResetEvent(done_event.as_raw()) } == 0
+    {
+        eprintln!("syszen: failed to reset daemon stop events");
+        return 1;
+    }
+    STOP_EVENT.store(stop_event.as_raw(), Ordering::Release);
+    if unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) } == 0 {
+        STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
+        eprintln!("syszen: failed to install console control handler");
+        return 1;
     }
 
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -269,6 +304,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             Ok(tweaks) => tweaks,
             Err(e) => {
                 eprintln!("syszen: tweaks journal recovery failed: {e}");
+                unsafe {
+                    SetConsoleCtrlHandler(Some(ctrl_handler), 0);
+                }
+                STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
+                unsafe {
+                    SetEvent(done_event.as_raw());
+                }
                 return 1;
             }
         }
@@ -367,7 +409,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             if !cfg.dry_run {
                 let game = is_game_process_cfg(p, &cfg.game_whitelist);
                 if gaming_mode && game {
-                    let _ = tweaks.set_priority_saved(
+                    let _ = tweaks.set_priority_saved_at_least(
                         p.pid,
                         p.creation_100ns,
                         ABOVE_NORMAL_PRIORITY_CLASS,
@@ -380,11 +422,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     if let Some(priority) =
                         background_priority(cfg.aggressiveness, gaming_mode, deferrable)
                     {
-                        let _ = tweaks.set_priority_saved_stronger_or_equal(
-                            p.pid,
-                            p.creation_100ns,
-                            priority,
-                        );
+                        let _ =
+                            tweaks.set_priority_saved_at_most(p.pid, p.creation_100ns, priority);
                     }
                     let _ = tweaks.set_eco_qos(
                         p.pid,
@@ -693,7 +732,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                                         BELOW_NORMAL_PRIORITY_CLASS
                                     };
                                     if tweaks
-                                        .set_priority_saved(bg.pid, bg.creation_100ns, prio)
+                                        .set_priority_saved_at_most(bg.pid, bg.creation_100ns, prio)
                                         .is_ok()
                                     {
                                         stutter.record_action_with_verify(
@@ -791,10 +830,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
 
         let wait_ms = tick_ms as u32;
-        if let Some(ref ev) = stop_event {
-            unsafe { WaitForSingleObject(ev.as_raw(), wait_ms) };
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(wait_ms)));
+        if unsafe { WaitForSingleObject(stop_event.as_raw(), wait_ms) } == WAIT_OBJECT_0 {
+            STOP_REQUESTED.store(true, Ordering::SeqCst);
         }
     }
 
@@ -808,13 +845,15 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let _ = fs::remove_file(policy_state_path());
     let _ = fs::remove_file(telemetry_state_path());
     let _ = fs::remove_file(lock_path());
-    if stop_event.is_some() {
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 0);
-        }
+    unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), 0);
     }
     STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
+    unsafe {
+        SetEvent(done_event.as_raw());
+    }
     drop(stop_event);
+    drop(done_event);
     0
 }
 
