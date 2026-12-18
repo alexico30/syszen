@@ -114,7 +114,8 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, LICENSE $stage/
           Copy-Item config/syszen.conf.example "$stage/syszen.conf.example"
-          Copy-Item -Recurse packaging/windows "$stage/packaging-windows"
+          New-Item -ItemType Directory -Force "$stage/packaging" | Out-Null
+          Copy-Item -Recurse packaging/windows "$stage/packaging/windows"
           Copy-Item -Recurse assets "$stage/assets"
           Compress-Archive -Path $stage -DestinationPath "dist/syszen-$version-x86_64-pc-windows-msvc.zip"
       - uses: actions/upload-artifact@v4
