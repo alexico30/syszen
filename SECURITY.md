@@ -16,6 +16,10 @@ On Windows, `syszen` runs as a limited interactive Scheduled Task rather than as
 
 The helper socket is mode `0666` deliberately: the daemon is a per-user service and no dedicated `syszen` group is provisioned, so any desktop user must be able to connect, and tightening the mode without group provisioning would break the daemon's access. Connection alone grants nothing. Every request is strictly validated per command (magic, version, flags, field ranges and attached-descriptor rules) before authorization, rate limiting or any side effect; malformed, truncated or oversized packets are rejected without changing state. Expensive work is flood-bounded: `process_madvise` has a per-peer token bucket, ZRAM compact/recompress and a fresh hardware apply have cooldowns returning `EAGAIN` (which the daemon treats as a batch-stopping backoff), while ping, the current owner's heartbeat and restore are exempt so rollback is never delayed.
 
+## Supported Versions
+
+Only the latest published release is supported with security fixes. Older releases should upgrade before reporting an issue that may already be fixed.
+
 ## Reporting a Vulnerability
 
 If you discover a privilege escalation, TOCTOU, symlink, DNS-rebinding, or crash vulnerability:

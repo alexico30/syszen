@@ -10,6 +10,8 @@ Thank you for helping improve `syszen`!
 
 ## Development Workflow
 
+CI and releases build with current stable Rust. No older MSRV is declared until a dedicated CI job actually builds with that toolchain.
+
 ```bash
 # Format, lint cleanly, and run all unit + integration tests
 cargo fmt --all -- --check
@@ -28,4 +30,5 @@ Before opening a Pull Request:
 - **Major releases** (`2.0.0`, …) are reserved for breaking config, CLI, protocol, or architecture changes.
 - Common changes land in `main` first, then merge into `my-pc` and `windows` while preserving each branch overlay.
 - Every release updates `Cargo.toml`/`Cargo.lock`, `CHANGELOG.md`, `.github/release-notes/vX.Y.Z.md`, README/assets version strings, and branch-specific version defaults (`packaging/arch/PKGBUILD`, `packaging/windows/build-release.ps1`).
+- Before approval, verify the exact archive layouts locally where possible; CI repeats the Linux and Windows archive-layout smoke checks, and the release workflow verifies all three archives, branch overlays, binary versions, artifact count, and SHA-256 checksums before publishing. Build jobs run with read-only repository permissions; only the publish job receives `contents: write`.
 - Passing checks does not by itself authorize publication. Push branches, create or push tags, and publish a GitHub Release only after explicit maintainer approval for that release. After approval, tag `my-pc` as `mypc-vX.Y.Z` and `windows` as `windows-vX.Y.Z`, push those tags first, then tag `main` as `vX.Y.Z` last; the `vX.Y.Z` tag publishes one GitHub Release with patch notes and Linux, `my-pc`, and Windows artifacts.
