@@ -1,7 +1,7 @@
 use crate::config::{env_dir, Config};
-use crate::metrics::{collect_metrics, SystemMetrics};
+use crate::metrics::{collect_metrics_with_scratch, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
-use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
+use crate::procfs::{collect_procs_light, collect_procs_light_into, enrich_proc, ProcEntry};
 use crate::state::state_path;
 use crate::sys::{
     acquire_flock, clock_ticks_per_second, current_uid, disk_free_bytes, now_monotonic_ms,
@@ -282,6 +282,8 @@ struct DaemonTelemetry {
     last_telemetry_ms: u64,
     last_telemetry_check_ms: u64,
     last_telemetry_hash: u64,
+    metrics_scratch: String,
+    procs: Vec<ProcEntry>,
 }
 
 #[derive(Default)]
@@ -489,8 +491,14 @@ fn tick_once(
     wake_jitter_ms: f64,
     force_doctor: bool,
 ) -> Mode {
-    let m = collect_metrics();
-    let mut procs = collect_procs_light(Some(current_uid()));
+    let mut scratch = std::mem::take(&mut telemetry.metrics_scratch);
+    if scratch.capacity() < 8192 {
+        scratch.reserve(8192 - scratch.len());
+    }
+    let m = collect_metrics_with_scratch(&mut scratch);
+    telemetry.metrics_scratch = scratch;
+    let mut procs = std::mem::take(&mut telemetry.procs);
+    collect_procs_light_into(Some(current_uid()), &mut procs);
     let mode = policy.tick(&m, &mut procs);
     let now_ms = now_monotonic_ms();
     let mode_changed = prev_mode.is_some_and(|pm| pm != mode);
@@ -682,6 +690,7 @@ fn tick_once(
         }
         notify_issues(&issues, mode, enable_notify, notify_last, children);
     }
+    telemetry.procs = procs;
     mode
 }
 

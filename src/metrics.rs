@@ -840,33 +840,39 @@ fn collect_power_supply(scratch: &mut String) -> PowerSupplyInfo {
 
 pub fn collect_metrics() -> SystemMetrics {
     let mut scratch = String::with_capacity(8192);
+    collect_metrics_with_scratch(&mut scratch)
+}
+
+/// Same collection as `collect_metrics`, reusing the caller's scratch
+/// buffer for the many small `/proc` and `/sys` reads of one tick.
+pub fn collect_metrics_with_scratch(scratch: &mut String) -> SystemMetrics {
     let (cpu_model, k10temp_c) = collect_cpu_info();
     SystemMetrics {
         cpu_model,
         k10temp_c,
-        psi_cpu: read_str_into("/proc/pressure/cpu", &mut scratch)
+        psi_cpu: read_str_into("/proc/pressure/cpu", scratch)
             .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_mem: read_str_into("/proc/pressure/memory", &mut scratch)
+        psi_mem: read_str_into("/proc/pressure/memory", scratch)
             .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_io: read_str_into("/proc/pressure/io", &mut scratch)
+        psi_io: read_str_into("/proc/pressure/io", scratch)
             .map(parse_psi_str)
             .unwrap_or_default(),
-        psi_irq: read_str_into("/proc/pressure/irq", &mut scratch)
+        psi_irq: read_str_into("/proc/pressure/irq", scratch)
             .map(parse_psi_str)
             .unwrap_or_default(),
-        mem: collect_meminfo(&mut scratch),
-        vmstat: collect_vmstat(&mut scratch),
-        zram: collect_zram(&mut scratch),
-        swaps: collect_swaps(&mut scratch),
-        gpus: collect_gpus(&mut scratch),
-        nvmes: collect_nvmes(&mut scratch),
-        io_weight_effective: read_str_into("/sys/fs/cgroup/io.cost.qos", &mut scratch)
+        mem: collect_meminfo(scratch),
+        vmstat: collect_vmstat(scratch),
+        zram: collect_zram(scratch),
+        swaps: collect_swaps(scratch),
+        gpus: collect_gpus(scratch),
+        nvmes: collect_nvmes(scratch),
+        io_weight_effective: read_str_into("/sys/fs/cgroup/io.cost.qos", scratch)
             .map(iocost_enabled)
             .unwrap_or(false),
-        sched: collect_sched(&mut scratch),
-        power: collect_power_supply(&mut scratch),
+        sched: collect_sched(scratch),
+        power: collect_power_supply(scratch),
     }
 }
 
