@@ -3,6 +3,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::sys::page_size_bytes;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcKey {
     pub pid: i32,
@@ -139,6 +141,15 @@ fn extract_cmdline_from_bytes(buf: &[u8]) -> String {
     while end > start && matches!(slice[end - 1], 0 | b' ') {
         end -= 1;
     }
+    let mut bytes = slice[start..end].to_vec();
+    for b in &mut bytes {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    if let Ok(s) = String::from_utf8(bytes) {
+        return s;
+    }
     let mut s = String::with_capacity(end - start);
     for &b in &slice[start..end] {
         s.push(if b == 0 { ' ' } else { b as char });
@@ -157,7 +168,7 @@ pub fn read_pid_uid(pid: i32) -> Option<u32> {
 
 pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     let mut out = Vec::with_capacity(256);
-    let page_kb = 4u64;
+    let page_kb = (page_size_bytes() / 1024).max(1);
     let Ok(rd) = fs::read_dir("/proc") else {
         return out;
     };
@@ -166,19 +177,26 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
+        let mut pid = 0i32;
+        let mut valid_pid = !s.is_empty();
+        for b in s.bytes() {
+            if !b.is_ascii_digit() {
+                valid_pid = false;
+                break;
+            }
+            let Some(next) = pid
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as i32))
+            else {
+                valid_pid = false;
+                break;
+            };
+            pid = next;
+        }
+        if !valid_pid || pid <= 1 {
             continue;
         }
-        let Ok(pid) = s.parse::<i32>() else {
-            continue;
-        };
-        if pid <= 1 {
-            continue;
-        }
-        dir_buf.clear();
-        dir_buf.push("/proc");
-        dir_buf.push(s);
-        let Ok(meta) = fs::metadata(&dir_buf) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         let uid = meta.uid();
@@ -187,6 +205,9 @@ pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
                 continue;
             }
         }
+        dir_buf.clear();
+        dir_buf.push("/proc");
+        dir_buf.push(s);
         dir_buf.push("stat");
         if !read_small_file(&dir_buf, &mut scratch) {
             continue;
