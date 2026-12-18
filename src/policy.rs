@@ -162,12 +162,11 @@ impl ProcState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
+struct Candidate<'a> {
     pid: i32,
     starttime: u64,
-    comm: String,
-    cgroup: String,
+    comm: &'a str,
+    cgroup: &'a str,
     role: Role,
     resident_pss_kb: u64,
     anon_pss_kb: u64,
@@ -175,7 +174,7 @@ struct Candidate {
     idle_ms: u64,
 }
 
-impl Candidate {
+impl Candidate<'_> {
     fn score(&self) -> u128 {
         // MADV_COLD/PAGEOUT act on anonymous pages; file PSS is mostly a
         // cgroup-reclaim opportunity, so it must not outrank real anon.
@@ -924,11 +923,21 @@ impl PolicyEngine {
         self.cfg.enable_janitor
     }
 
-    pub fn tick(&mut self, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
-        self.tick_at(now_monotonic_ms(), metrics, procs)
+    pub fn tick(&mut self, metrics: &SystemMetrics, procs: &mut [ProcEntry]) -> Mode {
+        self.tick_at_mut(now_monotonic_ms(), metrics, procs)
     }
 
     pub fn tick_at(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
+        let mut owned = procs.to_vec();
+        self.tick_at_mut(now_ms, metrics, &mut owned)
+    }
+
+    fn tick_at_mut(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &mut [ProcEntry],
+    ) -> Mode {
         self.current_now_ms = now_ms;
         self.shutdown_done = false;
         if self.cgroup_mgr.io_weight_effective() != metrics.io_weight_effective {
@@ -938,9 +947,9 @@ impl PolicyEngine {
         }
         self.cgroup_mgr
             .set_io_weight_effective(metrics.io_weight_effective);
-        let owned = self.enriched_copy(now_ms, procs);
-        self.update_proc_states(now_ms, &owned);
-        self.update_profiles(now_ms, &owned);
+        self.enrich_procs(now_ms, procs);
+        self.update_proc_states(now_ms, procs);
+        self.update_profiles(now_ms, procs);
         self.calibrate_refault(now_ms, metrics);
 
         if let Some((prev_us, prev_t)) = self.last_psi_mem_full_us {
@@ -960,13 +969,13 @@ impl PolicyEngine {
         let prev_battery = self.on_battery;
         self.on_battery = metrics.power.on_battery;
         let old_mode = self.mode;
-        let new_mode = self.decide_mode(now_ms, metrics, &owned);
+        let new_mode = self.decide_mode(now_ms, metrics, procs);
         self.mode = new_mode;
         if old_mode != new_mode {
             self.mode_since_ms = now_ms;
         }
 
-        self.apply_roles(now_ms, metrics, &owned, old_mode != new_mode);
+        self.apply_roles(now_ms, metrics, procs, old_mode != new_mode);
 
         if old_mode != new_mode {
             self.stutter.cancel_pending_verify(now_ms);
@@ -977,16 +986,16 @@ impl PolicyEngine {
                     self.cgroup_mgr.clear_source(ClampSource::Thermal);
                 }
             }
-            self.on_mode_transition(old_mode, new_mode, avail_mb, &owned);
+            self.on_mode_transition(old_mode, new_mode, avail_mb, procs);
         } else if new_mode == Mode::Gaming && prev_battery != self.on_battery {
             self.apply_hardware(true);
         }
 
-        self.update_workload_phase(now_ms, metrics, &owned);
+        self.update_workload_phase(now_ms, metrics, procs);
         self.update_io_governor(now_ms, metrics);
         self.update_refault_halt(now_ms, metrics);
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
-        self.apply_oom_scores(now_ms, &owned);
+        self.apply_oom_scores(now_ms, procs);
 
         if new_mode == Mode::Gaming {
             self.update_thermal_backoff(now_ms, metrics);
@@ -995,14 +1004,14 @@ impl PolicyEngine {
             self.thermal_hot_since_ms = None;
             self.thermal_cool_since_ms = None;
             self.thermal_horizon_tier = 0;
-            self.memory_pressure_tick(now_ms, metrics, avail_mb, &owned);
+            self.memory_pressure_tick(now_ms, metrics, avail_mb, procs);
         }
 
-        self.update_predictive_psi(now_ms, metrics, &owned);
-        self.update_topology_steering(now_ms, &owned);
+        self.update_predictive_psi(now_ms, metrics, procs);
+        self.update_topology_steering(now_ms, procs);
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
-        self.observe_stutter_sample(now_ms, metrics, &owned);
+        self.observe_stutter_sample(now_ms, metrics, procs);
         self.prune_states(now_ms);
         self.self_flush_profiles(now_ms);
         self.mode
@@ -1957,10 +1966,9 @@ impl PolicyEngine {
         );
     }
 
-    fn enriched_copy(&mut self, now_ms: u64, procs: &[ProcEntry]) -> Vec<ProcEntry> {
-        let mut owned = procs.to_vec();
+    fn enrich_procs(&mut self, now_ms: u64, procs: &mut [ProcEntry]) {
         let current_keys: HashSet<(i32, u64)> =
-            owned.iter().map(|p| (p.pid, p.starttime)).collect();
+            procs.iter().map(|p| (p.pid, p.starttime)).collect();
         self.enrich_cache.retain(|key, cached| {
             current_keys.contains(key) && now_ms.saturating_sub(cached.attempted_at_ms) < 120_000
         });
@@ -1970,13 +1978,13 @@ impl PolicyEngine {
             && self.gaming_candidate_since.is_none()
             && self.gaming_absent_since.is_none();
         let (ttl_ms, refresh_budget) = pss_refresh_policy(calm);
-        let mut heavy: Vec<usize> = owned
+        let mut heavy: Vec<usize> = procs
             .iter()
             .enumerate()
             .filter(|(_, p)| p.rss_kb >= self.cfg.effective_min_rss_kb() && !p.enriched)
             .map(|(idx, _)| idx)
             .collect();
-        heavy.sort_by(|a, b| owned[*b].rss_kb.cmp(&owned[*a].rss_kb));
+        heavy.sort_by(|a, b| procs[*b].rss_kb.cmp(&procs[*a].rss_kb));
         let mut stale = Vec::new();
         for idx in heavy.into_iter().take(25) {
             // Classification comes first and uses a fresh executable.
@@ -1986,50 +1994,49 @@ impl PolicyEngine {
             // because of a transient /proc error. Only Background
             // candidates consume PSS in memory actions, so a game or
             // desktop shell no longer pays for a smaps_rollup walk.
-            let key = (owned[idx].pid, owned[idx].starttime);
-            if !read_proc_exe(&mut owned[idx]) && owned[idx].exe.is_empty() {
+            let key = (procs[idx].pid, procs[idx].starttime);
+            if !read_proc_exe(&mut procs[idx]) && procs[idx].exe.is_empty() {
                 if let Some(cached) = self.enrich_cache.get(&key) {
-                    owned[idx].exe = cached.exe.clone();
+                    procs[idx].exe = cached.exe.clone();
                 }
             }
-            if self.role_for(&owned[idx]) != Role::Background {
+            if self.role_for(&procs[idx]) != Role::Background {
                 continue;
             }
             let cached = self
                 .enrich_cache
                 .get(&key)
                 .cloned()
-                .filter(|cached| cached_pss_matches_exe(&cached.exe, &owned[idx].exe));
+                .filter(|cached| cached_pss_matches_exe(&cached.exe, &procs[idx].exe));
             if let Some(cached) = cached {
-                if owned[idx].exe.is_empty() {
-                    owned[idx].exe = cached.exe.clone();
+                if procs[idx].exe.is_empty() {
+                    procs[idx].exe = cached.exe.clone();
                 }
-                owned[idx].pss_kb = cached.pss_kb;
-                owned[idx].pss_anon_kb = cached.pss_anon_kb;
-                owned[idx].pss_file_kb = cached.pss_file_kb;
-                owned[idx].pss_shmem_kb = cached.pss_shmem_kb;
-                owned[idx].swap_pss_kb = cached.swap_pss_kb;
-                owned[idx].enriched = true;
+                procs[idx].pss_kb = cached.pss_kb;
+                procs[idx].pss_anon_kb = cached.pss_anon_kb;
+                procs[idx].pss_file_kb = cached.pss_file_kb;
+                procs[idx].pss_shmem_kb = cached.pss_shmem_kb;
+                procs[idx].swap_pss_kb = cached.swap_pss_kb;
+                procs[idx].enriched = true;
                 if now_ms.saturating_sub(cached.attempted_at_ms) >= ttl_ms {
-                    stale.push((idx, cached.attempted_at_ms, owned[idx].rss_kb));
+                    stale.push((idx, cached.attempted_at_ms, procs[idx].rss_kb));
                 }
             } else {
                 // First sight and execve stay immediate: the bound applies
                 // to recurring refreshes of known processes, not to the
                 // data a new Background candidate needs for its first
                 // correct dose.
-                self.refresh_pss_cache(&mut owned[idx], now_ms);
+                self.refresh_pss_cache(&mut procs[idx], now_ms);
             }
         }
         for idx in select_pss_refreshes(stale, refresh_budget) {
-            self.refresh_pss_cache(&mut owned[idx], now_ms);
+            self.refresh_pss_cache(&mut procs[idx], now_ms);
         }
-        for proc_entry in &mut owned {
+        for proc_entry in procs {
             if proc_entry.pss_kb == 0 {
                 proc_entry.pss_kb = proc_entry.rss_kb;
             }
         }
-        owned
     }
 
     fn update_proc_states(&mut self, now_ms: u64, procs: &[ProcEntry]) {
@@ -2849,7 +2856,7 @@ impl PolicyEngine {
         }
     }
 
-    fn candidates(&self, now_ms: u64, procs: &[ProcEntry]) -> Vec<Candidate> {
+    fn candidates<'a>(&self, now_ms: u64, procs: &'a [ProcEntry]) -> Vec<Candidate<'a>> {
         procs
             .iter()
             .map(|proc_entry| {
@@ -2860,8 +2867,8 @@ impl PolicyEngine {
                 Candidate {
                     pid: proc_entry.pid,
                     starttime: proc_entry.starttime,
-                    comm: proc_entry.comm.clone(),
-                    cgroup: proc_entry.cgroup.clone(),
+                    comm: &proc_entry.comm,
+                    cgroup: &proc_entry.cgroup,
                     role: self.role_for(proc_entry),
                     resident_pss_kb: proc_entry.pss_kb,
                     anon_pss_kb: attributed_anon_kb(proc_entry),
@@ -2921,7 +2928,7 @@ impl PolicyEngine {
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.resident_pss_kb));
         let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
-        let mut reclaimed: HashSet<String> = HashSet::new();
+        let mut reclaimed: HashSet<&str> = HashSet::new();
         for candidate in candidates {
             if budget == 0 {
                 break;
@@ -2932,17 +2939,17 @@ impl PolicyEngine {
                 req.pid = candidate.pid;
                 req.starttime = candidate.starttime;
                 req.max_bytes = bytes;
-                let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+                let advised = self.send_helper_bytes(req, Some(candidate.pid), candidate.comm);
                 self.cold_bytes_total = self.cold_bytes_total.saturating_add(advised);
                 budget = budget.saturating_sub(bytes);
             }
-            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
+            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup) {
                 let reclaim = if candidate.file_pss_kb >= 128 * 1024 {
                     64 * MIB
                 } else {
                     32 * MIB
                 };
-                self.try_reclaim(&candidate.cgroup, reclaim);
+                self.try_reclaim(candidate.cgroup, reclaim);
             }
         }
     }
@@ -2959,7 +2966,7 @@ impl PolicyEngine {
         candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
         let per_proc = self.scaled_batch_bytes(self.cfg.effective_madv_batch_mb());
         let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
-        let mut reclaimed: HashSet<String> = HashSet::new();
+        let mut reclaimed: HashSet<&str> = HashSet::new();
         for candidate in candidates {
             if budget == 0 {
                 break;
@@ -2970,17 +2977,17 @@ impl PolicyEngine {
                 req.pid = candidate.pid;
                 req.starttime = candidate.starttime;
                 req.max_bytes = bytes;
-                let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+                let advised = self.send_helper_bytes(req, Some(candidate.pid), candidate.comm);
                 self.cold_bytes_total = self.cold_bytes_total.saturating_add(advised);
                 budget = budget.saturating_sub(bytes);
             }
-            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup.clone()) {
+            if !candidate.cgroup.is_empty() && reclaimed.insert(candidate.cgroup) {
                 let reclaim = if candidate.file_pss_kb >= 256 * 1024 {
                     128 * MIB
                 } else {
                     64 * MIB
                 };
-                self.try_reclaim(&candidate.cgroup, reclaim);
+                self.try_reclaim(candidate.cgroup, reclaim);
             }
         }
     }
@@ -3007,9 +3014,9 @@ impl PolicyEngine {
                     && c.anon_pss_kb >= 128 * 1024
                     && !self.profiles.is_pageout_sensitive(&normalize_app_key(
                         if c.cgroup.is_empty() {
-                            &c.comm
+                            c.comm
                         } else {
-                            &c.cgroup
+                            c.cgroup
                         },
                     ))
             })
@@ -3028,13 +3035,13 @@ impl PolicyEngine {
             req.pid = candidate.pid;
             req.starttime = candidate.starttime;
             req.max_bytes = bytes;
-            let advised = self.send_helper_bytes(req, Some(candidate.pid), &candidate.comm);
+            let advised = self.send_helper_bytes(req, Some(candidate.pid), candidate.comm);
             self.pageout_bytes_total = self.pageout_bytes_total.saturating_add(advised);
             if advised > 0 {
                 let app_key = normalize_app_key(if candidate.cgroup.is_empty() {
-                    &candidate.comm
+                    candidate.comm
                 } else {
-                    &candidate.cgroup
+                    candidate.cgroup
                 });
                 if !app_key.is_empty() {
                     self.record_trimmed_app(now_ms, app_key);
@@ -3056,14 +3063,14 @@ impl PolicyEngine {
             .filter(|(_, role)| *role == Role::Background)
             .map(|(cgroup, _)| cgroup.as_str())
             .collect();
-        let retained: HashSet<String> = candidates
+        let retained: HashSet<&str> = candidates
             .iter()
             .filter(|candidate| {
                 candidate.role == Role::Background
-                    && background_scopes.contains(candidate.cgroup.as_str())
-                    && is_bloated_background(&candidate.comm)
+                    && background_scopes.contains(candidate.cgroup)
+                    && is_bloated_background(candidate.comm)
             })
-            .map(|candidate| candidate.cgroup.clone())
+            .map(|candidate| candidate.cgroup)
             .collect();
         let stale: Vec<String> = self
             .clamped_cgroups
@@ -3081,14 +3088,14 @@ impl PolicyEngine {
                 self.clamp_levels.remove(&cgroup);
             }
         }
-        let mut by_cgroup: HashMap<String, u64> = HashMap::new();
+        let mut by_cgroup: HashMap<&str, u64> = HashMap::new();
         for candidate in candidates {
             if candidate.role == Role::Background
                 && !candidate.cgroup.is_empty()
-                && background_scopes.contains(candidate.cgroup.as_str())
-                && is_bloated_background(&candidate.comm)
+                && background_scopes.contains(candidate.cgroup)
+                && is_bloated_background(candidate.comm)
             {
-                *by_cgroup.entry(candidate.cgroup.clone()).or_default() +=
+                *by_cgroup.entry(candidate.cgroup).or_default() +=
                     candidate.resident_pss_kb.saturating_mul(1024);
             }
         }
@@ -3096,7 +3103,7 @@ impl PolicyEngine {
             if pss_bytes < 700 * MIB {
                 continue;
             }
-            let (floor, cur, last_ms) = if let Some(&(f, c, t)) = self.clamp_levels.get(&cgroup) {
+            let (floor, cur, last_ms) = if let Some(&(f, c, t)) = self.clamp_levels.get(cgroup) {
                 if now_ms.saturating_sub(t) < 2_000 {
                     continue;
                 }
@@ -3112,11 +3119,12 @@ impl PolicyEngine {
                 .clamp(256 * MIB, 4 * GIB);
             if self
                 .cgroup_mgr
-                .set_memory_high(&cgroup, ClampSource::DynamicMemory, Some(target))
+                .set_memory_high(cgroup, ClampSource::DynamicMemory, Some(target))
                 .is_ok()
             {
-                self.clamped_cgroups.insert(cgroup.clone());
-                self.clamp_levels.insert(cgroup, (floor, target, now_ms));
+                self.clamped_cgroups.insert(cgroup.to_owned());
+                self.clamp_levels
+                    .insert(cgroup.to_owned(), (floor, target, now_ms));
             }
         }
     }
@@ -3174,20 +3182,25 @@ impl PolicyEngine {
     }
 
     fn apply_oom_scores(&mut self, now_ms: u64, procs: &[ProcEntry]) {
-        let candidates = self.candidates(now_ms, procs);
-        for candidate in candidates {
-            let desired = desired_oom_score_adj(&candidate);
-            let key = (candidate.pid, candidate.starttime);
+        for proc_entry in procs {
+            let key = (proc_entry.pid, proc_entry.starttime);
+            let idle_ms = self
+                .proc_states
+                .get(&key)
+                .map_or(0, |state| state.idle_ms(now_ms));
+            let desired = desired_oom_score_adj_values(
+                self.role_for(proc_entry),
+                idle_ms,
+                &proc_entry.comm,
+                proc_entry.pss_kb,
+            );
             let previous = self.proc_states.get(&key).and_then(|s| s.oom_sent);
             if desired == previous {
                 continue;
             }
-            if desired.is_none() && previous.is_none() {
-                continue;
-            }
             let value = desired.unwrap_or(0);
             if !self.cfg.dry_run {
-                let path = format!("/proc/{}/oom_score_adj", candidate.pid);
+                let path = format!("/proc/{}/oom_score_adj", proc_entry.pid);
                 if let Ok(cur) = fs::read_to_string(&path) {
                     if let Ok(cur_val) = cur.trim().parse::<i32>() {
                         if cur_val >= 0 && cur_val < value {
@@ -4783,16 +4796,31 @@ fn is_bloated_background(comm: &str) -> bool {
     )
 }
 
-fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {
-    if candidate.role == Role::Indexer {
+#[cfg(test)]
+fn desired_oom_score_adj(candidate: &Candidate<'_>) -> Option<i32> {
+    desired_oom_score_adj_values(
+        candidate.role,
+        candidate.idle_ms,
+        candidate.comm,
+        candidate.resident_pss_kb,
+    )
+}
+
+fn desired_oom_score_adj_values(
+    role: Role,
+    idle_ms: u64,
+    comm: &str,
+    resident_pss_kb: u64,
+) -> Option<i32> {
+    if role == Role::Indexer {
         return Some(800);
     }
-    if candidate.role != Role::Background || candidate.idle_ms < 120_000 {
+    if role != Role::Background || idle_ms < 120_000 {
         return None;
     }
-    if is_browser(&candidate.comm) && candidate.resident_pss_kb > 700 * 1024 {
+    if is_browser(comm) && resident_pss_kb > 700 * 1024 {
         Some(600)
-    } else if is_electron_or_chat(&candidate.comm) && candidate.resident_pss_kb > 400 * 1024 {
+    } else if is_electron_or_chat(comm) && resident_pss_kb > 400 * 1024 {
         Some(400)
     } else {
         None
@@ -5559,8 +5587,8 @@ mod tests {
         let candidates = vec![Candidate {
             pid: 1,
             starttime: 1,
-            comm: "helium".to_string(),
-            cgroup: "app.slice/bg.scope".to_string(),
+            comm: "helium",
+            cgroup: "app.slice/bg.scope",
             role: Role::Protected,
             resident_pss_kb: 800 * 1024,
             anon_pss_kb: 800 * 1024,
@@ -5660,7 +5688,8 @@ mod tests {
             engine.tick_at(180_000, &metrics(16_384), &[browser.clone()]),
             Mode::Desktop
         );
-        let candidates = engine.candidates(180_000, &[browser]);
+        let browser_procs = [browser];
+        let candidates = engine.candidates(180_000, &browser_procs);
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].idle_ms >= 180_000);
         assert!(candidates[0].score() > 0);
@@ -5959,7 +5988,8 @@ mod tests {
         );
         proc.enriched = false;
         proc.pss_kb = proc.rss_kb;
-        let owned = engine.enriched_copy(1_000, &[proc]);
+        let mut owned = vec![proc];
+        engine.enrich_procs(1_000, &mut owned);
         assert_eq!(owned[0].pss_kb, 700_000);
         assert_eq!(owned[0].pss_anon_kb, 500_000);
         assert_eq!(owned[0].pss_file_kb, 180_000);
@@ -5999,8 +6029,8 @@ mod tests {
             );
             procs.push(proc);
         }
-        let owned = engine.enriched_copy(100_000, &procs);
-        assert!(owned.iter().all(|p| p.pss_kb == 700_000));
+        engine.enrich_procs(100_000, &mut procs);
+        assert!(procs.iter().all(|p| p.pss_kb == 700_000));
         let attempted: Vec<u64> = procs
             .iter()
             .map(|p| engine.enrich_cache[&(p.pid, p.starttime)].attempted_at_ms)
@@ -6018,7 +6048,8 @@ mod tests {
         let mut engine = PolicyEngine::new(cfg);
         let mut proc = proc_entry(2_000_000_100, "cinnamon", "session.scope", 800_000);
         proc.enriched = false;
-        let owned = engine.enriched_copy(1_000, &[proc]);
+        let mut owned = vec![proc];
+        engine.enrich_procs(1_000, &mut owned);
         assert!(engine.enrich_cache.is_empty());
         assert_eq!(owned[0].pss_kb, 800_000);
         assert!(!cached_pss_matches_exe("/usr/bin/old", "/usr/bin/new"));
@@ -6042,7 +6073,8 @@ mod tests {
                 attempted_at_ms: 0,
             },
         );
-        let owned = engine.enriched_copy(1_000, &[game.clone()]);
+        let mut owned = vec![game.clone()];
+        engine.enrich_procs(1_000, &mut owned);
         assert_eq!(owned[0].exe, "/games/game.exe");
         assert_eq!(owned[0].pss_kb, 800_000);
         assert_eq!(
@@ -6061,7 +6093,8 @@ mod tests {
         proc_entry.swap_pss_kb = 20_000;
         assert_eq!(attributed_anon_kb(&proc_entry), 300_000);
         let engine = PolicyEngine::new(test_cfg());
-        let candidates = engine.candidates(0, &[proc_entry.clone()]);
+        let candidate_procs = [proc_entry.clone()];
+        let candidates = engine.candidates(0, &candidate_procs);
         assert_eq!(candidates[0].resident_pss_kb, 900_000);
         let mut unattributed = proc_entry.clone();
         unattributed.pss_anon_kb = 0;

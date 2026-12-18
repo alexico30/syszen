@@ -92,6 +92,9 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
         gpu_edge
     );
     for (i, p) in procs.iter_mut().take(5).enumerate() {
+        // Policy enrichment covers exe/PSS only; incident records still
+        // need the full io/status/oom enrichment.
+        p.enriched = false;
         enrich_proc(p);
         if i > 0 {
             line.push(',');
@@ -488,7 +491,7 @@ fn tick_once(
 ) -> Mode {
     let m = collect_metrics();
     let mut procs = collect_procs_light(Some(current_uid()));
-    let mode = policy.tick(&m, &procs);
+    let mode = policy.tick(&m, &mut procs);
     let now_ms = now_monotonic_ms();
     let mode_changed = prev_mode.is_some_and(|pm| pm != mode);
     *prev_mode = Some(mode);
