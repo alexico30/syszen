@@ -2010,6 +2010,7 @@ impl CgroupManager {
         let mut planned = Vec::with_capacity(writes.len());
         let mut journal_dirty = false;
         let mut planning_error = None;
+        let mut field_path = dir.to_path_buf();
         {
             let scope = self.saved.get_mut(dir).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "cgroup scope is not tracked")
@@ -2022,26 +2023,31 @@ impl CgroupManager {
                     ));
                     break;
                 };
-                if !dir.join(name).exists() {
-                    if require_all {
-                        planning_error = Some(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "cgroup controller field is missing",
-                        ));
-                        break;
+                field_path.push(name);
+                let current = match read_trim_path(&field_path) {
+                    Ok(current) => current,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        field_path.pop();
+                        if require_all {
+                            planning_error = Some(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "cgroup controller field is missing",
+                            ));
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let current = read_trim(dir, name);
+                    Err(_) => None,
+                };
+                field_path.pop();
                 let expected = scope.written[index]
-                    .clone()
-                    .or_else(|| saved_value(scope, index).map(str::to_owned));
+                    .as_deref()
+                    .or_else(|| saved_value(scope, index));
                 let prev_matches = scope.journal_prev[index].as_ref().is_some_and(|prev| {
                     option_values_equal(name, current.as_deref(), prev.as_deref())
                 });
                 if scope.foreign_mask & (1 << index) != 0
-                    || (!option_values_equal(name, current.as_deref(), expected.as_deref())
-                        && !prev_matches)
+                    || (!option_values_equal(name, current.as_deref(), expected) && !prev_matches)
                 {
                     journal_dirty |= scope.foreign_mask & (1 << index) == 0
                         || scope.written[index].is_some()
@@ -2085,7 +2091,6 @@ impl CgroupManager {
             }
             return Ok(());
         }
-        let planned_snapshot = planned.clone();
         let mut overrides = JournalOverrides::default();
         let mut previous_prevs = Vec::new();
         if let Some(scope) = self.saved.get_mut(dir) {
@@ -2104,10 +2109,15 @@ impl CgroupManager {
             return Err(error);
         }
 
-        let mut applied: Vec<(PlannedWrite, String)> = Vec::with_capacity(planned.len());
-        for write in planned {
-            if let Err(error) = fs::write(dir.join(write.name), &write.desired) {
-                for (done, actual) in applied.iter().rev() {
+        let mut applied: Vec<(usize, String)> = Vec::with_capacity(planned.len());
+        for pos in 0..planned.len() {
+            let write = &planned[pos];
+            field_path.push(write.name);
+            let write_result = fs::write(&field_path, &write.desired);
+            if let Err(error) = write_result {
+                field_path.pop();
+                for &(done_pos, ref actual) in applied.iter().rev() {
+                    let done = &planned[done_pos];
                     if read_trim(dir, done.name)
                         .as_deref()
                         .is_some_and(|value| values_equal(done.name, value, actual))
@@ -2116,10 +2126,14 @@ impl CgroupManager {
                             fs::write(dir.join(done.name), done.before.as_deref().unwrap_or("\n"));
                     }
                 }
-                let mut reconcile = applied.clone();
-                reconcile.push((write.clone(), write.desired.clone()));
                 if let Some(scope) = self.saved.get_mut(dir) {
-                    for (done, actual) in &reconcile {
+                    let reconcile: Vec<(usize, &str)> = applied
+                        .iter()
+                        .map(|(done_pos, actual)| (*done_pos, actual.as_str()))
+                        .chain([(pos, write.desired.as_str())])
+                        .collect();
+                    for (done_pos, actual) in reconcile {
+                        let done = &planned[done_pos];
                         let now = read_trim(dir, done.name);
                         scope.journal_prev[done.index] = None;
                         if now
@@ -2139,20 +2153,25 @@ impl CgroupManager {
                             scope.written[done.index] = None;
                         }
                     }
-                    for planned_write in &planned_snapshot {
+                    for planned_write in &planned {
                         scope.journal_prev[planned_write.index] = None;
                     }
                 }
                 let _ = self.sync_journal(dir);
                 return Err(error);
             }
-            let actual = read_trim(dir, write.name).unwrap_or_else(|| write.desired.clone());
-            applied.push((write, actual));
+            let actual = read_trim_path(&field_path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| write.desired.clone());
+            field_path.pop();
+            applied.push((pos, actual));
         }
         if let Some(scope) = self.saved.get_mut(dir) {
-            for (write, actual) in applied {
-                scope.written[write.index] = Some(actual);
-                scope.journal_prev[write.index] = None;
+            for (pos, actual) in applied {
+                let index = planned[pos].index;
+                scope.written[index] = Some(actual);
+                scope.journal_prev[index] = None;
             }
         }
         let _ = self.sync_journal(dir);
@@ -2718,13 +2737,19 @@ fn valid_rel_cgroup(rel: &str) -> bool {
 }
 
 fn read_trim(dir: &Path, name: &str) -> Option<String> {
-    let text = fs::read_to_string(dir.join(name)).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    read_trim_path(&dir.join(name)).ok().flatten()
+}
+
+fn read_trim_path(path: &Path) -> io::Result<Option<String>> {
+    let mut text = fs::read_to_string(path)?;
+    let start = text.len() - text.trim_start().len();
+    let end = text.trim_end().len();
+    if start >= end {
+        return Ok(None);
     }
+    text.truncate(end);
+    text.drain(..start);
+    Ok(Some(text))
 }
 
 fn saved_or(value: &Option<String>, fallback: &str) -> String {

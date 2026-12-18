@@ -2274,7 +2274,7 @@ impl PolicyEngine {
                 }
             }
         }
-        let mut by_cgroup: HashMap<String, (Role, bool, bool)> = HashMap::new();
+        let mut by_cgroup: HashMap<&str, (Role, bool, bool)> = HashMap::new();
         for (proc_entry, role) in procs.iter().zip(roles) {
             if proc_entry.cgroup.is_empty() {
                 continue;
@@ -2282,7 +2282,7 @@ impl PolicyEngine {
             let role = *role;
             let deferrable = matches!(role, Role::Background | Role::Indexer)
                 && is_deferrable_process(proc_entry, &self.cfg);
-            match by_cgroup.get_mut(&proc_entry.cgroup) {
+            match by_cgroup.get_mut(proc_entry.cgroup.as_str()) {
                 Some((old_role, all_deferrable, has_background)) => {
                     if role.priority() > old_role.priority() {
                         *old_role = role;
@@ -2292,7 +2292,7 @@ impl PolicyEngine {
                 }
                 None => {
                     by_cgroup.insert(
-                        proc_entry.cgroup.clone(),
+                        proc_entry.cgroup.as_str(),
                         (role, deferrable, role == Role::Background),
                     );
                 }
@@ -2310,8 +2310,8 @@ impl PolicyEngine {
                 }
             }
         }
-        for (cgroup, old_role) in self.active_roles.clone() {
-            match by_cgroup.get(&cgroup) {
+        for (cgroup, old_role) in std::mem::take(&mut self.active_roles) {
+            match by_cgroup.get(cgroup.as_str()) {
                 None => {
                     let _ = self.cgroup_mgr.restore_dir(&cgroup);
                     self.deferrable_scopes.remove(&cgroup);
@@ -2319,30 +2319,16 @@ impl PolicyEngine {
                     self.stutter_clamp_expiry.remove(&cgroup);
                     self.pending_role_clear.remove(&cgroup);
                     self.pending_deferrable_clear.remove(&cgroup);
-                    let reclaim_keys: Vec<(String, String)> = self
-                        .reclaim_backoff
-                        .keys()
-                        .filter(|(scope, _)| scope == &cgroup)
-                        .cloned()
-                        .collect();
-                    for key in reclaim_keys {
-                        self.reclaim_backoff.remove(&key);
-                    }
+                    self.reclaim_backoff
+                        .retain(|(scope, _), _| scope != &cgroup);
                 }
                 Some((role, _, _))
                     if *role != old_role || self.pending_role_clear.contains_key(&cgroup) =>
                 {
                     let current_role = *role;
                     if current_role != old_role {
-                        let reclaim_keys: Vec<(String, String)> = self
-                            .reclaim_backoff
-                            .keys()
-                            .filter(|(scope, _)| scope == &cgroup)
-                            .cloned()
-                            .collect();
-                        for key in reclaim_keys {
-                            self.reclaim_backoff.remove(&key);
-                        }
+                        self.reclaim_backoff
+                            .retain(|(scope, _), _| scope != &cgroup);
                     }
                     let pending = self.pending_role_clear.get(&cgroup).copied();
                     if pending.is_none_or(|retry| now_ms >= retry.next_ms) {
@@ -2372,11 +2358,9 @@ impl PolicyEngine {
                 _ => {}
             }
         }
-        let pending_role_scopes: HashSet<String> =
-            self.pending_role_clear.keys().cloned().collect();
         self.scope_counters.retain(|cgroup, _| {
-            by_cgroup.get(cgroup).map(|(role, _, _)| role) == Some(&Role::Background)
-                || pending_role_scopes.contains(cgroup)
+            by_cgroup.get(cgroup.as_str()).map(|(role, _, _)| role) == Some(&Role::Background)
+                || self.pending_role_clear.contains_key(cgroup.as_str())
         });
         let total_ram_bytes = metrics.mem.total_kb.saturating_mul(1024);
         let gaming_active = self.mode == Mode::Gaming;
@@ -2385,7 +2369,7 @@ impl PolicyEngine {
         let mut deferrable_scopes = HashSet::new();
         for (cgroup, (role, all_deferrable, has_background)) in by_cgroup {
             let game_low = if role == Role::Game {
-                let key = normalize_app_key(&cgroup);
+                let key = normalize_app_key(cgroup);
                 self.profiles
                     .recommended_game_low_bytes(&key, total_ram_bytes)
             } else {
@@ -2396,7 +2380,7 @@ impl PolicyEngine {
                     self.cfg.aggressiveness,
                     all_deferrable,
                     self.scope_counters
-                        .get(&cgroup)
+                        .get(cgroup)
                         .filter(|state| now_ms.saturating_sub(state.last_delta_ms) <= 15_000)
                         .is_some_and(|state| state.sustained_active),
                 )
@@ -2404,7 +2388,7 @@ impl PolicyEngine {
                 self.cfg.aggressiveness
             };
             let applied = self.cgroup_mgr.apply_role_tuned(
-                &cgroup,
+                cgroup,
                 role.scope(),
                 gaming_active,
                 // Only a pure non-deferrable Indexer gets base freeze.
@@ -2419,27 +2403,27 @@ impl PolicyEngine {
             );
             if applied.is_ok() {
                 if all_deferrable && matches!(role, Role::Background | Role::Indexer) {
-                    deferrable_scopes.insert(cgroup.clone());
+                    deferrable_scopes.insert(cgroup);
                 }
                 if role == Role::Background {
-                    let due = self.scope_counters.get(&cgroup).is_none_or(|state| {
+                    let due = self.scope_counters.get(cgroup).is_none_or(|state| {
                         now_ms.saturating_sub(state.prev_ms) >= SCOPE_COUNTER_REFRESH_MS
                     });
                     if due {
-                        match self.cgroup_mgr.read_scope_counters(&cgroup) {
+                        match self.cgroup_mgr.read_scope_counters(cgroup) {
                             Some(counters) => {
-                                self.update_scope_counter(&cgroup, now_ms, counters);
+                                self.update_scope_counter(cgroup, now_ms, counters);
                             }
                             None => {
-                                self.scope_counters.remove(&cgroup);
+                                self.scope_counters.remove(cgroup);
                             }
                         }
                     }
                 }
-                active.push((cgroup, role));
+                active.push((cgroup.to_owned(), role));
             } else {
                 if role != Role::Background {
-                    self.scope_counters.remove(&cgroup);
+                    self.scope_counters.remove(cgroup);
                 }
             }
         }
@@ -2448,24 +2432,24 @@ impl PolicyEngine {
         // governor's clamps immediately; other overlay owners stay.
         let mut lost: Vec<String> = self
             .deferrable_scopes
-            .difference(&deferrable_scopes)
+            .iter()
+            .filter(|cgroup| !deferrable_scopes.contains(cgroup.as_str()))
             .cloned()
             .collect();
         for cgroup in self.pending_deferrable_clear.keys() {
-            if !deferrable_scopes.contains(cgroup) && !lost.contains(cgroup) {
+            if !deferrable_scopes.contains(cgroup.as_str()) && !lost.contains(cgroup) {
                 lost.push(cgroup.clone());
             }
         }
-        self.deferrable_scopes = deferrable_scopes;
-        let cancelled: Vec<String> = self
-            .pending_deferrable_clear
-            .keys()
-            .filter(|cgroup| self.deferrable_scopes.contains(*cgroup))
-            .cloned()
-            .collect();
-        for cgroup in cancelled {
-            self.pending_deferrable_clear.remove(&cgroup);
+        self.deferrable_scopes
+            .retain(|cgroup| deferrable_scopes.contains(cgroup.as_str()));
+        for &cgroup in &deferrable_scopes {
+            if !self.deferrable_scopes.contains(cgroup) {
+                self.deferrable_scopes.insert(cgroup.to_owned());
+            }
         }
+        self.pending_deferrable_clear
+            .retain(|cgroup, _| !deferrable_scopes.contains(cgroup.as_str()));
         for cgroup in lost {
             let pending = self.pending_deferrable_clear.get(&cgroup).copied();
             if pending.is_some_and(|retry| now_ms < retry.next_ms) {
