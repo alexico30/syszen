@@ -552,6 +552,10 @@ fn scope_allowed_for_uid(scope: &str, uid: u32) -> bool {
     scope.starts_with(&prefix)
 }
 
+fn cake_tail() -> Vec<String> {
+    args(&["diffserv4", "flows", "wash", "ack-filter"])
+}
+
 fn cake_args(desired: &NetGuardDesired) -> Vec<String> {
     let mut argv = args(&[
         "qdisc",
@@ -572,7 +576,7 @@ fn cake_args(desired: &NetGuardDesired) -> Vec<String> {
     // passing "bandwidth unlimited" on the tc CLI is rejected, and
     // `qdisc replace` silently keeps the previous rate when the
     // parameter is omitted.
-    argv.extend(args(&["diffserv4", "flows", "wash", "ack-filter"]));
+    argv.extend(cake_tail());
     argv
 }
 
@@ -585,21 +589,21 @@ fn apply_cake_qdisc(desired: &NetGuardDesired) -> NetResult<()> {
             &args(&["qdisc", "del", "dev", &desired.interface, "root"]),
             None,
         );
-        run_cmd(
-            TC,
-            &args(&[
-                "qdisc",
-                "add",
-                "dev",
-                &desired.interface,
-                "root",
-                "handle",
-                "5a5a:",
-                "cake",
-            ]),
-            None,
-        )
-        .map_err(|error| (errno_of(&error), "cake_apply_failed"))?;
+        let mut add = args(&[
+            "qdisc",
+            "add",
+            "dev",
+            &desired.interface,
+            "root",
+            "handle",
+            "5a5a:",
+            "cake",
+        ]);
+        // The same parameters are required after the recreate: a bare `cake`
+        // would come back as diffserv3 without wash/ack-filter and the
+        // readback below would (correctly) reject it.
+        add.extend(cake_tail());
+        run_cmd(TC, &add, None).map_err(|error| (errno_of(&error), "cake_apply_failed"))?;
         return Ok(());
     }
     run_cmd(TC, &cake_args(desired), None)
@@ -3196,6 +3200,36 @@ mod tests {
             .any(|pair| pair[0] == "bandwidth" && pair[1] == "unlimited"));
         assert!(!argv.iter().any(|arg| arg == "95mbit"));
         assert!(!argv.iter().any(|arg| arg == "bandwidth"));
+    }
+
+    // Recreating the qdisc for the unshaped case must carry the same
+    // diffserv/wash/ack-filter parameters, otherwise the readback rejects
+    // the bare `cake` that the kernel would otherwise install.
+    #[test]
+    fn unshaped_cake_recreate_keeps_full_parameters() {
+        let mut unshaped = sample_desired();
+        unshaped.bufferbloat_guard = false;
+        assert_eq!(
+            cake_tail(),
+            args(&["diffserv4", "flows", "wash", "ack-filter"])
+        );
+
+        // Exactly what the helper would install after `qdisc del`.
+        let mut argv = args(&[
+            "qdisc", "add", "dev", "enp9s0", "root", "handle", "5a5a:", "cake",
+        ]);
+        argv.extend(cake_tail());
+        assert!(argv.iter().any(|arg| arg == "diffserv4"));
+        assert!(argv.iter().any(|arg| arg == "flows"));
+        assert!(argv.iter().any(|arg| arg == "wash"));
+        assert!(argv.iter().any(|arg| arg == "ack-filter"));
+        assert!(!argv.iter().any(|arg| arg == "bandwidth"));
+
+        let readback = "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv4 flows nonat wash ack-filter split-gso rtt 100ms raw overhead 0 \n";
+        assert!(cake_output_matches(readback, &unshaped, false));
+        // A bare cake (diffserv3, no wash/ack-filter) must not pass.
+        let bare = "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv3 flows nonat split-gso rtt 100ms raw overhead 0 \n";
+        assert!(!cake_output_matches(bare, &unshaped, false));
     }
 
     #[test]
