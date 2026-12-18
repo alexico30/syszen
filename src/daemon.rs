@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{env_dir, Config};
 use crate::metrics::{collect_metrics, SystemMetrics};
 use crate::policy::{Mode, PolicyEngine};
 use crate::procfs::{collect_procs_light, enrich_proc, ProcEntry};
@@ -21,22 +21,18 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 
 pub fn lock_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("syszen.lock");
-        }
+    if let Some(dir) = env_dir("XDG_RUNTIME_DIR") {
+        return dir.join("syszen.lock");
     }
     PathBuf::from(format!("/tmp/syszen-{}.lock", current_uid()))
 }
 
 pub fn incidents_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("syszen").join("incidents.jsonl");
-        }
+    if let Some(dir) = env_dir("XDG_STATE_HOME") {
+        return dir.join("syszen").join("incidents.jsonl");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".local/state/syszen/incidents.jsonl")
+    let home = env_dir("HOME").unwrap_or_else(std::env::temp_dir);
+    home.join(".local/state/syszen/incidents.jsonl")
 }
 
 fn esc(s: &str) -> String {
