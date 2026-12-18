@@ -355,8 +355,9 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
     };
     let mut profiles = ProfileStore::load_default();
-    let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::new(); // (last_cpu, last_active_ms)
-    let mut trim_cooldown: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut proc_activity: HashMap<(u32, u64), (u64, u64)> = HashMap::with_capacity(256); // (last_cpu, last_active_ms)
+    let mut trim_cooldown: HashMap<(u32, u64), u64> = HashMap::with_capacity(256);
+    let mut current_keys: HashSet<(u32, u64)> = HashSet::with_capacity(256);
     let mut proc_flags: Vec<ProcFlags> = Vec::new();
     let mut trim_candidates: Vec<usize> = Vec::new();
     let mut top_indices: Vec<usize> = Vec::new();
@@ -566,13 +567,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         }
 
         if now_ms.saturating_sub(last_prune_ms) >= 60_000 {
-            let current: HashSet<(u32, u64)> =
-                procs.iter().map(|p| (p.pid, p.creation_100ns)).collect();
-            proc_activity.retain(|key, _| current.contains(key));
+            current_keys.clear();
+            current_keys.extend(procs.iter().map(|p| (p.pid, p.creation_100ns)));
+            proc_activity.retain(|key, _| current_keys.contains(key));
             trim_cooldown.retain(|key, trimmed_at| {
-                current.contains(key) && now_ms.saturating_sub(*trimmed_at) < 60_000
+                current_keys.contains(key) && now_ms.saturating_sub(*trimmed_at) < 60_000
             });
-            tweaks.retain_keys(|key| current.contains(key));
+            tweaks.retain_keys(|key| current_keys.contains(key));
             last_prune_ms = now_ms;
         }
 
