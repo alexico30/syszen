@@ -1437,49 +1437,47 @@ fn qdisc_probe(interface: &str) -> ObjectProbe {
     probe_cmd(TC, &args(&["qdisc", "show", "dev", interface]), &[])
 }
 
-fn nft_output_matches(output: &str, desired: &NetGuardDesired) -> bool {
+// Only one chain has to exist and every rule must carry our marker: the
+// exact scope set is enforced on apply by `nft_script`, while ownership
+// here must survive a scope that has already exited. The kernel prints an
+// anonymous numeric cgroup id instead of the path once the cgroup is gone,
+// so a path-only match would classify our own table as foreign and leak it.
+fn nft_output_matches(output: &str) -> bool {
     if !output.contains("table inet syszen_net")
-        || !output.contains("chain output")
+        || output.matches("chain output").count() != 1
         || !output.contains("type filter hook output priority mangle; policy accept;")
     {
         return false;
     }
-    let expected_rules = desired.scopes.len() * 2;
-    if output.matches("comment \"syszen-net-v1\"").count() != expected_rules
-        || output.matches("dscp set cs1").count() != expected_rules
-    {
-        return false;
-    }
-    let rule_lines = output
+    let rule_lines: Vec<&str> = output
         .lines()
+        .map(str::trim)
         .filter(|line| {
-            let line = line.trim();
             !line.is_empty()
-                && line != "}"
+                && *line != "}"
                 && !line.starts_with("table ")
                 && !line.starts_with("chain ")
                 && !line.starts_with("type filter hook")
         })
-        .count();
-    if rule_lines != expected_rules {
+        .collect();
+    if rule_lines.is_empty() {
         return false;
     }
-    desired.scopes.iter().all(|scope| {
-        let level = scope.split('/').count();
-        let needle = format!("socket cgroupv2 level {level} {scope:?}");
-        output.matches(&needle).count() == 2
+    rule_lines.iter().all(|line| {
+        line.contains("socket cgroupv2 level ")
+            && line.contains("dscp set cs1")
+            && line.contains("comment \"syszen-net-v1\"")
+            && (line.contains(" ip dscp") || line.contains(" ip6 dscp"))
     })
 }
 
-fn nft_probe(desired: &NetGuardDesired) -> ObjectProbe {
+fn nft_probe() -> ObjectProbe {
     match probe_cmd(
         NFT,
         &args(&["list", "table", "inet", "syszen_net"]),
         &["No such file or directory", "does not exist"],
     ) {
-        ObjectProbe::Present(output) if nft_output_matches(&output, desired) => {
-            ObjectProbe::Present(output)
-        }
+        ObjectProbe::Present(output) if nft_output_matches(&output) => ObjectProbe::Present(output),
         ObjectProbe::Present(_) => ObjectProbe::Foreign,
         probe => probe,
     }
@@ -1697,7 +1695,7 @@ fn snapshot_before(desired: &NetGuardDesired) -> NetResult<BeforeState> {
         before.qdisc = Some(snapshot);
         before.nft_owned = desired.priority && !desired.scopes.is_empty();
         if before.nft_owned {
-            match nft_probe(desired) {
+            match nft_probe() {
                 ObjectProbe::Absent => {}
                 ObjectProbe::Foreign => return Err((EOPNOTSUPP, "foreign_nft_table")),
                 _ => return Err((EIO, "nft_probe_failed")),
@@ -1770,7 +1768,7 @@ fn apply_mechanism(mechanism: Mechanism, desired: &NetGuardDesired) -> NetResult
         Mechanism::Nft => {
             run_cmd(NFT, &args(&["-f", "-"]), Some(&nft_script(desired)))
                 .map_err(|error| (errno_of(&error), "nft_apply_failed"))?;
-            if !matches!(nft_probe(desired), ObjectProbe::Present(_)) {
+            if !matches!(nft_probe(), ObjectProbe::Present(_)) {
                 return Err((EIO, "nft_readback_failed"));
             }
             Ok(())
@@ -2081,10 +2079,10 @@ fn restore_mechanism(
                 true
             }
         }
-        Mechanism::Nft => match nft_probe(desired) {
+        Mechanism::Nft => match nft_probe() {
             ObjectProbe::Present(_) => {
                 let _ = run_cmd(NFT, &args(&["delete", "table", "inet", "syszen_net"]), None);
-                !matches!(nft_probe(desired), ObjectProbe::Absent)
+                !matches!(nft_probe(), ObjectProbe::Absent)
             }
             ObjectProbe::Absent => false,
             ObjectProbe::Foreign | ObjectProbe::Unknown => true,
@@ -2094,7 +2092,7 @@ fn restore_mechanism(
 
 fn verify_mechanism(mechanism: Mechanism, desired: &NetGuardDesired) -> bool {
     match mechanism {
-        Mechanism::Nft => matches!(nft_probe(desired), ObjectProbe::Present(_)),
+        Mechanism::Nft => matches!(nft_probe(), ObjectProbe::Present(_)),
         Mechanism::Qdisc => match qdisc_probe(&desired.interface) {
             ObjectProbe::Present(output) => cake_output_matches(&output, desired, false),
             _ => false,
@@ -3384,10 +3382,23 @@ mod tests {
         let output = format!(
             "table inet syszen_net {{\n\tchain output {{\n\t\ttype filter hook output priority mangle; policy accept;\n\t\tsocket cgroupv2 level 5 {scope:?} ip dscp set cs1 comment \"syszen-net-v1\"\n\t\tsocket cgroupv2 level 5 {scope:?} ip6 dscp set cs1 comment \"syszen-net-v1\"\n\t}}\n}}"
         );
-        assert!(nft_output_matches(&output, &desired));
+        assert!(nft_output_matches(&output));
+        // A scope that already exited is printed as a numeric cgroup id by
+        // the kernel; the table is still ours and must be restorable.
+        let numeric = "table inet syszen_net {\n\tchain output {\n\t\ttype filter hook output priority mangle; policy accept;\n\t\tsocket cgroupv2 level 5 24466 ip dscp set cs1 comment \"syszen-net-v1\"\n\t\tsocket cgroupv2 level 5 24466 ip6 dscp set cs1 comment \"syszen-net-v1\"\n\t}\n}";
+        assert!(nft_output_matches(numeric));
+        // Foreign shapes: our table name with rules we never write.
         assert!(!nft_output_matches(
-            &format!("{output}\n\textra rule"),
-            &desired
+            "table inet syszen_net {\n\tchain output {\n\t\ttype filter hook output priority mangle; policy accept;\n\t\tip dscp set ef\n\t}\n}"
+        ));
+        assert!(!nft_output_matches(
+            "table inet syszen_net {\n\tchain output {\n\t\ttype filter hook output priority mangle; policy accept;\n\t}\n}"
+        ));
+        assert!(!nft_output_matches(
+            "table inet syszen_net {\n\tchain output {\n\t\ttype filter hook input priority mangle; policy accept;\n\t\tsocket cgroupv2 level 5 24466 ip dscp set cs1 comment \"syszen-net-v1\"\n\t}\n}"
+        ));
+        assert!(!nft_output_matches(
+            "table inet other {\n\tchain output {\n\t\ttype filter hook output priority mangle; policy accept;\n\t\tsocket cgroupv2 level 5 24466 ip dscp set cs1 comment \"syszen-net-v1\"\n\t}\n}"
         ));
         assert_eq!(
             probe_cmd("/bin/true", &[], &[]),
