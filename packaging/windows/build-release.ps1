@@ -11,11 +11,15 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "cargo was not found. Install Rust via rustup, reopen PowerShell, or run packaging/windows/bootstrap.ps1 from the repository root."
 }
 if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
-    throw "Invalid version '$Version' (expected something like v1.2.0)"
+    throw "Invalid version '$Version' (expected something like v1.2.1)"
 }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $Root
 try {
+    $CargoVersion = (Select-String -Path "Cargo.toml" -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+    if ($Version.TrimStart('v') -ne $CargoVersion) {
+        throw "Version $Version does not match Cargo.toml version $CargoVersion"
+    }
     cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
 
@@ -29,6 +33,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     if (-not (Test-Path "target\release\syszen.exe")) {
         throw "target\release\syszen.exe was not produced"
+    }
+
+    $ReportedVersion = & "target/release/syszen.exe" --version
+    if ($ReportedVersion -notlike "*syszen $CargoVersion*") {
+        throw "Unexpected syszen.exe version: $ReportedVersion"
     }
 
     $Dist = Join-Path $Root "dist"
@@ -45,7 +54,10 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $Stage "packaging") | Out-Null
     Copy-Item -Recurse "packaging\windows" (Join-Path $Stage "packaging\windows")
 
-    $ZipPath = Join-Path $Dist "syszen-$Version-windows-x86_64.zip"
+    $ZipPath = [System.IO.Path]::GetFullPath((Join-Path $Dist "syszen-$Version-windows-x86_64.zip"))
+    if (-not $ZipPath.StartsWith($DistFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clean archive path outside dist: $ZipPath"
+    }
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path $Stage -DestinationPath $ZipPath
 
