@@ -31,7 +31,7 @@ use crate::sys::{
     seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
 };
 use crate::topology::{
-    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask, IrqMonitor,
+    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask_with_target, IrqMonitor,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -621,7 +621,8 @@ impl PolicyEngine {
         }
         let target = (!self.desired_bg_cpuset.is_empty()
             && self.active_roles.iter().any(|(scope, role)| {
-                scope == cgroup && matches!(role, Role::Background | Role::Indexer)
+                scope == cgroup
+                    && Self::topology_steer_eligible(*role, self.deferrable_scopes.contains(cgroup))
             }))
         .then(|| self.desired_bg_cpuset.clone());
         match self.cgroup_mgr.set_cpuset_cpus(cgroup, target.as_deref()) {
@@ -656,26 +657,61 @@ impl PolicyEngine {
         }
     }
 
+    fn hard_clamp_eligible(&self, cgroup: &str) -> bool {
+        self.active_roles.iter().any(|(scope, role)| {
+            scope == cgroup
+                && Self::topology_steer_eligible(*role, self.deferrable_scopes.contains(cgroup))
+        })
+    }
+
+    fn ordinary_background(&self, cgroup: &str) -> bool {
+        self.active_roles.iter().any(|(scope, role)| {
+            scope == cgroup && *role == Role::Background && !self.deferrable_scopes.contains(cgroup)
+        })
+    }
+
+    fn scope_sustained_active(&self, cgroup: &str, now_ms: u64) -> bool {
+        self.scope_counters
+            .get(cgroup)
+            .filter(|state| now_ms.saturating_sub(state.last_delta_ms) <= 15_000)
+            .is_some_and(|state| state.sustained_active)
+    }
+
     /// CPU stutter dose while sched_ext makes cpu.weight, cpu.idle and
     /// uclamp unproven: narrow the culprit's cpuset below the topology
     /// background mask for the clamp TTL. Measured on lavd, cpuset really
     /// moves affinity while the proportional controls did not change CPU
-    /// share at all. The dose keeps a throughput floor (at least one CPU,
-    /// two below the top escalation) and respects a disabled topology
-    /// steering setting as an opt-out from cpuset writes.
+    /// share at all. The dose keeps a throughput floor of two logical CPUs
+    /// and respects a disabled topology steering setting as an opt-out
+    /// from cpuset writes.
     fn apply_stutter_cpuset(&mut self, cgroup: &str, escalation: u64, now_ms: u64) -> bool {
         if self.cfg.dry_run || !self.cfg.enable_topology_steering {
+            return false;
+        }
+        // An ordinary Background scope may be the visible window on the
+        // second monitor or the alt-tab target. Linux gives no reliable
+        // visible-window signal here, so a cpuset clamp is allowed only
+        // for Indexer and unanimously deferrable work.
+        if !self.hard_clamp_eligible(cgroup) {
             return false;
         }
         let topo = cached_topology();
         let base_mask = if self.desired_bg_cpuset.is_empty() {
             let effective = self
-                .cgroup_mgr
-                .effective_cpuset_str(cgroup)
-                .map(|list| parse_cpulist_mask(&list))
+                .parent_cpuset_mask(cgroup)
                 .filter(|mask| *mask != 0)
                 .unwrap_or(topo.online_mask);
-            pick_bg_cpumask(topo, effective, 0, 0).0
+            pick_bg_cpumask_with_target(
+                topo,
+                effective,
+                0,
+                0,
+                Self::topology_bg_target_count(
+                    effective.count_ones() as usize,
+                    self.cfg.aggressiveness,
+                ),
+            )
+            .0
         } else {
             parse_cpulist_mask(&self.desired_bg_cpuset)
         };
@@ -683,10 +719,11 @@ impl PolicyEngine {
         if base_count < 2 {
             return false;
         }
+        // Never narrow even deferrable work to one logical CPU: the
+        // throughput floor is one full SMT pair for the clamp TTL.
         let target = match escalation {
             0 => (base_count / 2).max(2),
-            1 => 2,
-            _ => 1,
+            _ => 2,
         }
         .min(base_count);
         // Keep SMT siblings together where the base mask allows it: a
@@ -746,20 +783,29 @@ impl PolicyEngine {
     /// deprioritizing `io.latency` target, both owned by Stutter so the
     /// arbiter keeps the strongest value across Phase, Deferrable and
     /// this clamp. Measured on kyber without iocost, io.max really caps
-    /// direct reads while io.weight has no executor. Caps stay above
-    /// zero, so background work always makes progress.
+    /// direct reads while io.weight has no executor. Hard caps are only
+    /// for Indexer/deferrable work; an ordinary Background scope may be
+    /// visible on the second monitor, so it keeps a much higher
+    /// throughput floor. Unknown roles fail closed.
     fn apply_stutter_io_fallback(&mut self, cgroup: &str, escalation: u64, now_ms: u64) -> bool {
         if self.cfg.dry_run {
+            return false;
+        }
+        let hard = self.hard_clamp_eligible(cgroup);
+        if !hard && !self.ordinary_background(cgroup) {
             return false;
         }
         let devices = self.cgroup_mgr.io_devices(cgroup);
         if devices.is_empty() {
             return false;
         }
-        let (read_mib, write_mib, read_iops, write_iops, latency_us) = match escalation {
-            0 => (8, 4, 1_000, 500, 150_000),
-            1 => (4, 2, 500, 250, 250_000),
-            _ => (2, 1, 250, 125, 400_000),
+        let (read_mib, write_mib, read_iops, write_iops, latency_us) = match (hard, escalation) {
+            (true, 0) => (8, 4, 1_000, 500, 150_000),
+            (true, 1) => (4, 2, 500, 250, 250_000),
+            (true, _) => (2, 1, 250, 125, 400_000),
+            (false, 0) => (64, 32, 4_000, 2_000, 50_000),
+            (false, 1) => (32, 16, 2_000, 1_000, 75_000),
+            (false, _) => (16, 8, 1_000, 500, 100_000),
         };
         let limits = IoLimits {
             rbps: Some(read_mib * MIB),
@@ -1562,12 +1608,18 @@ impl PolicyEngine {
                                                     1 => 15,
                                                     _ => 10,
                                                 };
+                                                let ordinary = self.ordinary_background(&cg);
+                                                let cap = if ordinary { cap.max(20) } else { cap };
                                                 let applied =
                                                     if self.cgroup_mgr.cpu_controls_effective() {
                                                         self.cgroup_mgr
                                                             .effective_weight(&cg, true)
                                                             .and_then(|current| {
-                                                                stutter_weight_dose(current, cap)
+                                                                stutter_weight_dose(
+                                                                    current,
+                                                                    cap,
+                                                                    if ordinary { cap } else { 1 },
+                                                                )
                                                             })
                                                             .is_some_and(|w| {
                                                                 self.cgroup_mgr
@@ -1634,6 +1686,13 @@ impl PolicyEngine {
                                                     1 => 128,
                                                     _ => 192,
                                                 };
+                                                // A potentially visible scope gets only
+                                                // the bounded first reclaim dose.
+                                                let mb = if self.ordinary_background(&cg) {
+                                                    mb.min(64)
+                                                } else {
+                                                    mb
+                                                };
                                                 if self.try_reclaim(&cg, mb * MIB) {
                                                     self.reclaim_backoff.remove(&reclaim_key);
                                                     self.stutter.record_action_with_verify(
@@ -1679,12 +1738,18 @@ impl PolicyEngine {
                                                     1 => 20,
                                                     _ => 10,
                                                 };
+                                                let ordinary = self.ordinary_background(&cg);
+                                                let cap = if ordinary { cap.max(40) } else { cap };
                                                 let applied =
                                                     if self.cgroup_mgr.io_weight_effective() {
                                                         self.cgroup_mgr
                                                             .effective_weight(&cg, false)
                                                             .and_then(|current| {
-                                                                stutter_weight_dose(current, cap)
+                                                                stutter_weight_dose(
+                                                                    current,
+                                                                    cap,
+                                                                    if ordinary { cap } else { 1 },
+                                                                )
                                                             })
                                                             .is_some_and(|w| {
                                                                 self.cgroup_mgr
@@ -2104,19 +2169,95 @@ impl PolicyEngine {
         mask
     }
 
+    fn topology_steer_eligible(role: Role, deferrable: bool) -> bool {
+        matches!(role, Role::Indexer) || (role == Role::Background && deferrable)
+    }
+
+    fn topology_bg_target_count(effective: usize, aggressiveness: Aggressiveness) -> usize {
+        if effective < 4 {
+            return 0;
+        }
+        let (numerator, denominator) = match aggressiveness {
+            Aggressiveness::Balanced => (1, 2),
+            Aggressiveness::Aggressive => (3, 8),
+            Aggressiveness::Extreme => (1, 4),
+        };
+        effective
+            .saturating_mul(numerator)
+            .div_ceil(denominator)
+            .max(2)
+            .min((effective / 2).max(2))
+    }
+
+    fn parent_cpuset_mask(&self, cgroup: &str) -> Option<u128> {
+        let parent = cgroup
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        if parent.is_empty() {
+            return Some(cached_topology().online_mask);
+        }
+        self.cgroup_mgr
+            .effective_cpuset_str(parent)
+            .map(|list| parse_cpulist_mask(&list))
+    }
+
+    fn topology_base_mask(&self, scopes: &[String]) -> u128 {
+        // Derive the dose from the parent/online mask, never from a scope
+        // syszen already steered. Reading a steered scope's effective mask
+        // ratcheted 16 CPUs to 4 and then to one SMT pair.
+        let mut mask = cached_topology().online_mask;
+        for scope in scopes {
+            if let Some(parent) = self.parent_cpuset_mask(scope) {
+                if parent == 0 {
+                    return 0;
+                }
+                mask &= parent;
+                if mask == 0 {
+                    return 0;
+                }
+            }
+        }
+        mask
+    }
+
     fn update_topology_steering(&mut self, now_ms: u64, procs: &[ProcEntry], roles: &[Role]) {
         let want_steer = self.cfg.enable_topology_steering
             && !self.cfg.dry_run
             && (self.mode == Mode::Gaming || self.thermal_horizon_tier >= 1);
-        let desired_scopes: Vec<String> = if want_steer {
+        let mut desired_scopes: Vec<String> = if want_steer {
             self.active_roles
                 .iter()
-                .filter(|(_, role)| matches!(role, Role::Background | Role::Indexer))
+                .filter(|(cgroup, role)| {
+                    Self::topology_steer_eligible(*role, self.deferrable_scopes.contains(cgroup))
+                })
                 .map(|(cgroup, _)| cgroup.clone())
                 .collect()
         } else {
             Vec::new()
         };
+        if want_steer
+            && !desired_scopes.is_empty()
+            && (self.desired_bg_cpuset.is_empty()
+                || now_ms.saturating_sub(self.last_topo_ms) >= 30_000)
+        {
+            self.last_topo_ms = now_ms;
+            let topo = cached_topology();
+            let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
+            let fg_hot = self.read_fg_hot_cpumask(procs, roles);
+            let eff_mask = self.topology_base_mask(&desired_scopes);
+            let target = Self::topology_bg_target_count(
+                eff_mask.count_ones() as usize,
+                self.cfg.aggressiveness,
+            );
+            let (bg_mask, _) = pick_bg_cpumask_with_target(topo, eff_mask, fg_hot, irq_hot, target);
+            if bg_mask == 0 {
+                self.desired_bg_cpuset.clear();
+                desired_scopes.clear();
+            } else {
+                self.desired_bg_cpuset = format_cpulist(bg_mask);
+            }
+        }
         let desired_set: HashSet<&str> = desired_scopes.iter().map(String::as_str).collect();
         let tracked: Vec<String> = self.topo_steered_scopes.keys().cloned().collect();
         for cgroup in tracked {
@@ -2162,22 +2303,6 @@ impl PolicyEngine {
             self.desired_bg_cpuset.clear();
             self.refresh_active_bg_cpuset();
             return;
-        }
-        if self.desired_bg_cpuset.is_empty() || now_ms.saturating_sub(self.last_topo_ms) >= 30_000 {
-            self.last_topo_ms = now_ms;
-            let topo = cached_topology();
-            let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
-            let fg_hot = self.read_fg_hot_cpumask(procs, roles);
-            let sample_cg = &desired_scopes[0];
-            let eff_mask = self
-                .cgroup_mgr
-                .effective_cpuset_str(sample_cg)
-                .map(|s| parse_cpulist_mask(&s))
-                .unwrap_or(topo.online_mask);
-            let (bg_mask, _) = pick_bg_cpumask(topo, eff_mask, fg_hot, irq_hot);
-            if bg_mask != 0 {
-                self.desired_bg_cpuset = format_cpulist(bg_mask);
-            }
         }
         if self.desired_bg_cpuset.is_empty() {
             self.refresh_active_bg_cpuset();
@@ -2713,14 +2838,7 @@ impl PolicyEngine {
                 None
             };
             let profile = if role == Role::Background && gaming_active {
-                background_profile(
-                    self.cfg.aggressiveness,
-                    all_deferrable,
-                    self.scope_counters
-                        .get(cgroup)
-                        .filter(|state| now_ms.saturating_sub(state.last_delta_ms) <= 15_000)
-                        .is_some_and(|state| state.sustained_active),
-                )
+                background_profile(self.cfg.aggressiveness, all_deferrable)
             } else {
                 self.cfg.aggressiveness
             };
@@ -3452,6 +3570,23 @@ impl PolicyEngine {
                 .filter(|(_, role)| *role == Role::Background)
                 .map(|(cgroup, _)| cgroup.as_str()),
         );
+        // Dynamic memory.high is for idle bloated scopes under pressure.
+        // A recently active or sustained-active scope may be the visible
+        // second-monitor app; excluding it here also clears an existing
+        // dynamic clamp through the retained-scope reconciliation below.
+        let mut active_scopes: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
+        active_scopes.extend(
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.role == Role::Background
+                        && background_scopes.contains(candidate.cgroup)
+                        && is_bloated_background(candidate.comm)
+                        && (candidate.idle_ms < 60_000
+                            || self.scope_sustained_active(candidate.cgroup, now_ms))
+                })
+                .map(|candidate| candidate.cgroup),
+        );
         let mut retained: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
         retained.extend(
             candidates
@@ -3460,6 +3595,8 @@ impl PolicyEngine {
                     candidate.role == Role::Background
                         && background_scopes.contains(candidate.cgroup)
                         && is_bloated_background(candidate.comm)
+                        && candidate.idle_ms >= 60_000
+                        && !active_scopes.contains(candidate.cgroup)
                 })
                 .map(|candidate| candidate.cgroup),
         );
@@ -3482,6 +3619,8 @@ impl PolicyEngine {
                 && !candidate.cgroup.is_empty()
                 && background_scopes.contains(candidate.cgroup)
                 && is_bloated_background(candidate.comm)
+                && candidate.idle_ms >= 60_000
+                && !active_scopes.contains(candidate.cgroup)
             {
                 *by_cgroup.entry(candidate.cgroup).or_default() +=
                     candidate.resident_pss_kb.saturating_mul(1024);
@@ -3497,14 +3636,14 @@ impl PolicyEngine {
                 }
                 (f, c, t)
             } else {
-                let f = (pss_bytes / 2).max(256 * MIB);
+                let f = (pss_bytes / 2).max(512 * MIB);
                 let init = pss_bytes.clamp(512 * MIB, 4 * GIB);
                 (f, init, 0)
             };
             let _ = last_ms;
             let target = (cur.saturating_mul(9) / 10)
                 .max(floor)
-                .clamp(256 * MIB, 4 * GIB);
+                .clamp(512 * MIB, 4 * GIB);
             if self
                 .cgroup_mgr
                 .set_memory_high(cgroup, ClampSource::DynamicMemory, Some(target))
@@ -3731,9 +3870,17 @@ impl PolicyEngine {
                 let active_roles = std::mem::take(&mut self.active_roles);
                 for (cg, role) in &active_roles {
                     if *role == Role::Background {
-                        let _ =
-                            self.cgroup_mgr
-                                .set_cpu_weight(cg, ClampSource::Thermal, Some(cap_w));
+                        // A potentially visible ordinary Background scope
+                        // keeps the Balanced weight floor even under the
+                        // thermal horizon; deferrable work can go lower.
+                        let cap = if self.deferrable_scopes.contains(cg) {
+                            cap_w
+                        } else {
+                            cap_w.max(20)
+                        };
+                        let _ = self
+                            .cgroup_mgr
+                            .set_cpu_weight(cg, ClampSource::Thermal, Some(cap));
                     }
                 }
                 self.active_roles = active_roles;
@@ -5120,23 +5267,21 @@ fn sustained_active_background(delta: &ScopeDelta, was_active: bool) -> bool {
             && (io_rate >= io_threshold || delta.memory_high_events > 0))
 }
 
-fn background_profile(
-    profile: Aggressiveness,
-    all_deferrable: bool,
-    sustained_active: bool,
-) -> Aggressiveness {
-    if all_deferrable || !sustained_active {
-        return profile;
-    }
-    match profile {
-        Aggressiveness::Extreme => Aggressiveness::Aggressive,
-        Aggressiveness::Aggressive | Aggressiveness::Balanced => Aggressiveness::Balanced,
+fn background_profile(profile: Aggressiveness, all_deferrable: bool) -> Aggressiveness {
+    // Linux gives no reliable visible-window signal here. An ordinary
+    // Background scope may be the second-monitor app or alt-tab target,
+    // so its base dose is capped at Balanced even when it looks idle;
+    // only unanimously deferrable work receives the configured profile.
+    if all_deferrable {
+        profile
+    } else {
+        Aggressiveness::Balanced
     }
 }
 
-fn stutter_weight_dose(current: u32, cap: u32) -> Option<u32> {
+fn stutter_weight_dose(current: u32, cap: u32, floor: u32) -> Option<u32> {
     let dose = cap.min(current / 2);
-    (dose > 0 && dose < current).then_some(dose)
+    (dose > 0 && dose < current && dose >= floor).then_some(dose)
 }
 
 fn select_culprit_scope(
@@ -5557,6 +5702,40 @@ mod tests {
     }
 
     #[test]
+    fn topology_steering_targets_only_deferrable_or_indexer() {
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            false
+        ));
+        assert!(PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            true
+        ));
+        assert!(PolicyEngine::topology_steer_eligible(Role::Indexer, false));
+        assert!(!PolicyEngine::topology_steer_eligible(Role::Game, true));
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Protected,
+            true
+        ));
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Balanced),
+            8
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Aggressive),
+            6
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Extreme),
+            4
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(3, Aggressiveness::Aggressive),
+            0
+        );
+    }
+
+    #[test]
     fn stutter_fallbacks_use_executable_mechanisms() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5593,6 +5772,31 @@ mod tests {
                 ..TopoScopeState::default()
             },
         );
+        // An ordinary Background scope may be visible on the second
+        // monitor: even the top escalation must not cpuset-clamp it.
+        assert!(!engine.apply_stutter_cpuset(scope, 2, 9_000));
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("cpuset.cpus")).unwrap(),
+            ""
+        );
+        // The same ordinary scope keeps a high IO throughput floor even
+        // at the top stutter escalation.
+        assert!(engine.apply_stutter_io_fallback(scope, 2, 9_500));
+        let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
+        assert!(io_max.contains("rbps=16777216"), "{io_max}");
+        assert!(io_max.contains("wbps=8388608"), "{io_max}");
+        assert!(io_max.contains("riops=1000"), "{io_max}");
+        assert!(io_max.contains("wiops=500"), "{io_max}");
+        assert_eq!(
+            fs::read_to_string(root.join(scope).join("io.latency")).unwrap(),
+            "259:0 target=100000\n"
+        );
+        engine.set_stutter_expiry(scope, false, 54_500);
+        engine.expire_stutter_clamps(54_500);
+        let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
+        assert!(io_max.contains("rbps=max"), "{io_max}");
+        assert!(engine.stutter_clamp_expiry.is_empty());
+        engine.deferrable_scopes.insert(scope.to_string());
         // CPU fallback narrows below the topology mask, then expiry hands
         // the cpuset back to topology instead of the original value.
         assert!(engine.apply_stutter_cpuset(scope, 0, 10_000));
@@ -6133,6 +6337,48 @@ mod tests {
             file_pss_kb: 0,
             idle_ms: 0,
         }];
+        engine.apply_dynamic_memory_high(&candidates);
+        assert!(engine.clamped_cgroups.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/bg.scope/memory.high"))
+                .unwrap()
+                .trim(),
+            "max"
+        );
+
+        // Dynamic memory.high must not clamp a recently active,
+        // potentially visible browser scope. It applies only after the
+        // scope is idle, and activity clears the clamp again.
+        engine.active_roles = vec![("app.slice/bg.scope".to_string(), Role::Background)];
+        let mut candidates = vec![Candidate {
+            pid: 1,
+            starttime: 1,
+            comm: "helium",
+            cgroup: "app.slice/bg.scope",
+            role: Role::Background,
+            resident_pss_kb: 800 * 1024,
+            anon_pss_kb: 800 * 1024,
+            file_pss_kb: 0,
+            idle_ms: 0,
+        }];
+        engine.apply_dynamic_memory_high(&candidates);
+        assert!(engine.clamped_cgroups.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/bg.scope/memory.high"))
+                .unwrap()
+                .trim(),
+            "max"
+        );
+        candidates[0].idle_ms = 60_000;
+        engine.apply_dynamic_memory_high(&candidates);
+        assert!(engine.clamped_cgroups.contains("app.slice/bg.scope"));
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/bg.scope/memory.high"))
+                .unwrap()
+                .trim(),
+            "754974720"
+        );
+        candidates[0].idle_ms = 0;
         engine.apply_dynamic_memory_high(&candidates);
         assert!(engine.clamped_cgroups.is_empty());
         assert_eq!(
@@ -6714,43 +6960,39 @@ mod tests {
     }
 
     #[test]
-    fn sustained_active_background_softens_one_step() {
+    fn ordinary_background_profile_is_capped_at_balanced() {
         let active = ScopeDelta {
             dt_ms: 10_000,
             cpu_usage_us: 2_000_000,
             ..ScopeDelta::default()
         };
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, true),
+            background_profile(Aggressiveness::Aggressive, false),
             Aggressiveness::Balanced
         );
         assert_eq!(
-            background_profile(Aggressiveness::Extreme, false, true),
+            background_profile(Aggressiveness::Extreme, false),
+            Aggressiveness::Balanced
+        );
+        assert_eq!(
+            background_profile(Aggressiveness::Aggressive, true),
             Aggressiveness::Aggressive
         );
         assert_eq!(
-            background_profile(Aggressiveness::Aggressive, true, true),
-            Aggressiveness::Aggressive
+            background_profile(Aggressiveness::Extreme, true),
+            Aggressiveness::Extreme
         );
         let idle = ScopeDelta {
             dt_ms: 10_000,
             cpu_usage_us: 100_000,
             ..ScopeDelta::default()
         };
-        assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, false),
-            Aggressiveness::Aggressive
-        );
         let heavy = ScopeDelta {
             dt_ms: 10_000,
             cpu_usage_us: 40_000_000,
             io_write_bytes: 20 * MIB,
             ..ScopeDelta::default()
         };
-        assert_eq!(
-            background_profile(Aggressiveness::Aggressive, false, false),
-            Aggressiveness::Aggressive
-        );
         assert!(sustained_active_background(&active, false));
         let borderline = ScopeDelta {
             dt_ms: 10_000,
@@ -6761,10 +7003,14 @@ mod tests {
         assert!(sustained_active_background(&borderline, true));
         assert!(!sustained_active_background(&idle, true));
         assert!(!sustained_active_background(&heavy, true));
-        assert_eq!(stutter_weight_dose(100, 20), Some(20));
-        assert_eq!(stutter_weight_dose(20, 20), Some(10));
-        assert_eq!(stutter_weight_dose(5, 20), Some(2));
-        assert_eq!(stutter_weight_dose(1, 20), None);
+        assert_eq!(stutter_weight_dose(100, 20, 1), Some(20));
+        assert_eq!(stutter_weight_dose(20, 20, 1), Some(10));
+        assert_eq!(stutter_weight_dose(5, 20, 1), Some(2));
+        assert_eq!(stutter_weight_dose(1, 20, 1), None);
+        assert_eq!(stutter_weight_dose(100, 20, 20), Some(20));
+        assert_eq!(stutter_weight_dose(20, 20, 20), None);
+        assert_eq!(stutter_weight_dose(100, 40, 40), Some(40));
+        assert_eq!(stutter_weight_dose(40, 40, 40), None);
 
         let root =
             std::env::temp_dir().join(format!("syszen-policy-active-{}", std::process::id()));
@@ -6808,7 +7054,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(root.join("app.slice/idle.scope/cpu.weight")).unwrap(),
-            "5"
+            "20"
         );
         let _ = fs::remove_dir_all(&root);
     }

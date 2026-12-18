@@ -48,6 +48,11 @@ enable_ready_room = true
 # Janitor: periodic safe cache housekeeping outside Gaming mode
 enable_janitor = true
 enable_notify = true
+# Topology steering clamps only Indexer and unanimously deferrable scopes
+# to a background cpuset mask derived from the parent/online CPUs
+# (1/2 balanced, 3/8 aggressive, 1/4 extreme, spread across physical
+# cores). Ordinary interactive Background scopes are never cpuset-clamped:
+# they may be the visible window on a second monitor or the alt-tab target.
 enable_topology_steering = true
 
 # Optional process classification overrides (comma-separated, case-insensitive
