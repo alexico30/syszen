@@ -806,7 +806,7 @@ impl PolicyEngine {
                     });
                 } else {
                     self.pending_freeze_clear = None;
-                    self.io_frozen_scopes.clear();
+                    self.refresh_io_frozen_scopes();
                 }
                 self.io_governor_tier = self.io_governor_tier.min(2);
             } else {
@@ -821,7 +821,7 @@ impl PolicyEngine {
                 });
             } else {
                 self.pending_freeze_clear = None;
-                self.io_frozen_scopes.clear();
+                self.refresh_io_frozen_scopes();
             }
             self.io_governor_tier = self.io_governor_tier.min(2);
         } else if freeze_enabled {
@@ -829,6 +829,41 @@ impl PolicyEngine {
         }
         if self.mode == Mode::Gaming && !self.cfg.dry_run {
             self.apply_hardware(true);
+        }
+    }
+
+    /// io_frozen_scopes holds only kernel-confirmed frozen scopes:
+    /// a successful cgroup.freeze write is not completion.
+    fn refresh_io_frozen_scope(&mut self, cgroup: &str) {
+        match self.cgroup_mgr.scope_frozen(cgroup) {
+            Some(true) => {
+                self.io_frozen_scopes.insert(cgroup.to_string());
+            }
+            Some(false) => {
+                self.io_frozen_scopes.remove(cgroup);
+            }
+            None => {
+                if !self.cgroup_mgr.scope_exists(cgroup) {
+                    self.io_frozen_scopes.remove(cgroup);
+                }
+            }
+        }
+    }
+
+    fn refresh_io_frozen_scopes(&mut self) {
+        // Scopes whose freeze write is awaiting kernel confirmation are
+        // rechecked too, without reading events for every deferrable scope.
+        let mut scopes: Vec<String> = self.io_frozen_scopes.iter().cloned().collect();
+        for (cgroup, applied) in &self.io_governor_applied {
+            if !applied.frozen {
+                continue;
+            }
+            if !self.io_frozen_scopes.contains(cgroup) {
+                scopes.push(cgroup.clone());
+            }
+        }
+        for cgroup in scopes {
+            self.refresh_io_frozen_scope(&cgroup);
         }
     }
 
@@ -894,6 +929,13 @@ impl PolicyEngine {
     pub fn tick_at(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
         self.current_now_ms = now_ms;
         self.shutdown_done = false;
+        if self.cgroup_mgr.io_weight_effective() != metrics.io_weight_effective {
+            // Mechanism appeared or vanished: governor doses recorded
+            // under the old mechanism must be reapplied or cleared.
+            self.io_governor_applied.clear();
+        }
+        self.cgroup_mgr
+            .set_io_weight_effective(metrics.io_weight_effective);
         let owned = self.enriched_copy(now_ms, procs);
         self.update_proc_states(now_ms, &owned);
         self.update_profiles(now_ms, &owned);
@@ -1349,12 +1391,16 @@ impl PolicyEngine {
                                                     1 => 20,
                                                     _ => 10,
                                                 };
-                                                let dose = self
-                                                    .cgroup_mgr
-                                                    .effective_weight(&cg, false)
-                                                    .and_then(|current| {
-                                                        stutter_weight_dose(current, cap)
-                                                    });
+                                                let dose = if self.cgroup_mgr.io_weight_effective()
+                                                {
+                                                    self.cgroup_mgr
+                                                        .effective_weight(&cg, false)
+                                                        .and_then(|current| {
+                                                            stutter_weight_dose(current, cap)
+                                                        })
+                                                } else {
+                                                    None
+                                                };
                                                 let applied = dose.is_some_and(|w| {
                                                     self.cgroup_mgr
                                                         .set_io_weight(
@@ -2162,7 +2208,7 @@ impl PolicyEngine {
                     });
                 } else {
                     self.pending_freeze_clear = None;
-                    self.io_frozen_scopes.clear();
+                    self.refresh_io_frozen_scopes();
                 }
             }
         }
@@ -2378,7 +2424,7 @@ impl PolicyEngine {
             };
             if cleared(&deferrable_result) && cleared(&freeze_result) {
                 self.pending_deferrable_clear.remove(&cgroup);
-                self.io_frozen_scopes.remove(&cgroup);
+                self.refresh_io_frozen_scope(&cgroup);
                 self.io_governor_applied.remove(&cgroup);
             } else {
                 let attempts = pending.map_or(1, |retry| retry.attempts.saturating_add(1));
@@ -2404,6 +2450,7 @@ impl PolicyEngine {
             self.reset_io_governor();
             return;
         }
+        self.refresh_io_frozen_scopes();
         let shield = self.mode == Mode::Gaming
             && matches!(
                 self.workload_phase,
@@ -2435,7 +2482,7 @@ impl PolicyEngine {
                     return;
                 }
                 self.pending_shield_clear = None;
-                self.io_frozen_scopes.clear();
+                self.refresh_io_frozen_scopes();
                 let mut queue: Vec<String> = self.deferrable_scopes.iter().cloned().collect();
                 queue.sort();
                 self.io_resume_queue = queue.into();
@@ -2683,11 +2730,7 @@ impl PolicyEngine {
             }
             match result {
                 Ok(()) => {
-                    if frozen {
-                        self.io_frozen_scopes.insert(cgroup.clone());
-                    } else {
-                        self.io_frozen_scopes.remove(&cgroup);
-                    }
+                    self.refresh_io_frozen_scope(&cgroup);
                     self.io_governor_applied.insert(cgroup, desired);
                 }
                 Err(_) => {
@@ -4715,6 +4758,7 @@ mod tests {
         let mut metrics = SystemMetrics::default();
         metrics.mem.total_kb = 32 * 1024 * 1024;
         metrics.mem.avail_kb = avail_mb * 1024;
+        metrics.io_weight_effective = true;
         metrics
     }
 
@@ -4830,6 +4874,7 @@ mod tests {
             ("memory.low", "0"),
             ("memory.high", "max"),
             ("cgroup.freeze", "0"),
+            ("cgroup.events", "populated 1\nfrozen 0\n"),
         ] {
             fs::write(scope.join(name), value).unwrap();
         }
@@ -5001,6 +5046,123 @@ mod tests {
         engine.mode = Mode::Gaming;
         engine.expire_stutter_clamps(61_000);
         assert!(!engine.reclaim_backoff.contains_key(&reclaim_key));
+    }
+
+    #[test]
+    fn freeze_confirmation_waits_for_cgroup_events() {
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-frozen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_io_scope(&root, "app.slice/bg.scope");
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        // Freeze write accepted but kernel has not frozen yet: not frozen.
+        fs::write(root.join("app.slice/bg.scope/cgroup.freeze"), "1").unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.is_empty());
+        fs::write(
+            root.join("app.slice/bg.scope/cgroup.events"),
+            "populated 1\nfrozen 1\n",
+        )
+        .unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.contains("app.slice/bg.scope"));
+        // Delayed thaw: overlay cleared but events still frozen.
+        fs::write(root.join("app.slice/bg.scope/cgroup.freeze"), "0").unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.contains("app.slice/bg.scope"));
+        // Frozen ancestor keeps the scope frozen even if leaf says 0.
+        fs::write(
+            root.join("app.slice/bg.scope/cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app.slice/cgroup.events"),
+            "populated 1\nfrozen 1\n",
+        )
+        .unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.contains("app.slice/bg.scope"));
+        fs::write(
+            root.join("app.slice/cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.is_empty());
+        // Vanished scope is dropped instead of pinning the poll interval.
+        engine
+            .io_frozen_scopes
+            .insert("app.slice/bg.scope".to_string());
+        fs::remove_dir_all(root.join("app.slice/bg.scope")).unwrap();
+        engine.refresh_io_frozen_scope("app.slice/bg.scope");
+        assert!(engine.io_frozen_scopes.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn io_governor_skips_ineffective_io_weight() {
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-io-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in ["app.slice/game.scope", "app.slice/bg.scope"] {
+            write_io_scope(&root, rel);
+        }
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        cfg.enable_cgroup_freeze = true;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        engine.cgroup_mgr.set_io_weight_effective(false);
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        engine.phase_since_ms = 9_000;
+        engine.active_roles = vec![
+            ("app.slice/game.scope".to_string(), Role::Game),
+            ("app.slice/bg.scope".to_string(), Role::Background),
+        ];
+        engine.deferrable_scopes = ["app.slice/bg.scope"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut metrics = metrics(16_384);
+        metrics.io_weight_effective = false;
+        metrics.psi_io.present = true;
+        engine.update_io_governor(10_000, &metrics);
+        let read = |rel: &str, name: &str| fs::read_to_string(root.join(rel).join(name)).unwrap();
+        // Effective mechanisms still apply; io.weight is untouched.
+        assert_eq!(
+            read("app.slice/bg.scope", "io.latency"),
+            "259:0 target=75000\n"
+        );
+        assert_eq!(read("app.slice/bg.scope", "io.weight"), "default 100");
+        assert_eq!(read("app.slice/game.scope", "io.weight"), "default 100");
+        assert!(engine
+            .cgroup_mgr
+            .set_io_weight("app.slice/bg.scope", ClampSource::Deferrable, Some(5))
+            .is_ok());
+        assert_eq!(read("app.slice/bg.scope", "io.weight"), "default 100");
+        // A dose installed while iocost was active is removed when a later
+        // dose request arrives after the mechanism disappears.
+        engine.cgroup_mgr.set_io_weight_effective(true);
+        assert!(engine
+            .cgroup_mgr
+            .set_io_weight("app.slice/bg.scope", ClampSource::Deferrable, Some(5))
+            .is_ok());
+        assert_eq!(read("app.slice/bg.scope", "io.weight"), "5");
+        engine.cgroup_mgr.set_io_weight_effective(false);
+        assert!(engine
+            .cgroup_mgr
+            .set_io_weight("app.slice/bg.scope", ClampSource::Deferrable, Some(5))
+            .is_ok());
+        assert_eq!(read("app.slice/bg.scope", "io.weight"), "default 100");
+        // Clear/restore is never gated.
+        assert!(engine
+            .cgroup_mgr
+            .set_io_weight("app.slice/bg.scope", ClampSource::Deferrable, None)
+            .is_ok());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

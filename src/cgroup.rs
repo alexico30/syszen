@@ -188,6 +188,7 @@ pub struct CgroupManager {
     cpuset_disabled: bool,
     journal: Option<JournalConfig>,
     journal_cache: HashMap<PathBuf, Vec<u8>>,
+    io_weight_effective: bool,
 }
 
 pub fn default_journal_dir() -> PathBuf {
@@ -228,6 +229,9 @@ impl CgroupManager {
             cpuset_disabled: false,
             journal: None,
             journal_cache: HashMap::new(),
+            // Policy overwrites this from detected metrics before any
+            // role, governor or stutter write on every tick.
+            io_weight_effective: true,
         }
     }
 
@@ -532,6 +536,7 @@ impl CgroupManager {
         } else {
             self.total_ram
         };
+        let io_weight_effective = self.io_weight_effective;
         let saved = self.ensure_saved(&dir);
         let reserve = (2 * 1024 * 1024 * 1024u64).min(total / 3);
         let max_low_budget = total.saturating_sub(reserve);
@@ -642,6 +647,16 @@ impl CgroupManager {
         // Role values are the base layer. Phase may relax or boost that
         // base; every other source can only restrict it. Overlays survive
         // periodic role reapplies until their owner clears them.
+        if !io_weight_effective {
+            // Restore the pre-syszen value instead of leaving an earlier
+            // ineffective dose in place when iocost disappears.
+            let original = saved_or(&saved.io_weight, "100");
+            for (name, desired) in &mut writes {
+                if *name == "io.weight" {
+                    *desired = original.clone();
+                }
+            }
+        }
         let mut base_updates = Vec::new();
         if let Some(scope) = self.saved.get(&dir) {
             for (name, desired) in &mut writes {
@@ -713,7 +728,69 @@ impl CgroupManager {
         source: ClampSource,
         weight: Option<u32>,
     ) -> io::Result<()> {
+        // io.weight is executed by iocost. Without it the write is a
+        // no-op dose, so do not record an overlay or a stutter experiment.
+        // A dose request instead clears this owner's earlier overlay;
+        // clearing and restore (None) always proceed.
+        let weight = if weight.is_some() && !self.io_weight_effective {
+            None
+        } else {
+            weight
+        };
         self.set_weight_file(rel_cgroup, "io.weight", source, weight, |s| &s.io_weight)
+    }
+
+    pub fn set_io_weight_effective(&mut self, effective: bool) {
+        self.io_weight_effective = effective;
+    }
+
+    pub fn io_weight_effective(&self) -> bool {
+        self.io_weight_effective
+    }
+
+    pub fn scope_exists(&self, rel_cgroup: &str) -> bool {
+        self.cgroup_dir(rel_cgroup).is_some_and(|dir| dir.is_dir())
+    }
+
+    /// Kernel-confirmed freeze state from cgroup.events. A frozen
+    /// ancestor freezes the whole subtree, so every prefix is checked.
+    /// None means the state is not confirmable (missing scope/events).
+    pub fn scope_frozen(&self, rel_cgroup: &str) -> Option<bool> {
+        self.cgroup_dir(rel_cgroup)?;
+        let components: Vec<Component<'_>> = Path::new(rel_cgroup).components().collect();
+        if components.is_empty() {
+            return None;
+        }
+        let mut current = PathBuf::new();
+        let mut confirmed_unfrozen = true;
+        for component in components {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            current.push(part);
+            let Ok(text) = fs::read_to_string(self.root.join(&current).join("cgroup.events"))
+            else {
+                confirmed_unfrozen = false;
+                continue;
+            };
+            let mut value = None;
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("frozen") {
+                    match parts.next() {
+                        Some("1") => value = Some(true),
+                        Some("0") => value = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            match value {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => confirmed_unfrozen = false,
+            }
+        }
+        confirmed_unfrozen.then_some(false)
     }
 
     /// Current arbiter weight without the temporary Stutter overlay.

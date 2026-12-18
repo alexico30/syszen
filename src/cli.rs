@@ -1048,13 +1048,13 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     let bfq = bfq_scheduler_present();
     add(
         "io_weight_control",
-        if iocost || bfq {
+        if iocost {
             CheckStatus::Ok
         } else {
             CheckStatus::Warn
         },
         format!(
-            "iocost_enabled={iocost} bfq_scheduler={bfq}; io.weight proportional control requires iocost or BFQ"
+            "iocost_enabled={iocost} bfq_scheduler={bfq}; io.weight proportional control requires iocost (BFQ uses io.bfq.weight); syszen does not write ineffective io.weight"
         ),
     );
     match disk_free_bytes("/") {
