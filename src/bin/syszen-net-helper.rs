@@ -5,12 +5,11 @@
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,9 +19,10 @@ use syszen::net::{
 };
 use syszen::procfs::{read_pid_session_id, read_pid_starttime, read_pid_uid};
 use syszen::sys::{
-    current_euid, peer_cred, seqpacket_accept, seqpacket_listen, seqpacket_recv_fd,
-    seqpacket_send_fd, Epoll, EpollEvent, SignalFd, UCred, EPOLLERR, EPOLLHUP, EPOLLIN, O_NOFOLLOW,
-    SIGINT, SIGTERM,
+    current_euid, kill_process_group_raw, peer_cred, poll_readiness, read_nonblocking,
+    seqpacket_accept, seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd, set_fd_nonblocking,
+    write_nonblocking, Epoll, EpollEvent, PollFd, SignalFd, UCred, EPOLLERR, EPOLLHUP, EPOLLIN,
+    O_NOFOLLOW, POLLIN, POLLOUT, SIGINT, SIGTERM,
 };
 
 const TOKEN_LISTEN: u64 = 1;
@@ -37,6 +37,8 @@ const APPLY_COOLDOWN: Duration = Duration::from_secs(1);
 const RESTORE_RETRY: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_OUTPUT_GRACE: Duration = Duration::from_millis(250);
+const POLL_SLICE: Duration = Duration::from_millis(20);
+const COMMAND_OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
 const IFB_ALIAS: &str = "syszen-net-v1";
 const INGRESS_FILTER_PREF: &str = "23130";
@@ -48,7 +50,6 @@ const TC: &str = "/usr/bin/tc";
 const NFT: &str = "/usr/bin/nft";
 const IP: &str = "/usr/bin/ip";
 const IW: &str = "/usr/bin/iw";
-const KILL: &str = "/usr/bin/kill";
 
 type NetResult<T> = Result<T, (i32, &'static str)>;
 
@@ -264,58 +265,66 @@ fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
 
-type ReaderHandle = Receiver<io::Result<(Vec<u8>, bool)>>;
-type StdinHandle = Receiver<io::Result<()>>;
-
 struct CommandOutput {
     success: bool,
     stdout: String,
     stderr: String,
 }
 
-fn spawn_reader<R>(mut reader: R) -> ReaderHandle
-where
-    R: Read + Send + 'static,
-{
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let result = (|| {
-            let mut output = Vec::new();
-            let mut buffer = [0u8; 8192];
-            let mut overflow = false;
-            loop {
-                let read = reader.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                if output.len() < MAX_COMMAND_OUTPUT_BYTES {
-                    let take = (MAX_COMMAND_OUTPUT_BYTES - output.len()).min(read);
-                    output.extend_from_slice(&buffer[..take]);
-                    overflow |= take < read;
-                } else {
-                    overflow = true;
-                }
-            }
-            Ok((output, overflow))
-        })();
-        let _ = sender.send(result);
-    });
-    receiver
+// Pipes are owned so that dropping the option closes the descriptor.
+struct PipeState {
+    fd: Option<OwnedFd>,
+    data: Vec<u8>,
+    overflow: bool,
 }
 
-fn collect_before<T>(receiver: &Receiver<T>, deadline: Instant) -> Option<T> {
-    receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
+impl PipeState {
+    fn new(fd: Option<OwnedFd>) -> Self {
+        Self {
+            fd,
+            data: Vec::new(),
+            overflow: false,
+        }
+    }
+
+    fn drain(&mut self, error: &mut Option<io::Error>) {
+        let Some(fd) = self.fd.as_ref() else {
+            return;
+        };
+        let raw = fd.as_raw_fd();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match read_nonblocking(raw, &mut buffer) {
+                Ok(Some(0)) => break,
+                Ok(Some(read)) => {
+                    if self.data.len() < MAX_COMMAND_OUTPUT_BYTES {
+                        let take = (MAX_COMMAND_OUTPUT_BYTES - self.data.len()).min(read);
+                        self.data.extend_from_slice(&buffer[..take]);
+                        self.overflow |= take < read;
+                    } else {
+                        self.overflow = true;
+                    }
+                }
+                Ok(None) => {
+                    self.fd = None;
+                    break;
+                }
+                Err(cause) => {
+                    if error.is_none() {
+                        *error = Some(cause);
+                    }
+                    self.fd = None;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn kill_process_group(pid: u32) {
-    let _ = Command::new(KILL)
-        .args(["-s", "KILL", "--", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // Direct kill(-pgid) removes a fork/exec from a root helper and closes
+    // the PID-reuse window that /usr/bin/kill reintroduced.
+    let _ = kill_process_group_raw(pid);
 }
 
 fn run_cmd_output(
@@ -326,6 +335,11 @@ fn run_cmd_output(
     run_cmd_output_with_timeout(program, argv, stdin, COMMAND_TIMEOUT)
 }
 
+// Runs one external command under a hard deadline without spawning any
+// OS thread. The helper runs with TasksMax=16 and panic = "abort", so a
+// failed thread::spawn in another thread would abort the process in the
+// middle of a privileged mutation; poll(2) over non-blocking pipes keeps
+// the whole exchange on the calling thread.
 fn run_cmd_output_with_timeout(
     program: &str,
     argv: &[String],
@@ -344,80 +358,131 @@ fn run_cmd_output_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let child_pid = child.id();
-    let stdin_receiver: Option<StdinHandle> = stdin.map(|input| {
-        let owned = input.to_string();
-        let mut child_stdin = child.stdin.take();
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let result = match child_stdin.as_mut() {
-                Some(writer) => writer.write_all(owned.as_bytes()),
-                None => Ok(()),
-            };
-            let _ = sender.send(result);
-        });
-        receiver
-    });
-    let stdout_receiver = child.stdout.take().map(spawn_reader);
-    let stderr_receiver = child.stderr.take().map(spawn_reader);
+    let group_pid = child.id();
+
+    let mut stdin_fd = child
+        .stdin
+        .take()
+        .map(|pipe| unsafe { OwnedFd::from_raw_fd(pipe.into_raw_fd()) });
+    let mut stdout = PipeState::new(
+        child
+            .stdout
+            .take()
+            .map(|pipe| unsafe { OwnedFd::from_raw_fd(pipe.into_raw_fd()) }),
+    );
+    let mut stderr = PipeState::new(
+        child
+            .stderr
+            .take()
+            .map(|pipe| unsafe { OwnedFd::from_raw_fd(pipe.into_raw_fd()) }),
+    );
+    for fd in [stdin_fd.as_ref(), stdout.fd.as_ref(), stderr.fd.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        set_fd_nonblocking(fd.as_raw_fd())?;
+    }
+
+    let input = stdin.unwrap_or("").as_bytes();
+    let mut written = 0usize;
+    let mut stdin_error: Option<io::Error> = None;
+    let mut pipe_error: Option<io::Error> = None;
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    let mut wait_error = None;
+    let mut wait_error: Option<io::Error> = None;
+
     let status = loop {
+        if let Some(fd) = stdin_fd.as_ref() {
+            let raw = fd.as_raw_fd();
+            while written < input.len() {
+                match write_nonblocking(raw, &input[written..]) {
+                    Ok(0) => break,
+                    Ok(count) => written += count,
+                    Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(cause) => {
+                        // The child stopped reading; keep its exit status
+                        // authoritative and stop writing.
+                        stdin_error = Some(cause);
+                        written = input.len();
+                        break;
+                    }
+                }
+            }
+            if written >= input.len() {
+                stdin_fd = None;
+            }
+        }
+        stdout.drain(&mut pipe_error);
+        stderr.drain(&mut pipe_error);
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Ok(None) => {
-                timed_out = true;
-                kill_process_group(child_pid);
-                let _ = child.kill();
-                break child.wait().ok();
-            }
-            Err(error) => {
-                wait_error = Some(error);
-                kill_process_group(child_pid);
-                let _ = child.kill();
-                let _ = child.wait();
+            Ok(None) => {}
+            Err(cause) => {
+                wait_error = Some(cause);
                 break None;
             }
         }
-    };
-    let grace_deadline = Instant::now() + COMMAND_OUTPUT_GRACE;
-    let mut stdin_result = match &stdin_receiver {
-        Some(receiver) => collect_before(receiver, grace_deadline),
-        None => Some(Ok(())),
-    };
-    let mut stdout_result = match &stdout_receiver {
-        Some(receiver) => collect_before(receiver, grace_deadline),
-        None => Some(Ok((Vec::new(), false))),
-    };
-    let mut stderr_result = match &stderr_receiver {
-        Some(receiver) => collect_before(receiver, grace_deadline),
-        None => Some(Ok((Vec::new(), false))),
-    };
-    if stdin_result.is_none() || stdout_result.is_none() || stderr_result.is_none() {
-        kill_process_group(child_pid);
-        let kill_deadline = Instant::now() + timeout.max(COMMAND_OUTPUT_GRACE);
-        if stdin_result.is_none() {
-            stdin_result = stdin_receiver
-                .as_ref()
-                .and_then(|receiver| collect_before(receiver, kill_deadline));
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break None;
         }
-        if stdout_result.is_none() {
-            stdout_result = stdout_receiver
-                .as_ref()
-                .and_then(|receiver| collect_before(receiver, kill_deadline));
+        let slice = (deadline - now).min(POLL_SLICE);
+        let mut fds: Vec<PollFd> = Vec::with_capacity(3);
+        if let Some(fd) = stdin_fd.as_ref() {
+            fds.push(PollFd {
+                fd: fd.as_raw_fd(),
+                events: POLLOUT,
+                revents: 0,
+            });
         }
-        if stderr_result.is_none() {
-            stderr_result = stderr_receiver
-                .as_ref()
-                .and_then(|receiver| collect_before(receiver, kill_deadline));
+        if let Some(fd) = stdout.fd.as_ref() {
+            fds.push(PollFd {
+                fd: fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
         }
+        if let Some(fd) = stderr.fd.as_ref() {
+            fds.push(PollFd {
+                fd: fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+        if fds.is_empty() {
+            thread::sleep(slice);
+        } else if let Err(cause) = poll_readiness(&mut fds, slice) {
+            wait_error = Some(cause);
+            break None;
+        }
+    };
+
+    if timed_out || wait_error.is_some() {
+        kill_process_group(group_pid);
+        let _ = child.kill();
     }
-    if let Some(error) = wait_error {
-        return Err(error);
+    let status = match status {
+        Some(status) => Some(status),
+        None => child.wait().ok(),
+    };
+
+    // Grandchildren may hold the pipes open after the leader exited, so
+    // drain them under a bounded grace period, then kill the group and
+    // drain once more until the descriptors really report EOF.
+    let grace_deadline = Instant::now() + COMMAND_OUTPUT_GRACE;
+    if !drain_until_closed(&mut stdout, &mut stderr, &mut pipe_error, grace_deadline) {
+        kill_process_group(group_pid);
+        drain_until_closed(
+            &mut stdout,
+            &mut stderr,
+            &mut pipe_error,
+            Instant::now() + COMMAND_OUTPUT_CLOSE_GRACE,
+        );
+    }
+
+    if let Some(cause) = wait_error {
+        return Err(cause);
     }
     if timed_out {
         return Err(io::Error::new(
@@ -426,31 +491,27 @@ fn run_cmd_output_with_timeout(
         ));
     }
     let status = status.ok_or_else(|| io::Error::other(format!("{program} wait failed")))?;
-    match stdin_result {
-        Some(Ok(())) => {}
-        Some(Err(error)) if status.success() => return Err(error),
-        Some(Err(_)) => {}
-        None if status.success() => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program} stdin did not close"),
-            ));
+    if let Some(cause) = stdin_error {
+        if status.success() {
+            return Err(cause);
         }
-        None => {}
     }
-    let (stdout, stdout_overflow) = stdout_result.ok_or_else(|| {
-        io::Error::new(
+    if let Some(cause) = pipe_error {
+        return Err(cause);
+    }
+    if stdout.fd.is_some() {
+        return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("{program} stdout did not close"),
-        )
-    })??;
-    let (stderr, stderr_overflow) = stderr_result.ok_or_else(|| {
-        io::Error::new(
+        ));
+    }
+    if stderr.fd.is_some() {
+        return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("{program} stderr did not close"),
-        )
-    })??;
-    if stdout_overflow || stderr_overflow {
+        ));
+    }
+    if stdout.overflow || stderr.overflow {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{program} output too large"),
@@ -458,9 +519,48 @@ fn run_cmd_output_with_timeout(
     }
     Ok(CommandOutput {
         success: status.success(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout.data).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.data).into_owned(),
     })
+}
+
+// Drains both pipes until they report EOF or the deadline expires.
+// Returns true when both descriptors are closed.
+fn drain_until_closed(
+    stdout: &mut PipeState,
+    stderr: &mut PipeState,
+    error: &mut Option<io::Error>,
+    deadline: Instant,
+) -> bool {
+    loop {
+        stdout.drain(error);
+        stderr.drain(error);
+        if stdout.fd.is_none() && stderr.fd.is_none() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice = (deadline - now).min(POLL_SLICE);
+        let mut fds: Vec<PollFd> = Vec::with_capacity(2);
+        for fd in [stdout.fd.as_ref(), stderr.fd.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            fds.push(PollFd {
+                fd: fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+        if fds.is_empty() {
+            return true;
+        }
+        if poll_readiness(&mut fds, slice).is_err() {
+            return false;
+        }
+    }
 }
 
 fn run_cmd(program: &str, argv: &[String], stdin: Option<&str>) -> io::Result<String> {
@@ -2648,10 +2748,21 @@ impl NetHelper {
             state.degraded = true;
             let snapshot = state.clone();
             let _ = write_journal(&snapshot, "degraded");
-        } else {
-            state.degraded = false;
+            return false;
         }
-        healthy
+        // A healthy live state must also repair the journal, otherwise the
+        // on-disk phase stays "degraded" forever and a restart believes the
+        // guard is broken. The flag is cleared only after the write succeeds.
+        let mut journal_ok = true;
+        if state.degraded {
+            state.degraded = false;
+            let snapshot = state.clone();
+            if !write_journal(&snapshot, "applied") {
+                state.degraded = true;
+                journal_ok = false;
+            }
+        }
+        journal_ok
     }
 
     fn begin_apply_attempt(&mut self) -> bool {
@@ -2751,6 +2862,40 @@ impl NetHelper {
         }
     }
 
+    fn update_bulk_scopes(&mut self, desired: NetGuardDesired) -> Result<bool, i32> {
+        let Some(state) = self.state.as_mut() else {
+            return Err(EIO);
+        };
+        if !state
+            .progress
+            .entries()
+            .iter()
+            .any(|(mechanism, progress)| *mechanism == Mechanism::Nft && progress.touched())
+        {
+            // Nothing of ours owns the nft table, so a new scope list would
+            // create state that restore could not attribute to us.
+            return Err(EIO);
+        }
+        state.desired = desired.clone();
+        state.last_seen = Instant::now();
+        if !state.checkpoint(Mechanism::Nft, MechanismState::Applying, "applying") {
+            return Err(EIO);
+        }
+        match apply_mechanism(Mechanism::Nft, &desired) {
+            Ok(()) => {
+                if !state.checkpoint(Mechanism::Nft, MechanismState::Applied, "applying") {
+                    return Ok(false);
+                }
+                let snapshot = state.clone();
+                Ok(write_journal(&snapshot, "applied"))
+            }
+            Err((errno, _)) => {
+                let _ = state.checkpoint(Mechanism::Nft, MechanismState::Degraded, "degraded");
+                Err(errno)
+            }
+        }
+    }
+
     fn restore_state(&mut self) -> bool {
         let Some(snapshot) = self.state.clone() else {
             return false;
@@ -2813,6 +2958,21 @@ impl NetHelper {
         if self.owner_conflict(uid) {
             return NetGuardResponse::err(EPERM, true, self.degraded(), "owner_conflict");
         }
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.desired.same_except_scopes(&desired))
+        {
+            // Only the bulk scope list moved. Rewriting the nft table is
+            // enough; tearing down CAKE/RPS/Wi-Fi/ingress would interrupt
+            // the game for a change that touches no packet path of theirs.
+            let outcome = self.update_bulk_scopes(desired);
+            return match outcome {
+                Ok(true) => NetGuardResponse::ok(true, false, "scopes_updated"),
+                Ok(false) => NetGuardResponse::err(EIO, true, true, "scope_update_failed"),
+                Err(cause) => NetGuardResponse::err(cause, true, true, "scope_update_failed"),
+            };
+        }
         if let Some(state) = self.state.clone() {
             if state.desired.canonical_key() == desired.canonical_key() {
                 if !self.reconcile_live() {
@@ -2820,12 +2980,8 @@ impl NetHelper {
                 }
                 if let Some(current) = &mut self.state {
                     current.last_seen = Instant::now();
-                    if current.degraded {
-                        let snapshot = current.clone();
-                        if write_journal(&snapshot, "applied") {
-                            current.degraded = false;
-                        }
-                    }
+                    // reconcile_live already repaired the journal when it
+                    // recovered a degraded state.
                     return NetGuardResponse::ok(true, current.degraded, "heartbeat");
                 }
             }
@@ -3019,7 +3175,7 @@ fn handle_client(client: OwnedFd, helper: &mut NetHelper) {
 }
 
 fn run() -> io::Result<()> {
-    let listen_fd = seqpacket_listen(NET_HELPER_SOCKET_PATH)?;
+    let listen_fd = seqpacket_listen(NET_HELPER_SOCKET_PATH, 0o660)?;
     let signal_fd = SignalFd::new(&[SIGTERM, SIGINT])?;
     let epoll = Epoll::new()?;
     epoll.add(listen_fd.as_raw_fd(), EPOLLIN, TOKEN_LISTEN)?;

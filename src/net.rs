@@ -70,7 +70,10 @@ impl NetInfo {
         if self.rx_dropped > 0 || self.tx_dropped > 0 {
             out.push("interface_drops");
         }
-        if self.rx_queues == 1 && self.rps_cpus.chars().all(|c| c == '0' || c == ',') {
+        if self.rx_queues == 1
+            && !self.rps_cpus.is_empty()
+            && self.rps_cpus.chars().all(|c| c == '0' || c == ',')
+        {
             out.push("single_rx_queue_without_rps");
         }
         if self.dns_servers.is_empty() {
@@ -142,6 +145,11 @@ pub fn parse_default_route(text: &str) -> Option<(String, String, u32)> {
         if fields[1] != "00000000" {
             continue;
         }
+        // A host route also has destination 0.0.0.0; only a zero netmask
+        // makes it the default route.
+        if fields[7] != "00000000" {
+            continue;
+        }
         let flags = u32::from_str_radix(fields[3], 16).unwrap_or(0);
         if flags & 0x1 == 0 {
             continue;
@@ -202,6 +210,20 @@ pub fn parse_net_dev(text: &str, interface: &str) -> Option<NetDevCounters> {
 
 /// Merge the counters syszen needs from `/proc/net/snmp` and
 /// `/proc/net/netstat`. Unknown sections and malformed rows are ignored.
+// Kernel SNMP counters are unsigned 64-bit, but a small number of columns
+// (for example MaxConn) are signed and may legitimately be -1. Parse as u64
+// first so values above i64::MAX survive, then fall back to a signed parse
+// and clamp negatives to zero.
+fn parse_snmp_counter(value: &str) -> Option<u64> {
+    if let Ok(n) = value.parse::<u64>() {
+        return Some(n);
+    }
+    value
+        .parse::<i64>()
+        .ok()
+        .map(|n| u64::try_from(n).unwrap_or(0))
+}
+
 pub fn parse_protocol_counters(text: &str, info: &mut NetInfo) {
     let mut pending: Option<(String, Vec<String>)> = None;
     for line in text.lines() {
@@ -216,14 +238,13 @@ pub fn parse_protocol_counters(text: &str, info: &mut NetInfo) {
         if values.is_empty() {
             continue;
         }
-        if values.iter().all(|v| v.parse::<i64>().is_ok()) {
+        if values.iter().all(|v| parse_snmp_counter(v).is_some()) {
             if let Some((header_section, keys)) = pending.take() {
                 if header_section == section {
                     for (key, value) in keys.iter().zip(values.iter()) {
-                        let Ok(n) = value.parse::<i64>() else {
+                        let Some(n) = parse_snmp_counter(value) else {
                             continue;
                         };
-                        let n = u64::try_from(n).unwrap_or(0);
                         match (section, key.as_str()) {
                             ("Tcp", "OutSegs") => info.tcp_out_segs = n,
                             ("Tcp", "RetransSegs") => info.tcp_retrans_segs = n,
@@ -597,6 +618,28 @@ impl NetGuardDesired {
             down_mbps,
             scopes.join(",")
         )
+    }
+
+    /// True when two desired states differ only in the bulk scope list.
+    ///
+    /// The helper can then rewrite the nft table alone instead of tearing
+    /// down and rebuilding CAKE, RPS, Wi-Fi and ingress for a scope change.
+    pub fn same_except_scopes(&self, other: &Self) -> bool {
+        let mut left = self.scopes.clone();
+        left.sort();
+        left.dedup();
+        let mut right = other.scopes.clone();
+        right.sort();
+        right.dedup();
+        self.interface == other.interface
+            && self.ifindex == other.ifindex
+            && self.priority == other.priority
+            && self.wifi_latency == other.wifi_latency
+            && self.rps_mask == other.rps_mask
+            && self.bufferbloat_guard == other.bufferbloat_guard
+            && self.up_mbps == other.up_mbps
+            && self.down_mbps == other.down_mbps
+            && left != right
     }
 
     /// Short stable identifier of the canonical desired state.
@@ -1045,6 +1088,15 @@ mod tests {
         assert_eq!(info.tcp_retrans_segs, 5);
         assert_eq!(info.tcp_timeouts, 7);
         assert_eq!(info.udp_rcvbuf_errors, 1);
+
+        // Counters above i64::MAX must survive, and a signed -1 column
+        // (MaxConn) must not reject the whole line.
+        parse_protocol_counters(
+            "Tcp: MaxConn OutSegs RetransSegs\nTcp: -1 18446744073709551615 2\n",
+            &mut info,
+        );
+        assert_eq!(info.tcp_out_segs, u64::MAX);
+        assert_eq!(info.tcp_retrans_segs, 2);
     }
 
     #[test]

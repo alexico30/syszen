@@ -496,49 +496,79 @@ fn collect_zram_into(scratch: &mut String, z: &mut ZramInfo) {
     z.failed_writes = 0;
     z.comp_algorithm.clear();
     z.recomp_algorithm.clear();
-    let base = Path::new("/sys/block/zram0");
-    if !base.exists() {
+    // Machines may expose more than one zram device, so every device is
+    // discovered instead of assuming zram0; statistics are summed.
+    let mut devices: Vec<PathBuf> = match fs::read_dir(Path::new("/sys/block")) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("zram"))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if devices.is_empty() {
         return;
     }
+    devices.sort();
     z.present = true;
-    if let Some(mm) = read_str_into("/sys/block/zram0/mm_stat", scratch) {
+    for device in &devices {
+        collect_one_zram_into(device, scratch, z);
+    }
+}
+
+fn collect_one_zram_into(device: &Path, scratch: &mut String, z: &mut ZramInfo) {
+    let mm_path = device.join("mm_stat");
+    if let Some(mm) = read_str_into(&mm_path, scratch) {
         let mut it = mm.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
         if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
-            z.orig_data_size = a;
-            z.compr_data_size = b;
-            z.mem_used_total = c;
+            z.orig_data_size = z.orig_data_size.saturating_add(a);
+            z.compr_data_size = z.compr_data_size.saturating_add(b);
+            z.mem_used_total = z.mem_used_total.saturating_add(c);
         }
         let _d = it.next();
         if let Some(v) = it.next() {
-            z.mem_used_max = v;
+            z.mem_used_max = z.mem_used_max.saturating_add(v);
         }
         if let Some(v) = it.next() {
-            z.same_pages = v;
+            z.same_pages = z.same_pages.saturating_add(v);
         }
         if let Some(v) = it.next() {
-            z.pages_compacted = v;
+            z.pages_compacted = z.pages_compacted.saturating_add(v);
         }
         if let Some(v) = it.next() {
-            z.huge_pages = v;
+            z.huge_pages = z.huge_pages.saturating_add(v);
         }
         if let Some(v) = it.next() {
-            z.huge_pages_since = v;
+            z.huge_pages_since = z.huge_pages_since.saturating_add(v);
         }
     }
-    if let Some(io_s) = read_str_into("/sys/block/zram0/io_stat", scratch) {
+    let io_path = device.join("io_stat");
+    if let Some(io_s) = read_str_into(&io_path, scratch) {
         let mut it = io_s
             .split_whitespace()
             .filter_map(|t| t.parse::<u64>().ok());
         if let (Some(a), Some(b)) = (it.next(), it.next()) {
-            z.failed_reads = a;
-            z.failed_writes = b;
+            z.failed_reads = z.failed_reads.saturating_add(a);
+            z.failed_writes = z.failed_writes.saturating_add(b);
         }
     }
-    if let Some(alg) = read_str_into("/sys/block/zram0/comp_algorithm", scratch) {
-        parse_bracketed_into(alg, &mut z.comp_algorithm);
+    // Algorithms are per device; keep the first reported one so the UI has a
+    // stable value instead of concatenating several compressor lists.
+    let alg_path = device.join("comp_algorithm");
+    if z.comp_algorithm.is_empty() {
+        if let Some(alg) = read_str_into(&alg_path, scratch) {
+            parse_bracketed_into(alg, &mut z.comp_algorithm);
+        }
     }
-    if let Some(ralg) = read_str_into("/sys/block/zram0/recomp_algorithm", scratch) {
-        parse_bracketed_into(ralg, &mut z.recomp_algorithm);
+    let ralg_path = device.join("recomp_algorithm");
+    if z.recomp_algorithm.is_empty() {
+        if let Some(ralg) = read_str_into(&ralg_path, scratch) {
+            parse_bracketed_into(ralg, &mut z.recomp_algorithm);
+        }
     }
 }
 

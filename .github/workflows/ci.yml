@@ -124,9 +124,6 @@ jobs:
       - name: Build documentation
         shell: bash
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
-            export RUSTFLAGS="-C target-cpu=x86-64"
-          fi
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked

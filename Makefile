@@ -78,13 +78,13 @@ uninstall-user:
 	@echo "Removed user service & binary (user config/state preserved)."
 
 uninstall-system:
-	@if [ -z "$(DESTDIR)" ]; then systemctl stop syszen-net-helper.socket syszen-net-helper.service 2>/dev/null || true; if systemctl is-active --quiet syszen-net-helper.service 2>/dev/null || [ -e /var/lib/syszen/net-state ]; then echo "syszen-net-helper rollback is incomplete; uninstall aborted and journal/units preserved" >&2; exit 1; fi; systemctl disable syszen-net-helper.socket syszen-net-helper.service 2>/dev/null || true; fi
+	@if [ -z "$(DESTDIR)" ]; then systemctl stop syszen-net-helper.socket syszen-net-helper.service 2>/dev/null || true; if systemctl is-active --quiet syszen-net-helper.service 2>/dev/null || [ -e /var/lib/syszen/net-state ]; then echo "syszen-net-helper rollback is incomplete; uninstall aborted and journal/units preserved" >&2; exit 1; fi; systemctl stop syszen-helper.socket syszen-helper.service 2>/dev/null || true; if [ -e /var/lib/syszen/hw-state ]; then echo "syszen-helper hardware state remains after stop; uninstall aborted and state preserved" >&2; exit 1; fi; systemctl disable syszen-net-helper.socket syszen-net-helper.service syszen-helper.socket syszen-helper.service 2>/dev/null || true; fi
 	rm -f $(DESTDIR)$(BINDIR)/syszen
 	rm -f $(DESTDIR)$(BINDIR)/syszen-helper
 	rm -f $(DESTDIR)$(BINDIR)/syszen-net-helper
 	rm -f $(DESTDIR)/var/lib/syszen/hw-state $(DESTDIR)/var/lib/syszen/hw-state.tmp
 	rm -f $(DESTDIR)/var/lib/syszen/net-state $(DESTDIR)/var/lib/syszen/net-state.tmp
-	-rmdir $(DESTDIR)/var/lib/syszen 2>/dev/null
+	@rmdir $(DESTDIR)/var/lib/syszen 2>/dev/null || true
 	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket
 	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service
 	rm -f $(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.socket
