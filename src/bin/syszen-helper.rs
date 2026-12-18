@@ -1404,9 +1404,10 @@ mod linux_impl {
     }
 
     fn parse_mm_stat(text: &str) -> Option<(u64, u64)> {
-        let fields: Vec<&str> = text.split_whitespace().collect();
-        let compr_data_size = fields.get(1)?.parse::<u64>().ok()?;
-        let mem_used_total = fields.get(2)?.parse::<u64>().ok()?;
+        let mut fields = text.split_whitespace();
+        let _ = fields.next()?;
+        let compr_data_size = fields.next()?.parse::<u64>().ok()?;
+        let mem_used_total = fields.next()?.parse::<u64>().ok()?;
         Some((compr_data_size, mem_used_total))
     }
 
