@@ -27,6 +27,13 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build documentation
+        shell: bash
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
+            export RUSTFLAGS="-C target-cpu=x86-64"
+          fi
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
       - name: Run tests (portable CPU target on my-pc overlay)
         run: |
           if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
@@ -39,6 +46,23 @@ jobs:
             export RUSTFLAGS="-C target-cpu=x86-64"
           fi
           cargo build --release --locked
+
+      - name: Smoke-test system install layout
+        shell: bash
+        run: |
+          root="$PWD/dist/root"
+          make install-system DESTDIR="$root" PREFIX=/usr BINDIR=/usr/bin
+          test -x "$root/usr/bin/syszen"
+          test -x "$root/usr/bin/syszen-helper"
+          test -f "$root/usr/lib/systemd/system/syszen-helper.socket"
+          grep -qx 'ExecStart=/usr/bin/syszen-helper' "$root/usr/lib/systemd/system/syszen-helper.service"
+          grep -qx 'ExecStart=/usr/bin/syszen daemon --foreground' "$root/usr/lib/systemd/user/syszen.service"
+          test -f "$root/etc/syszen.conf.example"
+          make uninstall-system DESTDIR="$root" PREFIX=/usr BINDIR=/usr/bin
+          test ! -e "$root/usr/bin/syszen"
+          test ! -e "$root/usr/bin/syszen-helper"
+          test ! -e "$root/usr/lib/systemd/system/syszen-helper.service"
+          test ! -e "$root/usr/lib/systemd/user/syszen.service"
 
       - name: Syntax-check shell scripts
         shell: bash
@@ -74,6 +98,13 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build documentation
+        shell: bash
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
+            export RUSTFLAGS="-C target-cpu=x86-64"
+          fi
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
 

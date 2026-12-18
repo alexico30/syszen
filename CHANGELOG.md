@@ -8,6 +8,8 @@ Patch-релиз поверх v1.2.0: исправления безопасно�
 
 - **Hot-path performance**: `SystemMetrics`, procfs scratch-буферы, Windows metrics/process/visible buffers и snapshot переиспользуются между tick; убраны повторный `EnumWindows`, клоны `active_roles`/eligible cgroup, лишние Vec/join и клонирование `applied` при reconcile io.latency/io.max, а helper больше не собирает вектор полей на каждую строку maps. Дозы, guardrails, journal intent, foreign ownership, rollback и restore-семантика не изменены.
 
+- **Release verification**: CI проверяет документацию с запретом предупреждений, синтаксис shell/PowerShell-скриптов, layout Linux/Windows архивов и системной установки, а release workflow до публикации сверяет overlay веток, версию внутри бинарников, состав ровно трёх архивов и `SHA256SUMS.txt`. Право записи в репозиторий оставлено только publish job; остальные job работают с `contents: read` и не сохраняют checkout credentials. Дозы, guardrails и пользовательское поведение не изменены.
+
 ### Исправлено
 
 - **Freeze/IO mechanism calibration**: `io.weight` теперь записывается только при включённом iocost, который его исполняет; BFQ больше не считается механизмом `io.weight`, потому что использует `io.bfq.weight`. Без iocost syszen не записывает неэффективную дозу и не регистрирует stutter-эксперимент, ранее установленный overlay снимается с восстановлением исходного значения, а действующие механизмы `io.latency` и `io.max` продолжают применяться. Freeze и thaw считаются завершёнными только по подтверждению `cgroup.events` самого scope и его предков, а не по успешной записи `cgroup.freeze`; задержанное подтверждение ядра отслеживается на существующем tick без нового polling. Дозы `aggressive` не изменены, новых зависимостей и настроек не добавлено.
