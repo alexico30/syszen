@@ -2578,6 +2578,8 @@ impl NetHelper {
         // The peer must run inside its own user slice; this rules out
         // processes that merely switched to the uid (e.g. a root service
         // using User=), so a socket-group member cannot borrow rights.
+        // /proc/<pid>/cgroup prints an absolute path with a leading
+        // slash, and the unified entry may carry no hierarchy prefix.
         let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", cred.pid))
             .map_err(|_| "peer_cgroup_unreadable")?;
         let user_slice = format!("user.slice/user-{}.slice/", cred.uid);
@@ -2585,6 +2587,7 @@ impl NetHelper {
             .lines()
             .find_map(|line| line.strip_prefix("0::"))
             .map(str::trim)
+            .map(|path| path.trim_start_matches('/'))
             .ok_or("peer_cgroup_unreadable")?;
         if !peer_path.starts_with(&user_slice) {
             return Err("peer_outside_user_slice");
@@ -2934,9 +2937,6 @@ fn send_response(client: &OwnedFd, helper: &NetHelper, response: &NetGuardRespon
 }
 
 fn handle_client(client: OwnedFd, helper: &mut NetHelper) {
-    // Authorize before looking at the payload: an unauthenticated peer must
-    // not be able to distinguish valid from invalid requests, and must not
-    // reach any helper state.
     let cred = match peer_cred(client.as_raw_fd()) {
         Ok(cred) => cred,
         Err(error) => {
@@ -2953,14 +2953,11 @@ fn handle_client(client: OwnedFd, helper: &mut NetHelper) {
             return;
         }
     };
-    if let Err(reason) = helper.authorize_peer(&cred) {
-        send_response(
-            &client,
-            helper,
-            &NetGuardResponse::err(EPERM, helper.applied(), helper.degraded(), reason),
-        );
-        return;
-    }
+    // Drain the request packet before authorization and before every
+    // early return: closing a seqpacket socket with an unread peer
+    // packet raises ECONNRESET on the client and would swallow the
+    // authorization reply. The payload is not interpreted here, so an
+    // unauthenticated peer still learns nothing beyond this reply.
     let mut buffer = vec![0u8; NET_MAX_REQUEST_BYTES];
     let (received, attached_fd) = match seqpacket_recv_fd(client.as_raw_fd(), &mut buffer) {
         Ok(result) => result,
@@ -2978,6 +2975,14 @@ fn handle_client(client: OwnedFd, helper: &mut NetHelper) {
             return;
         }
     };
+    if let Err(reason) = helper.authorize_peer(&cred) {
+        send_response(
+            &client,
+            helper,
+            &NetGuardResponse::err(EPERM, helper.applied(), helper.degraded(), reason),
+        );
+        return;
+    }
     if received == 0 {
         return;
     }
@@ -3503,6 +3508,25 @@ mod tests {
             }),
             Err("peer_uid_mismatch")
         );
+        // The live peer of this very test process must pass every
+        // user-slice and session check, and /proc/<pid>/cgroup prints a
+        // leading slash that must not fail the prefix match.
+        let own_cred = UCred {
+            pid: own,
+            uid,
+            gid: uid,
+        };
+        if std::fs::read_to_string(format!("/proc/{own}/cgroup"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("0::"))
+                    .map(str::to_string)
+            })
+            .is_some_and(|path| path.contains("user.slice"))
+        {
+            assert_eq!(helper.authorize_peer(&own_cred), Ok(()));
+        }
     }
 
     #[test]
