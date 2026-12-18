@@ -7,6 +7,9 @@ aggressiveness = aggressive
 # Polling intervals (milliseconds)
 active_poll_ms = 1000
 idle_poll_ms = 15000
+# Network Guard Apply/Restore drive up to five external commands with a 2 s
+# deadline each, so the effective floor for those calls is 8000 ms; this
+# value still sets the timeout for cheap helper calls such as ping.
 helper_timeout_ms = 1500
 
 madv_batch_mb = 128

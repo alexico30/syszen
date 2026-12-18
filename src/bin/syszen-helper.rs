@@ -52,11 +52,14 @@ const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 const MAX_JOURNAL_LINES: usize = 96;
 const MAX_WRITTEN_VALUES: usize = 8;
-const ZRAM_MM_STAT: &str = "/sys/block/zram0/mm_stat";
-const ZRAM_COMPACT: &str = "/sys/block/zram0/compact";
-const ZRAM_IDLE: &str = "/sys/block/zram0/idle";
-const ZRAM_RECOMPRESS: &str = "/sys/block/zram0/recompress";
-const ZRAM_RECOMP_ALGORITHM: &str = "/sys/block/zram0/recomp_algorithm";
+const ZRAM_BLOCK_DIR: &str = "/sys/block";
+const ZRAM_MM_STAT_FILE: &str = "mm_stat";
+const ZRAM_COMPACT_FILE: &str = "compact";
+const ZRAM_IDLE_FILE: &str = "idle";
+const ZRAM_RECOMPRESS_FILE: &str = "recompress";
+const ZRAM_RECOMP_ALGORITHM_FILE: &str = "recomp_algorithm";
+
+const ENOENT_ZRAM: i32 = 2;
 
 fn errno(error: &io::Error) -> i32 {
     error.raw_os_error().unwrap_or(EIO)
@@ -1403,14 +1406,46 @@ fn parse_mm_stat(text: &str) -> Option<(u64, u64)> {
     Some((compr_data_size, mem_used_total))
 }
 
-fn read_mm_stat() -> io::Result<(u64, u64)> {
-    let text = fs::read_to_string(ZRAM_MM_STAT)?;
+// Machines may expose more than one zram device (zram0, zram1, ...), so the
+// device is discovered at runtime instead of assuming zram0. Compaction and
+// recompression act on the device that currently holds the most compressed
+// memory, because that is where reclaiming bytes actually helps.
+fn zram_device_paths(device: &str) -> PathBuf {
+    Path::new(ZRAM_BLOCK_DIR).join(device)
+}
+
+fn list_zram_devices() -> Vec<String> {
+    let mut devices: Vec<String> = match fs::read_dir(ZRAM_BLOCK_DIR) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with("zram"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    devices.sort();
+    devices
+}
+
+fn read_mm_stat_of(device: &str) -> io::Result<(u64, u64)> {
+    let text = fs::read_to_string(zram_device_paths(device).join(ZRAM_MM_STAT_FILE))?;
     parse_mm_stat(&text).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+fn busiest_zram() -> Option<String> {
+    list_zram_devices()
+        .into_iter()
+        .filter_map(|device| read_mm_stat_of(&device).ok().map(|stat| (device, stat.1)))
+        .max_by_key(|(_, mem_used_total)| *mem_used_total)
+        .map(|(device, _)| device)
 }
 
 fn handle_zram_compact(req: &HelperRequest) -> HelperResponse {
     // Caller authorization is checked in handle_request.
-    let (compr_data_size, mem_used_total) = match read_mm_stat() {
+    let Some(device) = busiest_zram() else {
+        return HelperResponse::err(req.cmd, ENOENT_ZRAM);
+    };
+    let (compr_data_size, mem_used_total) = match read_mm_stat_of(&device) {
         Ok(values) => values,
         Err(error) => return HelperResponse::err(req.cmd, errno(&error)),
     };
@@ -1421,10 +1456,11 @@ fn handle_zram_compact(req: &HelperRequest) -> HelperResponse {
         return response;
     }
 
-    if let Err(error) = write_value(Path::new(ZRAM_COMPACT), "1") {
+    let compact_path = zram_device_paths(&device).join(ZRAM_COMPACT_FILE);
+    if let Err(error) = write_value(&compact_path, "1") {
         return HelperResponse::err(req.cmd, errno(&error));
     }
-    let (_compr_after, mem_after) = match read_mm_stat() {
+    let (_compr_after, mem_after) = match read_mm_stat_of(&device) {
         Ok(values) => values,
         Err(error) => return HelperResponse::err(req.cmd, errno(&error)),
     };
@@ -1451,21 +1487,31 @@ fn has_active_recomp_algorithm(text: &str) -> bool {
 }
 
 fn handle_zram_recompress(req: &HelperRequest) -> HelperResponse {
-    let algorithm = match fs::read_to_string(ZRAM_RECOMP_ALGORITHM) {
+    let Some(device) = busiest_zram() else {
+        return HelperResponse::err(req.cmd, ENOENT_ZRAM);
+    };
+    let paths = zram_device_paths(&device);
+    let algorithm = match fs::read_to_string(paths.join(ZRAM_RECOMP_ALGORITHM_FILE)) {
         Ok(text) => text,
         Err(error) => return HelperResponse::err(req.cmd, errno(&error)),
     };
     if !has_active_recomp_algorithm(&algorithm) {
         return HelperResponse::err(req.cmd, EOPNOTSUPP);
     }
-    let before = read_mm_stat().ok().map(|(_, mem)| mem).unwrap_or(0);
-    if let Err(error) = write_value(Path::new(ZRAM_IDLE), "all") {
+    let before = read_mm_stat_of(&device)
+        .ok()
+        .map(|(_, mem)| mem)
+        .unwrap_or(0);
+    if let Err(error) = write_value(&paths.join(ZRAM_IDLE_FILE), "all") {
         return HelperResponse::err(req.cmd, errno(&error));
     }
-    if let Err(error) = write_value(Path::new(ZRAM_RECOMPRESS), "type=idle") {
+    if let Err(error) = write_value(&paths.join(ZRAM_RECOMPRESS_FILE), "type=idle") {
         return HelperResponse::err(req.cmd, errno(&error));
     }
-    let after = read_mm_stat().ok().map(|(_, mem)| mem).unwrap_or(before);
+    let after = read_mm_stat_of(&device)
+        .ok()
+        .map(|(_, mem)| mem)
+        .unwrap_or(before);
     let mut response = HelperResponse::ok(HelperCmd::ZramRecompress);
     response.bytes = before.saturating_sub(after);
     response.value = 1;
@@ -1728,7 +1774,7 @@ fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard, limiter: &mut Helper
 }
 
 fn run() -> io::Result<()> {
-    let listen_fd = seqpacket_listen(HELPER_SOCKET_PATH)?;
+    let listen_fd = seqpacket_listen(HELPER_SOCKET_PATH, 0o666)?;
     let signal_fd = SignalFd::new(&[SIGTERM, SIGINT])?;
     let epoll = Epoll::new()?;
     epoll.add(listen_fd.as_raw_fd(), EPOLLIN, TOKEN_LISTEN)?;
@@ -1746,7 +1792,13 @@ fn run() -> io::Result<()> {
                 guard.check_heartbeat_timeout();
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // The epoll loop is the only place that restores on the way
+                // out; returning without it would leave the hardware boost
+                // applied with nobody to roll it back.
+                guard.restore();
+                return Err(error);
+            }
         };
 
         guard.check_heartbeat_timeout();

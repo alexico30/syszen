@@ -66,12 +66,7 @@ pub fn generate_token_hex() -> String {
 fn fill_os_random(buf: &mut [u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
-        extern "C" {
-            fn syscall(num: i64, ...) -> i64;
-        }
-        // SYS_getrandom = 318 on x86_64
-        let n = unsafe { syscall(318, buf.as_mut_ptr(), buf.len(), 0u32) };
-        if n == buf.len() as i64 {
+        if crate::sys::getrandom_fill(buf).is_ok() {
             return true;
         }
         if let Ok(mut f) = fs::File::open("/dev/urandom") {
@@ -186,8 +181,11 @@ pub fn validate_http_request(
             .ok_or(ParseErr::BadRequest("malformed header"))?;
         let kl = k.trim().to_ascii_lowercase();
         let val = v.trim().to_string();
-        if kl == "host" && headers.contains_key("host") {
-            return Err(ParseErr::BadRequest("duplicate Host header"));
+        // Every header the request checks for must be single-valued:
+        // silently overwriting a duplicate would let a later line decide
+        // the value that validation then reads.
+        if headers.contains_key(&kl) {
+            return Err(ParseErr::BadRequest("duplicate header"));
         }
         if kl == "content-length" && val != "0" {
             return Err(ParseErr::BadRequest("body not permitted on GET"));
@@ -530,8 +528,16 @@ pub fn serve_cockpit(port: u16) -> i32 {
         let sse = Arc::clone(&active_sse);
         workers.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
+            // The decrement must happen even when handle_conn panics,
+            // otherwise the slot leaks and the server slowly starves.
+            struct WorkerSlot(Arc<AtomicUsize>);
+            impl Drop for WorkerSlot {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _slot = WorkerSlot(workers);
             handle_conn(stream, actual_port, &tok, &sse);
-            workers.fetch_sub(1, Ordering::Relaxed);
         });
     }
     0
@@ -579,7 +585,16 @@ mod tests {
                 7878,
                 tok
             ),
-            Err(ParseErr::BadRequest("duplicate Host header"))
+            Err(ParseErr::BadRequest("duplicate header"))
+        );
+        // Duplicate security header rejected too
+        assert_eq!(
+            validate_http_request(
+                "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nOrigin: http://localhost:7878\r\n\r\n",
+                7878,
+                tok
+            ),
+            Err(ParseErr::BadRequest("duplicate header"))
         );
         // Absolute URI rejected
         assert_eq!(
