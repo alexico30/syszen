@@ -9,7 +9,8 @@ make build
 make install-user
 
 # One graphical polkit authorization for the whole privileged section:
-# system install, config preservation/update and helper restart.
+# system install, persistent MemoryLow drop-ins, runtime MemoryLow budget,
+# config preservation/update and helper restart.
 pkexec sh -c '
 set -eu
 root=$1
@@ -29,6 +30,28 @@ else
   echo "Preserving existing /etc/syszen.conf (new example: /etc/syszen.conf.example)"
   echo "Run SYSZEN_UPDATE_CONFIG=1 make deploy-my-pc to replace it with a timestamped backup"
 fi
+# Persistent drop-ins cover reboot; set-property applies the same shared
+# budget to the already running hierarchy without restarting the session.
+# Ancestor values do not add up: memory_recursiveprot distributes the
+# 12 GiB ceiling to leaf Game/Protected memory.low values.
+systemctl set-property --runtime user.slice MemoryLow=12G
+systemctl set-property --runtime user-1000.slice MemoryLow=12G
+systemctl set-property --runtime user@1000.service MemoryLow=12G
+for unit in user.slice user-1000.slice user@1000.service; do
+  value=$(systemctl show "$unit" --property=MemoryLow --value)
+  if [ "$value" != "12884901888" ]; then
+    echo "MemoryLow readback failed for $unit: $value" >&2
+    exit 1
+  fi
+done
+for path in /sys/fs/cgroup/user.slice/memory.low /sys/fs/cgroup/user.slice/user-1000.slice/memory.low /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/memory.low; do
+  value=$(cat "$path")
+  if [ "$value" != "12884901888" ]; then
+    echo "memory.low readback failed for $path: $value" >&2
+    exit 1
+  fi
+done
+echo "MemoryLow=12G persistent drop-ins installed; system runtime budget verified"
 # Stop the socket-activated service before restarting its socket. Restarting
 # both units in one command can fail with "Socket service already active".
 systemctl stop syszen-helper.service
@@ -38,6 +61,19 @@ systemctl is-active --quiet syszen-helper.socket
 systemctl is-active --quiet syszen-helper.service
 ' sh "$PWD" "${SYSZEN_UPDATE_CONFIG:-0}"
 
+systemctl --user daemon-reload
+systemctl --user set-property --runtime app.slice MemoryLow=12G
+value=$(systemctl --user show app.slice --property=MemoryLow --value)
+if [ "$value" != "12884901888" ]; then
+  echo "MemoryLow readback failed for app.slice: $value" >&2
+  exit 1
+fi
+value=$(cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/memory.low)
+if [ "$value" != "12884901888" ]; then
+  echo "memory.low readback failed for app.slice: $value" >&2
+  exit 1
+fi
+echo "MemoryLow=12G app.slice runtime budget verified"
 systemctl --user restart syszen.service
 systemctl --user is-active --quiet syszen.service
 sleep 2
