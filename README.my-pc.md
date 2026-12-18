@@ -26,7 +26,7 @@ make install-applet   # опционально: апплет Cinnamon на па�
 - **`syszen export-html report.html`** — автономный offline Flight Recorder HTML без внешних зависимостей.
 - **`syszen bench`** — A/B/B/A бенчмарк задержек wakeup под фоновой нагрузкой.
 
-## Профиль v1.2.0 (`my-pc`)
+## Профиль v1.2.1 (`my-pc`)
 
 В `config/syszen.conf.example` по умолчанию активен `aggressiveness = aggressive` с автошкалой порогов памяти (`0 = auto`), а также включены `enable_thp_tuning` (THP defrag -> `defer+madvise` в играх с откатом), `enable_ready_room` (ограниченный прогрев shader-кэшей при старте игры) и `enable_janitor` (безопасная фоновая ревизия кэшей вне Gaming mode). Для точечной маркировки фоновых scope доступен `deferrable_whitelist`.
 
