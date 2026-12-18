@@ -174,10 +174,8 @@ impl Default for StateSnapshot {
 }
 
 pub fn state_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("syszen-state.json");
-        }
+    if let Some(dir) = crate::config::env_dir("XDG_RUNTIME_DIR") {
+        return dir.join("syszen-state.json");
     }
     let uid = current_uid();
     let run_dir = PathBuf::from(format!("/run/user/{uid}"));

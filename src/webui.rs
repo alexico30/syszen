@@ -29,19 +29,15 @@ pub fn telemetry_state_path() -> PathBuf {
 pub fn default_incidents_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            if !local.is_empty() {
-                return PathBuf::from(local).join("syszen").join("incidents.jsonl");
-            }
+        if let Some(local) = crate::config::env_dir("LOCALAPPDATA") {
+            return local.join("syszen").join("incidents.jsonl");
         }
     }
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("syszen").join("incidents.jsonl");
-        }
+    if let Some(dir) = crate::config::env_dir("XDG_STATE_HOME") {
+        return dir.join("syszen").join("incidents.jsonl");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".local/state/syszen/incidents.jsonl")
+    let home = crate::config::env_dir("HOME").unwrap_or_else(std::env::temp_dir);
+    home.join(".local/state/syszen/incidents.jsonl")
 }
 
 pub fn generate_token_hex() -> String {
