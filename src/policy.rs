@@ -169,7 +169,7 @@ struct Candidate {
     comm: String,
     cgroup: String,
     role: Role,
-    private_pss_kb: u64,
+    resident_pss_kb: u64,
     anon_pss_kb: u64,
     file_pss_kb: u64,
     idle_ms: u64,
@@ -193,7 +193,9 @@ fn attributed_anon_kb(proc_entry: &ProcEntry) -> u64 {
         // (SwapPss tracks non-resident swap), so never subtract SwapPss twice.
         proc_entry.pss_anon_kb
     } else {
-        proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb)
+        // Pss is resident memory; SwapPss is separate non-resident swap
+        // and must not be subtracted from it.
+        proc_entry.pss_kb
     }
 }
 
@@ -343,7 +345,7 @@ pub struct PolicyEngine {
     last_profile_save_ms: Option<u64>,
     last_psi_mem_full_us: Option<(u64, u64)>,
     psi_mem_full_stall_ms_s: u64,
-    prev_refault: Option<(u64, u64)>,
+    prev_refault: Option<(u64, u64, u64)>,
     refault_factor_permille: u64,
     refault_per_gib_x1000: u64,
     prev_swapfile_used_bytes: Option<u64>,
@@ -982,6 +984,7 @@ impl PolicyEngine {
 
         self.update_workload_phase(now_ms, metrics, &owned);
         self.update_io_governor(now_ms, metrics);
+        self.update_refault_halt(now_ms, metrics);
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
         self.apply_oom_scores(now_ms, &owned);
 
@@ -995,7 +998,7 @@ impl PolicyEngine {
             self.memory_pressure_tick(now_ms, metrics, avail_mb, &owned);
         }
 
-        self.update_refault_halt_and_predictive(now_ms, metrics, &owned);
+        self.update_predictive_psi(now_ms, metrics, &owned);
         self.update_topology_steering(now_ms, &owned);
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
@@ -1635,12 +1638,7 @@ impl PolicyEngine {
         }
     }
 
-    fn update_refault_halt_and_predictive(
-        &mut self,
-        now_ms: u64,
-        metrics: &SystemMetrics,
-        procs: &[ProcEntry],
-    ) {
+    fn update_refault_halt(&mut self, now_ms: u64, metrics: &SystemMetrics) {
         // 1. Track refault rate (pages/sec) for Refault Halt safety latch
         if let Some((p_ms, p_rf)) = self.refault_prev_rate {
             let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
@@ -1656,6 +1654,7 @@ impl PolicyEngine {
                             self.predictive_gain_x1000 = (self.predictive_gain_x1000 / 2).max(250);
                             self.stutter.bump_epoch(now_ms);
                             self.clear_all_stutter_clamps(now_ms);
+                            let _ = self.clear_dynamic_memory_high();
                         }
                         self.refault_halt_until_ms = now_ms.saturating_add(45_000);
                     }
@@ -1678,8 +1677,10 @@ impl PolicyEngine {
         } else {
             self.refault_prev_rate = Some((now_ms, metrics.vmstat.workingset_refault_anon));
         }
+    }
 
-        // 2. Predictive PSI PD controller
+    fn update_predictive_psi(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+        // Predictive PSI PD controller
         if let Some((p_ms, p_us)) = self.pred_prev_psi {
             let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
             if dt_s >= 0.4 {
@@ -2122,7 +2123,8 @@ impl PolicyEngine {
         }
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
         if new_mode == Mode::Gaming {
-            if avail_mb < eff.pregame_flush_avail_mb {
+            let urgent = avail_mb < eff.low_mem_pageout_mb / 2;
+            if avail_mb < eff.pregame_flush_avail_mb && (!self.refault_halt_active() || urgent) {
                 let batch = self.cfg.effective_madv_pregame_mb().saturating_mul(MIB);
                 self.run_pageout(procs, batch, 30_000);
                 self.last_level3_ms = Some(self.current_now_ms);
@@ -2861,7 +2863,7 @@ impl PolicyEngine {
                     comm: proc_entry.comm.clone(),
                     cgroup: proc_entry.cgroup.clone(),
                     role: self.role_for(proc_entry),
-                    private_pss_kb: proc_entry.pss_kb.saturating_sub(proc_entry.swap_pss_kb),
+                    resident_pss_kb: proc_entry.pss_kb,
                     anon_pss_kb: attributed_anon_kb(proc_entry),
                     file_pss_kb: proc_entry.pss_file_kb,
                     idle_ms,
@@ -2882,6 +2884,10 @@ impl PolicyEngine {
         let psi_full = metrics.psi_mem.full10 >= 1.0;
         let swap_growth = self.swapfile_growth_bytes(metrics) > 128 * MIB;
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
+        let urgent = avail_mb < eff.low_mem_pageout_mb / 2;
+        if self.refault_halt_active() && !urgent {
+            return;
+        }
 
         if avail_mb < eff.low_mem_pageout_mb || psi_full || swap_growth {
             if due(self.last_level3_ms, now_ms, LEVEL3_MS) {
@@ -2908,10 +2914,12 @@ impl PolicyEngine {
             .candidates(now_ms, procs)
             .into_iter()
             .filter(|c| {
-                c.role == Role::Background && c.idle_ms >= 120_000 && c.private_pss_kb >= 256 * 1024
+                c.role == Role::Background
+                    && c.idle_ms >= 120_000
+                    && c.resident_pss_kb >= 256 * 1024
             })
             .collect();
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.private_pss_kb));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.resident_pss_kb));
         let mut budget = self.cfg.effective_madv_max_mb().saturating_mul(MIB);
         let mut reclaimed: HashSet<String> = HashSet::new();
         for candidate in candidates {
@@ -2945,7 +2953,7 @@ impl PolicyEngine {
         let mut candidates: Vec<Candidate> = all
             .into_iter()
             .filter(|c| {
-                c.role == Role::Background && c.idle_ms >= 60_000 && c.private_pss_kb >= 128 * 1024
+                c.role == Role::Background && c.idle_ms >= 60_000 && c.resident_pss_kb >= 128 * 1024
             })
             .collect();
         candidates.sort_by_key(|a| std::cmp::Reverse(a.score()));
@@ -2983,6 +2991,9 @@ impl PolicyEngine {
         }
         let eff = self.cfg.effective_thresholds(self.last_total_mb);
         let urgent = self.last_avail_mb < eff.low_mem_pageout_mb / 2;
+        if self.refault_halt_active() && !urgent {
+            return;
+        }
         if self.refault_per_gib_x1000 > 80 && !urgent {
             return;
         }
@@ -3026,7 +3037,7 @@ impl PolicyEngine {
                     &candidate.cgroup
                 });
                 if !app_key.is_empty() {
-                    self.recent_trimmed_apps.push_back((now_ms, app_key));
+                    self.record_trimmed_app(now_ms, app_key);
                 }
             }
             budget = budget.saturating_sub(bytes);
@@ -3039,14 +3050,46 @@ impl PolicyEngine {
         }
         let now_ms = self.current_now_ms;
         self.unclamp_good_since_ms = None;
+        let background_scopes: HashSet<&str> = self
+            .active_roles
+            .iter()
+            .filter(|(_, role)| *role == Role::Background)
+            .map(|(cgroup, _)| cgroup.as_str())
+            .collect();
+        let retained: HashSet<String> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.role == Role::Background
+                    && background_scopes.contains(candidate.cgroup.as_str())
+                    && is_bloated_background(&candidate.comm)
+            })
+            .map(|candidate| candidate.cgroup.clone())
+            .collect();
+        let stale: Vec<String> = self
+            .clamped_cgroups
+            .iter()
+            .filter(|cgroup| !retained.contains(cgroup.as_str()))
+            .cloned()
+            .collect();
+        for cgroup in stale {
+            if self
+                .cgroup_mgr
+                .set_memory_high(&cgroup, ClampSource::DynamicMemory, None)
+                .is_ok()
+            {
+                self.clamped_cgroups.remove(&cgroup);
+                self.clamp_levels.remove(&cgroup);
+            }
+        }
         let mut by_cgroup: HashMap<String, u64> = HashMap::new();
         for candidate in candidates {
             if candidate.role == Role::Background
                 && !candidate.cgroup.is_empty()
+                && background_scopes.contains(candidate.cgroup.as_str())
                 && is_bloated_background(&candidate.comm)
             {
                 *by_cgroup.entry(candidate.cgroup.clone()).or_default() +=
-                    candidate.private_pss_kb.saturating_mul(1024);
+                    candidate.resident_pss_kb.saturating_mul(1024);
             }
         }
         for (cgroup, pss_bytes) in by_cgroup {
@@ -3078,8 +3121,33 @@ impl PolicyEngine {
         }
     }
 
+    fn clear_dynamic_memory_high(&mut self) -> bool {
+        if self.cfg.dry_run {
+            return self.clamped_cgroups.is_empty();
+        }
+        let clamped: Vec<String> = self.clamped_cgroups.iter().cloned().collect();
+        let mut all_cleared = true;
+        for cgroup in clamped {
+            if self
+                .cgroup_mgr
+                .set_memory_high(&cgroup, ClampSource::DynamicMemory, None)
+                .is_ok()
+            {
+                self.clamped_cgroups.remove(&cgroup);
+                self.clamp_levels.remove(&cgroup);
+            } else {
+                all_cleared = false;
+            }
+        }
+        all_cleared
+    }
+
     fn maybe_reset_memory_high(&mut self, now_ms: u64, metrics: &SystemMetrics, avail_mb: u64) {
         if self.clamped_cgroups.is_empty() {
+            self.unclamp_good_since_ms = None;
+            return;
+        }
+        if self.cfg.dry_run {
             self.unclamp_good_since_ms = None;
             return;
         }
@@ -3094,15 +3162,10 @@ impl PolicyEngine {
         if now_ms.saturating_sub(since) < 10_000 {
             return;
         }
-        let clamped: Vec<String> = self.clamped_cgroups.drain().collect();
-        self.clamp_levels.clear();
-        self.unclamp_good_since_ms = None;
-        if !self.cfg.dry_run {
-            for cgroup in clamped {
-                let _ = self
-                    .cgroup_mgr
-                    .set_memory_high(&cgroup, ClampSource::DynamicMemory, None);
-            }
+        if self.clear_dynamic_memory_high() {
+            self.unclamp_good_since_ms = None;
+        } else {
+            self.unclamp_good_since_ms = Some(now_ms);
         }
     }
 
@@ -3161,7 +3224,7 @@ impl PolicyEngine {
             if key.is_empty() {
                 continue;
             }
-            let pss = p.pss_kb.max(p.rss_kb).saturating_sub(p.swap_pss_kb);
+            let pss = if p.enriched { p.pss_kb } else { p.rss_kb };
             *by_key.entry(key).or_default() += pss;
         }
         for (k, pss_kb) in by_key {
@@ -3318,38 +3381,59 @@ impl PolicyEngine {
         }
     }
 
+    fn record_trimmed_app(&mut self, now_ms: u64, app: String) {
+        self.recent_trimmed_apps
+            .retain(|(ts, existing)| now_ms.saturating_sub(*ts) <= 90_000 && existing != &app);
+        self.recent_trimmed_apps.push_back((now_ms, app));
+        while self.recent_trimmed_apps.len() > 64 {
+            self.recent_trimmed_apps.pop_front();
+        }
+    }
+
     fn calibrate_refault(&mut self, now_ms: u64, metrics: &SystemMetrics) {
+        while let Some(&(ts, _)) = self.recent_trimmed_apps.front() {
+            if now_ms.saturating_sub(ts) > 90_000 {
+                self.recent_trimmed_apps.pop_front();
+            } else {
+                break;
+            }
+        }
         let current = (
+            now_ms,
             metrics.vmstat.workingset_refault_anon,
             metrics.vmstat.pgmajfault,
         );
         if let Some(previous) = self.prev_refault {
-            let refault_delta = current.0.saturating_sub(previous.0);
-            let majflt_delta = current.1.saturating_sub(previous.1);
-            let pressure = refault_delta.saturating_add(majflt_delta.saturating_mul(16));
-            if pressure > 10_000 {
-                self.refault_factor_permille =
-                    self.refault_factor_permille.saturating_sub(250).max(500);
-                // Attribute refault spike to any app paged out within last 90 seconds
-                while let Some(&(ts, _)) = self.recent_trimmed_apps.front() {
-                    if now_ms.saturating_sub(ts) > 90_000 {
-                        self.recent_trimmed_apps.pop_front();
-                    } else {
-                        break;
+            let dt_ms = now_ms.saturating_sub(previous.0);
+            if dt_ms >= 400 {
+                let refault_delta = current.1.saturating_sub(previous.1);
+                let majflt_delta = current.2.saturating_sub(previous.2);
+                let pressure_rate = refault_delta
+                    .saturating_add(majflt_delta.saturating_mul(16))
+                    .saturating_mul(1_000)
+                    / dt_ms;
+                if pressure_rate > 10_000 {
+                    self.refault_factor_permille =
+                        self.refault_factor_permille.saturating_sub(250).max(500);
+                    // Major faults alone do not prove that a paged-out app
+                    // refaulted; attribute hits only on material anon refault.
+                    if refault_delta.saturating_mul(1_000) / dt_ms > 100 {
+                        let mut seen: HashSet<String> = HashSet::new();
+                        for (_, app) in &self.recent_trimmed_apps {
+                            if seen.insert(app.clone()) {
+                                self.profiles.record_refault_hit(app);
+                            }
+                        }
                     }
+                } else if pressure_rate < 1_000 {
+                    self.refault_factor_permille =
+                        self.refault_factor_permille.saturating_add(100).min(1_500);
                 }
-                let mut seen: HashSet<String> = HashSet::new();
-                for (_, app) in &self.recent_trimmed_apps {
-                    if seen.insert(app.clone()) {
-                        self.profiles.record_refault_hit(app);
-                    }
-                }
-            } else if pressure < 1_000 {
-                self.refault_factor_permille =
-                    self.refault_factor_permille.saturating_add(100).min(1_500);
+                self.prev_refault = Some(current);
             }
+        } else {
+            self.prev_refault = Some(current);
         }
-        self.prev_refault = Some(current);
 
         // Update 5-minute sliding window telemetry
         let zram_mem_kb = metrics.zram.mem_used_total / 1024;
@@ -3823,7 +3907,10 @@ impl PolicyEngine {
         {
             let c5 = cur.1.saturating_sub(old.1);
             let p5 = cur.2.saturating_sub(old.2);
-            let refault_kb = cur.3.saturating_sub(old.3).saturating_mul(4) as i64;
+            let refault_kb = cur
+                .3
+                .saturating_sub(old.3)
+                .saturating_mul(page_size_bytes() / 1024) as i64;
             let dzram_kb = cur.4 as i64 - old.4 as i64;
             let net = (p5 / 1024) as i64 - refault_kb - dzram_kb.max(0);
             (c5, p5, net)
@@ -4703,9 +4790,9 @@ fn desired_oom_score_adj(candidate: &Candidate) -> Option<i32> {
     if candidate.role != Role::Background || candidate.idle_ms < 120_000 {
         return None;
     }
-    if is_browser(&candidate.comm) && candidate.private_pss_kb > 700 * 1024 {
+    if is_browser(&candidate.comm) && candidate.resident_pss_kb > 700 * 1024 {
         Some(600)
-    } else if is_electron_or_chat(&candidate.comm) && candidate.private_pss_kb > 400 * 1024 {
+    } else if is_electron_or_chat(&candidate.comm) && candidate.resident_pss_kb > 400 * 1024 {
         Some(400)
     } else {
         None
@@ -5414,12 +5501,109 @@ mod tests {
     #[test]
     fn refault_calibration_reduces_batch() {
         let mut engine = PolicyEngine::new(test_cfg());
-        engine.prev_refault = Some((0, 0));
+        engine.prev_refault = Some((0, 0, 0));
         let mut metrics = metrics(16_384);
         metrics.vmstat.workingset_refault_anon = 20_000;
         engine.calibrate_refault(1_000, &metrics);
         assert!(engine.refault_factor_permille < 1_000);
         assert!(engine.scaled_batch_bytes(128) < 128 * MIB);
+
+        let mut slow = PolicyEngine::new(test_cfg());
+        slow.prev_refault = Some((0, 0, 0));
+        slow.calibrate_refault(15_000, &metrics);
+        assert_eq!(slow.refault_factor_permille, 1_000);
+    }
+
+    #[test]
+    fn refault_halt_blocks_memory_actions_except_urgent_pageout() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.last_total_mb = 16_384;
+        engine.current_now_ms = 1_000;
+        engine.last_avail_mb = 3_072;
+        engine.refault_halt_until_ms = 100_000;
+        engine.memory_pressure_tick(1_000, &metrics(3_072), 3_072, &[]);
+        assert_eq!(engine.last_level2_ms, None);
+        assert_eq!(engine.last_level3_ms, None);
+
+        engine.current_now_ms = 2_000;
+        engine.last_avail_mb = 512;
+        engine.memory_pressure_tick(2_000, &metrics(512), 512, &[]);
+        assert_eq!(engine.last_level3_ms, Some(2_000));
+    }
+
+    #[test]
+    fn dynamic_memory_high_reconciles_role_change_and_clear_failure() {
+        let root =
+            std::env::temp_dir().join(format!("syszen-policy-dynamic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_io_scope(&root, "app.slice/bg.scope");
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+        assert!(engine
+            .cgroup_mgr
+            .set_memory_high(
+                "app.slice/bg.scope",
+                ClampSource::DynamicMemory,
+                Some(512 * MIB)
+            )
+            .is_ok());
+        engine
+            .clamped_cgroups
+            .insert("app.slice/bg.scope".to_string());
+        engine
+            .clamp_levels
+            .insert("app.slice/bg.scope".to_string(), (256 * MIB, 512 * MIB, 0));
+        engine.active_roles = vec![("app.slice/bg.scope".to_string(), Role::Protected)];
+        let candidates = vec![Candidate {
+            pid: 1,
+            starttime: 1,
+            comm: "helium".to_string(),
+            cgroup: "app.slice/bg.scope".to_string(),
+            role: Role::Protected,
+            resident_pss_kb: 800 * 1024,
+            anon_pss_kb: 800 * 1024,
+            file_pss_kb: 0,
+            idle_ms: 0,
+        }];
+        engine.apply_dynamic_memory_high(&candidates);
+        assert!(engine.clamped_cgroups.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("app.slice/bg.scope/memory.high"))
+                .unwrap()
+                .trim(),
+            "max"
+        );
+
+        engine
+            .clamped_cgroups
+            .insert("app.slice/missing.scope".to_string());
+        engine.clamp_levels.insert(
+            "app.slice/missing.scope".to_string(),
+            (256 * MIB, 512 * MIB, 0),
+        );
+        engine.last_total_mb = 16_384;
+        engine.unclamp_good_since_ms = Some(0);
+        engine.maybe_reset_memory_high(10_000, &metrics(16_384), 16_384);
+        assert!(engine.clamped_cgroups.contains("app.slice/missing.scope"));
+        assert_eq!(engine.unclamp_good_since_ms, Some(10_000));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recent_trimmed_apps_are_bounded_and_deduped() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.record_trimmed_app(0, "app".to_string());
+        engine.record_trimmed_app(1_000, "app".to_string());
+        assert_eq!(engine.recent_trimmed_apps.len(), 1);
+        assert_eq!(engine.recent_trimmed_apps.front().unwrap().0, 1_000);
+        for i in 0..100 {
+            engine.record_trimmed_app(2_000 + i, format!("app{i}"));
+        }
+        assert_eq!(engine.recent_trimmed_apps.len(), 64);
+        engine.record_trimmed_app(200_000, "fresh".to_string());
+        assert_eq!(engine.recent_trimmed_apps.len(), 1);
     }
 
     #[test]
@@ -5876,6 +6060,14 @@ mod tests {
         proc_entry.pss_shmem_kb = 50_000;
         proc_entry.swap_pss_kb = 20_000;
         assert_eq!(attributed_anon_kb(&proc_entry), 300_000);
+        let engine = PolicyEngine::new(test_cfg());
+        let candidates = engine.candidates(0, &[proc_entry.clone()]);
+        assert_eq!(candidates[0].resident_pss_kb, 900_000);
+        let mut unattributed = proc_entry.clone();
+        unattributed.pss_anon_kb = 0;
+        unattributed.pss_file_kb = 0;
+        unattributed.pss_shmem_kb = 0;
+        assert_eq!(attributed_anon_kb(&unattributed), 900_000);
         assert_eq!(
             madv_bytes(300_000, 128 * MIB, 512 * MIB, 16 * MIB),
             128 * MIB
