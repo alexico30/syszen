@@ -48,6 +48,8 @@ fn print_help() {
     println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
     println!("  why                 explain the latest freeze from the in-memory black box");
     println!("  bench               reproducible ABBA scheduler contention benchmark");
+    #[cfg(not(target_os = "windows"))]
+    println!("  net <action>        network status | bench (TCP connect ABBA contention)");
     println!("  report              anonymized Markdown system report for GitHub Issues");
     println!();
     println!("{}", paint(ui.color, "1;36", "Config & Maintenance"));
@@ -106,12 +108,14 @@ fn run() -> i32 {
                 return 0;
             }
             "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "why"
-            | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "clean"
-            | "daemon" | "help" => {
+            | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "net"
+            | "clean" | "daemon" | "help" => {
                 if command.is_some() {
                     if matches!(
                         command.as_deref(),
-                        Some("explain" | "config" | "completions" | "export-html" | "daemon")
+                        Some(
+                            "explain" | "config" | "completions" | "export-html" | "net" | "daemon"
+                        )
                     ) && extra_arg.is_none()
                     {
                         extra_arg = Some(arg);
@@ -126,7 +130,7 @@ fn run() -> i32 {
             other => {
                 if matches!(
                     command.as_deref(),
-                    Some("explain" | "config" | "completions" | "export-html" | "daemon")
+                    Some("explain" | "config" | "completions" | "export-html" | "net" | "daemon")
                 ) && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
@@ -162,6 +166,8 @@ fn run() -> i32 {
         "ui" => cli::cmd_ui(port),
         "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
         "bench" => cli::cmd_bench(json),
+        #[cfg(target_os = "linux")]
+        "net" => cli::cmd_net(&cfg, extra_arg.as_deref().unwrap_or("status"), json),
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
         "daemon" => {
             #[cfg(target_os = "windows")]

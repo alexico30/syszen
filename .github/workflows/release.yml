@@ -44,7 +44,7 @@ jobs:
         run: |
           stage="dist/syszen-${GITHUB_REF_NAME}"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}"
 
@@ -53,7 +53,7 @@ jobs:
         run: |
           archive="dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
           tar -tzf "$archive" > dist/linux-contents.txt
-          for required in syszen syszen-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket config/syszen.conf.example assets/cockpit.html; do
+          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html; do
             grep -qx "syszen-${GITHUB_REF_NAME}/$required" dist/linux-contents.txt
           done
           "dist/syszen-${GITHUB_REF_NAME}/syszen" --version | grep -F "syszen ${GITHUB_REF_NAME#v}"
@@ -94,7 +94,7 @@ jobs:
         run: |
           stage="dist/syszen-${GITHUB_REF_NAME}-my-pc"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging scripts "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}-my-pc"
 
@@ -109,7 +109,7 @@ jobs:
           done
           archive="dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz"
           tar -tzf "$archive" > dist/my-pc-contents.txt
-          for required in syszen syszen-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile systemd/syszen.service config/syszen.conf.example assets/cockpit.html packaging/arch/PKGBUILD scripts/deploy-my-pc.sh packaging/my-pc/systemd/system/user.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user-1000.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user@1000.service.d/60-syszen-memory-low.conf packaging/my-pc/systemd/user/app.slice.d/60-syszen-memory-low.conf; do
+          for required in syszen syszen-helper syszen-net-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html packaging/arch/PKGBUILD scripts/deploy-my-pc.sh packaging/my-pc/systemd/system/user.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user-1000.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user@1000.service.d/60-syszen-memory-low.conf packaging/my-pc/systemd/user/app.slice.d/60-syszen-memory-low.conf; do
             grep -qx "syszen-${GITHUB_REF_NAME}-my-pc/$required" dist/my-pc-contents.txt
           done
       - uses: actions/upload-artifact@v4

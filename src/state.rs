@@ -104,6 +104,23 @@ pub struct LastActionSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetSnapshot {
+    pub enabled: bool,
+    pub connected: bool,
+    pub applied: bool,
+    pub degraded: bool,
+    pub interface: String,
+    pub priority: bool,
+    pub wifi_latency: bool,
+    pub rps_mask: String,
+    pub bufferbloat_guard: bool,
+    pub scopes: usize,
+    pub calls_ok: u64,
+    pub calls_err: u64,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshot {
     pub v: u32,
     pub seq: u64,
@@ -126,6 +143,7 @@ pub struct StateSnapshot {
     pub advised: AdvisedSnapshot,
     pub helper: HelperSnapshot,
     pub thermal: ThermalSnapshot,
+    pub net: NetSnapshot,
     pub learned_profiles: usize,
     pub scopes: Vec<ScopeSnapshot>,
     pub last_action: Option<LastActionSnapshot>,
@@ -190,6 +208,21 @@ impl Default for StateSnapshot {
                 gpu_junc_c_x10: 0,
                 cpu_temp_c_x10: 0,
                 throttled: false,
+            },
+            net: NetSnapshot {
+                enabled: false,
+                connected: false,
+                applied: false,
+                degraded: false,
+                interface: String::new(),
+                priority: false,
+                wifi_latency: false,
+                rps_mask: "0".to_string(),
+                bufferbloat_guard: false,
+                scopes: 0,
+                calls_ok: 0,
+                calls_err: 0,
+                last_error: String::new(),
             },
             learned_profiles: 0,
             scopes: Vec::new(),
@@ -262,6 +295,7 @@ impl StateSnapshot {
                 "\"advised\":{{\"cold_bytes_total\":{},\"pageout_bytes_total\":{},\"cold_bytes_5m\":{},\"pageout_bytes_5m\":{},\"est_net_saved_kb_5m\":{}}},",
                 "\"helper\":{{\"connected\":{},\"hw_boost\":{},\"pp_profile\":\"{}\",\"watermark_scale_factor\":{},\"dma_latency_us\":{},\"calls_ok\":{},\"calls_err\":{},\"last_error\":\"{}\"}},",
                 "\"thermal\":{{\"gpu_edge_c_x10\":{},\"gpu_junc_c_x10\":{},\"cpu_temp_c_x10\":{},\"throttled\":{}}},",
+                "\"net\":{{\"enabled\":{},\"connected\":{},\"applied\":{},\"degraded\":{},\"interface\":\"{}\",\"priority\":{},\"wifi_latency\":{},\"rps_mask\":\"{}\",\"bufferbloat_guard\":{},\"bulk_scopes\":{},\"calls_ok\":{},\"calls_err\":{},\"last_error\":\"{}\"}},",
             ),
             self.v,
             self.seq,
@@ -311,6 +345,19 @@ impl StateSnapshot {
             self.thermal.gpu_junc_c_x10,
             self.thermal.cpu_temp_c_x10,
             self.thermal.throttled,
+            self.net.enabled,
+            self.net.connected,
+            self.net.applied,
+            self.net.degraded,
+            json_esc(&self.net.interface),
+            self.net.priority,
+            self.net.wifi_latency,
+            json_esc(&self.net.rps_mask),
+            self.net.bufferbloat_guard,
+            self.net.scopes,
+            self.net.calls_ok,
+            self.net.calls_err,
+            json_esc(&self.net.last_error),
         );
         if let Some(ref la) = self.last_action {
             let _ = write!(
@@ -538,6 +585,47 @@ impl StateSnapshot {
             }
             if let Some(b) = find_bool(obj, "throttled") {
                 s.thermal.throttled = b;
+            }
+        }
+        if let Some(obj) = find_object(trimmed, "net") {
+            if let Some(b) = find_bool(obj, "enabled") {
+                s.net.enabled = b;
+            }
+            if let Some(b) = find_bool(obj, "connected") {
+                s.net.connected = b;
+            }
+            if let Some(b) = find_bool(obj, "applied") {
+                s.net.applied = b;
+            }
+            if let Some(b) = find_bool(obj, "degraded") {
+                s.net.degraded = b;
+            }
+            if let Some(x) = find_str(obj, "interface") {
+                s.net.interface = x;
+            }
+            if let Some(b) = find_bool(obj, "priority") {
+                s.net.priority = b;
+            }
+            if let Some(b) = find_bool(obj, "wifi_latency") {
+                s.net.wifi_latency = b;
+            }
+            if let Some(x) = find_str(obj, "rps_mask") {
+                s.net.rps_mask = x;
+            }
+            if let Some(b) = find_bool(obj, "bufferbloat_guard") {
+                s.net.bufferbloat_guard = b;
+            }
+            if let Some(x) = find_u64(obj, "bulk_scopes") {
+                s.net.scopes = x as usize;
+            }
+            if let Some(x) = find_u64(obj, "calls_ok") {
+                s.net.calls_ok = x;
+            }
+            if let Some(x) = find_u64(obj, "calls_err") {
+                s.net.calls_err = x;
+            }
+            if let Some(x) = find_str(obj, "last_error") {
+                s.net.last_error = x;
             }
         }
         if let Some(obj) = find_object(trimmed, "last_action") {
@@ -794,6 +882,13 @@ mod tests {
         s.helper.hw_boost = true;
         s.helper.pp_profile = "3D_FULL_SCREEN".to_string();
         s.helper.dma_latency_us = 18;
+        s.net.enabled = true;
+        s.net.connected = true;
+        s.net.applied = true;
+        s.net.interface = "enp9s0".to_string();
+        s.net.priority = true;
+        s.net.rps_mask = "f0".to_string();
+        s.net.scopes = 3;
         s.last_action = Some(LastActionSnapshot {
             ts_mono_ms: 9999,
             kind: "madv_cold".to_string(),
@@ -821,6 +916,10 @@ mod tests {
         assert_eq!(parsed.zram.ratio_x1000, 2850);
         assert_eq!(parsed.advised.est_net_saved_kb_5m, -12_340);
         assert_eq!(parsed.helper.pp_profile, "3D_FULL_SCREEN");
+        assert!(parsed.net.enabled && parsed.net.connected && parsed.net.applied);
+        assert_eq!(parsed.net.interface, "enp9s0");
+        assert_eq!(parsed.net.rps_mask, "f0");
+        assert_eq!(parsed.net.scopes, 3);
         assert_eq!(
             parsed.last_action.as_ref().unwrap().target,
             "pid:1234 \"chrome\""

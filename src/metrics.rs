@@ -1,3 +1,5 @@
+use crate::net::{collect_net_into, NetInfo};
+use crate::sys::now_monotonic_ms;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -139,6 +141,8 @@ pub struct SystemMetrics {
     pub io_weight_effective: bool,
     pub sched: SchedInfo,
     pub power: PowerSupplyInfo,
+    pub net: NetInfo,
+    pub net_collected_ms: u64,
 }
 
 fn read_trim(path: impl AsRef<Path>) -> Option<String> {
@@ -948,6 +952,14 @@ pub fn collect_metrics_into(scratch: &mut String, metrics: &mut SystemMetrics) {
         .unwrap_or(false);
     collect_sched_into(scratch, &mut metrics.sched);
     collect_power_supply_into(scratch, &mut metrics.power);
+    // Network counters are coalesced: the daemon tick must not turn into
+    // a /proc/net scanner, and 5 s is enough for rates, retrans deltas
+    // and softirq concentration. No new thread, timer or wakeup is added.
+    let now_ms = now_monotonic_ms();
+    if metrics.net_collected_ms == 0 || now_ms.saturating_sub(metrics.net_collected_ms) >= 5_000 {
+        collect_net_into(&mut metrics.net);
+        metrics.net_collected_ms = now_ms;
+    }
 }
 
 pub fn read_cpu_totals() -> Option<(u64, u64)> {

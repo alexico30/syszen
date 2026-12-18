@@ -2,19 +2,21 @@ use crate::clean::{
     clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted, clean_user_tmp_top_budgeted,
     dir_usage_bytes_budgeted, CleanBudget,
 };
+use crate::config::parse_probe_target;
 use crate::config::{user_config_path, Config};
 use crate::daemon;
 use crate::metrics::{
     collect_metrics, has_mount_opt, iocost_enabled, memory_low_cap, read_cpu_totals, PsiStats,
     SystemMetrics,
 };
+use crate::net::{percentile_f64, send_net_guard, NetGuardCommand, NetInfo};
 use crate::procfs::{collect_procs_light, enrich_proc_with_scratch, ProcEntry, ProcfsScratch};
 use crate::profile::{profiles_path, ProfileStore};
 use crate::proto::{HelperCmd, HelperRequest, HelperResponse, HELPER_SOCKET_PATH};
 use crate::render;
 use crate::state::{
     find_array, find_f64, find_i64, find_str, find_u64, parse_shares_7, split_objects, state_path,
-    StateSnapshot,
+    NetSnapshot, StateSnapshot,
 };
 use crate::sys::{
     clock_nanosleep_abstime, current_uid, disk_free_bytes, is_flock_held, now_monotonic_ms,
@@ -26,10 +28,11 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -109,6 +112,332 @@ fn rates(p: &ProcEntry, prev: &PrevMap, dt: f64) -> (f64, f64, f64) {
     }
 }
 
+fn net_json(
+    info: &NetInfo,
+    cfg: &Config,
+    guard: Option<&NetSnapshot>,
+    snapshot_fresh: bool,
+) -> String {
+    let dns = info
+        .dns_servers
+        .iter()
+        .map(|server| format!("\"{}\"", esc(server)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let diagnoses = info
+        .diagnoses()
+        .iter()
+        .map(|diagnosis| format!("\"{diagnosis}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let connected = guard.is_some_and(|g| g.connected);
+    let applied = guard.is_some_and(|g| g.applied);
+    let degraded = guard.is_some_and(|g| g.degraded);
+    let guard_interface = guard.map_or("", |g| g.interface.as_str());
+    let applied_priority = guard.is_some_and(|g| g.priority);
+    let applied_wifi_latency = guard.is_some_and(|g| g.wifi_latency);
+    let rps_mask = guard.map_or("0", |g| g.rps_mask.as_str());
+    let applied_bufferbloat_guard = guard.is_some_and(|g| g.bufferbloat_guard);
+    let bulk_scopes = guard.map_or(0, |g| g.scopes);
+    let calls_ok = guard.map_or(0, |g| g.calls_ok);
+    let calls_err = guard.map_or(0, |g| g.calls_err);
+    let last_error = guard.map_or("", |g| g.last_error.as_str());
+    format!(
+        r#"{{"present":{},"interface":"{}","ifindex":{},"driver":"{}","operstate":"{}","carrier":{},"speed_mbps":{},"mtu":{},"duplex":"{}","wireless":{},"gateway":"{}","dns_servers":[{}],"rx_bytes":{},"tx_bytes":{},"rx_packets":{},"tx_packets":{},"rx_errors":{},"tx_errors":{},"rx_dropped":{},"tx_dropped":{},"carrier_changes":{},"rx_queues":{},"tx_queues":{},"rps_cpus":"{}","xps_cpus":"{}","irq":{},"irq_affinity":"{}","softnet_processed":{},"softnet_dropped":{},"softnet_time_squeezed":{},"tcp_out_segs":{},"tcp_retrans_segs":{},"tcp_retrans_ratio":{:.8},"tcp_timeouts":{},"tcp_lost_retransmit":{},"udp_in_errors":{},"udp_rcvbuf_errors":{},"congestion_control":"{}","default_qdisc":"{}","ecn":{},"diagnoses":[{}],"guard":{{"enabled":{},"priority":{},"wifi_latency":{},"rps_steering":{},"bufferbloat_guard":{},"up_mbps":{},"down_mbps":{},"snapshot_fresh":{},"connected":{},"applied":{},"degraded":{},"guard_interface":"{}","applied_priority":{},"applied_wifi_latency":{},"rps_mask":"{}","applied_bufferbloat_guard":{},"bulk_scopes":{},"calls_ok":{},"calls_err":{},"last_error":"{}"}}}}"#,
+        info.present,
+        esc(&info.interface),
+        info.ifindex,
+        esc(&info.driver),
+        esc(&info.operstate),
+        info.carrier,
+        info.speed_mbps,
+        info.mtu,
+        esc(&info.duplex),
+        info.wireless,
+        esc(&info.gateway),
+        dns,
+        info.rx_bytes,
+        info.tx_bytes,
+        info.rx_packets,
+        info.tx_packets,
+        info.rx_errors,
+        info.tx_errors,
+        info.rx_dropped,
+        info.tx_dropped,
+        info.carrier_changes,
+        info.rx_queues,
+        info.tx_queues,
+        esc(&info.rps_cpus),
+        esc(&info.xps_cpus),
+        info.irq,
+        esc(&info.irq_affinity),
+        info.softnet_processed,
+        info.softnet_dropped,
+        info.softnet_time_squeezed,
+        info.tcp_out_segs,
+        info.tcp_retrans_segs,
+        info.tcp_retrans_ratio(),
+        info.tcp_timeouts,
+        info.tcp_lost_retransmit,
+        info.udp_in_errors,
+        info.udp_rcvbuf_errors,
+        esc(&info.congestion_control),
+        esc(&info.default_qdisc),
+        info.ecn
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        diagnoses,
+        cfg.enable_network_guard,
+        cfg.net_priority,
+        cfg.net_wifi_latency,
+        cfg.net_rps_steering,
+        cfg.net_bufferbloat_guard,
+        cfg.net_up_mbps,
+        cfg.net_down_mbps,
+        snapshot_fresh,
+        connected,
+        applied,
+        degraded,
+        esc(guard_interface),
+        applied_priority,
+        applied_wifi_latency,
+        esc(rps_mask),
+        applied_bufferbloat_guard,
+        bulk_scopes,
+        calls_ok,
+        calls_err,
+        esc(last_error),
+    )
+}
+
+fn net_line(info: &NetInfo) -> String {
+    if !info.present {
+        return "Net: unavailable (no default interface)".to_string();
+    }
+    format!(
+        "Net: {} {} {}Mbps mtu={} driver={} queues=rx{}/tx{} rps={} irq={} affinity={} cc={} qdisc={} ecn={:?} retrans={:.4}% diagnoses={}",
+        info.interface,
+        info.operstate,
+        info.speed_mbps,
+        info.mtu,
+        if info.driver.is_empty() { "-" } else { &info.driver },
+        info.rx_queues,
+        info.tx_queues,
+        if info.rps_cpus.is_empty() { "-" } else { &info.rps_cpus },
+        info.irq,
+        if info.irq_affinity.is_empty() {
+            "-"
+        } else {
+            &info.irq_affinity
+        },
+        if info.congestion_control.is_empty() {
+            "-"
+        } else {
+            &info.congestion_control
+        },
+        if info.default_qdisc.is_empty() {
+            "-"
+        } else {
+            &info.default_qdisc
+        },
+        info.ecn,
+        info.tcp_retrans_ratio() * 100.0,
+        if info.diagnoses().is_empty() {
+            "none".to_string()
+        } else {
+            info.diagnoses().join(",")
+        },
+    )
+}
+
+fn probe_samples(addr: std::net::SocketAddr, count: usize) -> (Vec<f64>, usize) {
+    let mut samples = Vec::with_capacity(count);
+    let mut failures = 0usize;
+    for _ in 0..count {
+        let started = Instant::now();
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            Ok(stream) => {
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+                drop(stream);
+            }
+            Err(_) => failures += 1,
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (samples, failures)
+}
+
+pub fn cmd_net(cfg: &Config, action: &str, json: bool) -> i32 {
+    match action {
+        "status" => {
+            let metrics = collect_metrics();
+            let snap = StateSnapshot::read_from(&state_path());
+            let snap_fresh = snap
+                .as_ref()
+                .is_some_and(|s| !s.is_stale(now_monotonic_ms()));
+            if json {
+                println!(
+                    "{{\"schema_version\":1,\"net\":{}}}",
+                    net_json(&metrics.net, cfg, snap.as_ref().map(|s| &s.net), snap_fresh,)
+                );
+            } else {
+                println!("{}", net_line(&metrics.net));
+                println!(
+                    "Gateway: {} DNS: {}",
+                    if metrics.net.gateway.is_empty() {
+                        "-"
+                    } else {
+                        &metrics.net.gateway
+                    },
+                    if metrics.net.dns_servers.is_empty() {
+                        "-".to_string()
+                    } else {
+                        metrics.net.dns_servers.join(",")
+                    }
+                );
+                println!(
+                    "Counters: rx={}B/{}p tx={}B/{}p errors={}/{} dropped={}/{} carrier_changes={}",
+                    metrics.net.rx_bytes,
+                    metrics.net.rx_packets,
+                    metrics.net.tx_bytes,
+                    metrics.net.tx_packets,
+                    metrics.net.rx_errors,
+                    metrics.net.tx_errors,
+                    metrics.net.rx_dropped,
+                    metrics.net.tx_dropped,
+                    metrics.net.carrier_changes
+                );
+                println!(
+                    "TCP: out={} retrans={} timeouts={} lost_retransmit={} UDP errors={} rcvbuf_errors={}",
+                    metrics.net.tcp_out_segs,
+                    metrics.net.tcp_retrans_segs,
+                    metrics.net.tcp_timeouts,
+                    metrics.net.tcp_lost_retransmit,
+                    metrics.net.udp_in_errors,
+                    metrics.net.udp_rcvbuf_errors
+                );
+                println!(
+                    "Network Guard: enabled={} priority={} wifi_latency={} rps_steering={} bufferbloat_guard={} up_mbps={} down_mbps={}",
+                    cfg.enable_network_guard,
+                    cfg.net_priority,
+                    cfg.net_wifi_latency,
+                    cfg.net_rps_steering,
+                    cfg.net_bufferbloat_guard,
+                    cfg.net_up_mbps,
+                    cfg.net_down_mbps
+                );
+            }
+            0
+        }
+        "bench" => {
+            let Some((host, port)) = parse_probe_target(&cfg.net_probe_target) else {
+                if json {
+                    println!("{{\"schema_version\":1,\"available\":false,\"reason\":\"net_probe_target_empty_or_invalid\"}}");
+                } else {
+                    eprintln!("syszen net bench: net_probe_target is empty or invalid");
+                }
+                return 1;
+            };
+            let lookup = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            let Some(addr) = lookup
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+            else {
+                if json {
+                    println!("{{\"schema_version\":1,\"available\":false,\"reason\":\"probe_target_unresolvable\"}}");
+                } else {
+                    eprintln!("syszen net bench: probe target is unresolvable");
+                }
+                return 1;
+            };
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let mut idle = Vec::new();
+            let mut loaded = Vec::new();
+            let mut failures = 0usize;
+            for contention in [false, true, true, false] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut handles = Vec::new();
+                if contention {
+                    for _ in 0..4 {
+                        let stop = Arc::clone(&stop);
+                        handles.push(std::thread::spawn(move || {
+                            while !stop.load(Ordering::Relaxed) {
+                                let _ =
+                                    TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let (samples, failed) = probe_samples(addr, 15);
+                failures += failed;
+                if contention {
+                    loaded.extend(samples);
+                } else {
+                    idle.extend(samples);
+                }
+                stop.store(true, Ordering::Relaxed);
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }
+            let pct = |samples: &[f64], percentile: f64| {
+                percentile_f64(samples, percentile).unwrap_or(0.0)
+            };
+            let idle_p50 = pct(&idle, 50.0);
+            let idle_p95 = pct(&idle, 95.0);
+            let idle_p99 = pct(&idle, 99.0);
+            let loaded_p50 = pct(&loaded, 50.0);
+            let loaded_p95 = pct(&loaded, 95.0);
+            let loaded_p99 = pct(&loaded, 99.0);
+            if json {
+                println!(
+                    "{{\"schema_version\":1,\"available\":{},\"target\":\"{}\",\"mechanism\":\"tcp_connect_abba_contention\",\"proves_bufferbloat\":false,\"idle_samples\":{},\"loaded_samples\":{},\"failures\":{},\"idle_p50_ms\":{:.3},\"idle_p95_ms\":{:.3},\"idle_p99_ms\":{:.3},\"loaded_p50_ms\":{:.3},\"loaded_p95_ms\":{:.3},\"loaded_p99_ms\":{:.3},\"loaded_p95_delta_ms\":{:.3}}}",
+                    !idle.is_empty() && !loaded.is_empty(),
+                    esc(&cfg.net_probe_target),
+                    idle.len(),
+                    loaded.len(),
+                    failures,
+                    idle_p50,
+                    idle_p95,
+                    idle_p99,
+                    loaded_p50,
+                    loaded_p95,
+                    loaded_p99,
+                    loaded_p95 - idle_p95
+                );
+            } else {
+                println!(
+                    "syszen net bench: TCP connect ABBA to {}",
+                    cfg.net_probe_target
+                );
+                println!(
+                    "idle   p50={idle_p50:.2}ms p95={idle_p95:.2}ms p99={idle_p99:.2}ms samples={}",
+                    idle.len()
+                );
+                println!("loaded p50={loaded_p50:.2}ms p95={loaded_p95:.2}ms p99={loaded_p99:.2}ms samples={} failures={failures}", loaded.len());
+                println!("loaded p95 delta={:+.2}ms; this measures connection contention, not router bufferbloat", loaded_p95 - idle_p95);
+            }
+            if idle.is_empty() || loaded.is_empty() {
+                1
+            } else {
+                0
+            }
+        }
+        other => {
+            eprintln!("syszen net: unknown action '{other}' (expected status|bench)");
+            2
+        }
+    }
+}
+
 pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     let uid = current_uid();
     let cpu1 = read_cpu_totals();
@@ -159,7 +488,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
 
     if json {
         let mut out = format!(
-            r#"{{"schema_version":3,"daemon_running":{},"snapshot_fresh":{},"cpu_model":"{}","cpu_pct":{:.2},"k10temp_c":{},"psi":{{"cpu_some10":{:.2},"mem_some10":{:.2},"mem_full10":{:.2},"io_some10":{:.2},"irq_some10":{:.2}}},"mem":{{"total_kb":{},"avail_kb":{},"cached_kb":{},"dirty_kb":{},"swap_total_kb":{},"swap_free_kb":{}}},"zram":{{"present":{},"orig_data_size":{},"compr_data_size":{},"mem_used_total":{},"comp_algorithm":"{}","recomp_algorithm":"{}"}},"sched_ext_state":"{}","sched_ext_ops":"{}","snapshot":{},"procs":["#,
+            r#"{{"schema_version":3,"daemon_running":{},"snapshot_fresh":{},"cpu_model":"{}","cpu_pct":{:.2},"k10temp_c":{},"psi":{{"cpu_some10":{:.2},"mem_some10":{:.2},"mem_full10":{:.2},"io_some10":{:.2},"irq_some10":{:.2}}},"mem":{{"total_kb":{},"avail_kb":{},"cached_kb":{},"dirty_kb":{},"swap_total_kb":{},"swap_free_kb":{}}},"zram":{{"present":{},"orig_data_size":{},"compr_data_size":{},"mem_used_total":{},"comp_algorithm":"{}","recomp_algorithm":"{}"}},"sched_ext_state":"{}","sched_ext_ops":"{}","net":{},"snapshot":{},"procs":["#,
             daemon_running,
             snap_fresh,
             esc(&m.cpu_model),
@@ -186,6 +515,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
             esc(&m.zram.recomp_algorithm),
             esc(&m.sched.sched_ext_state),
             esc(&m.sched.sched_ext_ops),
+            net_json(&m.net, cfg, snap.as_ref().map(|s| &s.net), snap_fresh),
             snap.as_ref()
                 .map(|s| s.to_json().trim_end().to_string())
                 .unwrap_or_else(|| "null".to_string())
@@ -260,6 +590,30 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
                 "-"
             } else {
                 &s.helper.pp_profile
+            },
+        );
+        println!(
+            "Network Guard: enabled={} connected={} applied={} degraded={} interface={} priority={} wifi_latency={} rps_mask={} bufferbloat_guard={} bulk_scopes={} ok={} err={} last_error={}",
+            s.net.enabled,
+            s.net.connected,
+            s.net.applied,
+            s.net.degraded,
+            if s.net.interface.is_empty() {
+                "-"
+            } else {
+                &s.net.interface
+            },
+            s.net.priority,
+            s.net.wifi_latency,
+            s.net.rps_mask,
+            s.net.bufferbloat_guard,
+            s.net.scopes,
+            s.net.calls_ok,
+            s.net.calls_err,
+            if s.net.last_error.is_empty() {
+                "-"
+            } else {
+                &s.net.last_error
             },
         );
         let pstore = ProfileStore::load_default();
@@ -414,6 +768,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         m.sched.watermark_scale_factor,
         m.sched.c3_latency_us
     );
+    println!("{}", net_line(&m.net));
     let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
     println!("Config: mem_psi_threshold={:.2} cold={}M pageout={}M pregame={}M gpu_profile={} dma_latency_us={} gaming_watermark_scale={}",
         cfg.psi_memory_some10_threshold, eff.low_mem_cold_mb, eff.low_mem_pageout_mb,
@@ -1203,6 +1558,178 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         CheckStatus::Ok,
         format!("learned={prof_count} ({})", profiles_path().display()),
     );
+    let net = &m.net;
+    add(
+        "net_link",
+        if !net.present {
+            CheckStatus::Skip
+        } else if net.carrier {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "interface={} operstate={} carrier={} speed_mbps={} mtu={} driver={} wireless={}",
+            net.interface,
+            net.operstate,
+            net.carrier,
+            net.speed_mbps,
+            net.mtu,
+            net.driver,
+            net.wireless
+        ),
+    );
+    add(
+        "net_qdisc",
+        if !net.present {
+            CheckStatus::Skip
+        } else if matches!(net.default_qdisc.as_str(), "fq" | "fq_codel" | "cake") {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "default_qdisc={} congestion_control={} ecn={:?}",
+            net.default_qdisc, net.congestion_control, net.ecn
+        ),
+    );
+    add(
+        "net_retrans",
+        if !net.present {
+            CheckStatus::Skip
+        } else if net.tcp_retrans_ratio() < 0.01 && net.udp_rcvbuf_errors == 0 {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "tcp_out={} tcp_retrans={} ratio={:.4}% timeouts={} lost_retransmit={} udp_errors={} udp_rcvbuf_errors={}",
+            net.tcp_out_segs,
+            net.tcp_retrans_segs,
+            net.tcp_retrans_ratio() * 100.0,
+            net.tcp_timeouts,
+            net.tcp_lost_retransmit,
+            net.udp_in_errors,
+            net.udp_rcvbuf_errors
+        ),
+    );
+    add(
+        "net_dns",
+        if !net.present {
+            CheckStatus::Skip
+        } else if net.dns_servers.is_empty() {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!("gateway={} dns={}", net.gateway, net.dns_servers.join(",")),
+    );
+    add(
+        "net_irq",
+        if !net.present || net.irq == 0 {
+            CheckStatus::Skip
+        } else if net.rx_queues == 1
+            && net.rps_cpus.chars().all(|c| c == '0' || c == ',')
+        {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!(
+            "irq={} affinity={} rx_queues={} tx_queues={} rps_cpus={} xps_cpus={} softnet_dropped={} softnet_time_squeezed={}",
+            net.irq,
+            net.irq_affinity,
+            net.rx_queues,
+            net.tx_queues,
+            net.rps_cpus,
+            net.xps_cpus,
+            net.softnet_dropped,
+            net.softnet_time_squeezed
+        ),
+    );
+    let net_snapshot_fresh = snap.as_ref().is_some_and(|s| !s.is_stale(now_ms));
+    let net_snapshot = snap.as_ref().map(|s| &s.net);
+    let net_helper = if cfg.enable_network_guard {
+        send_net_guard(
+            &NetGuardCommand::Ping,
+            Duration::from_millis(cfg.helper_timeout_ms),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let net_helper_reachable = net_helper.as_ref().is_some_and(|response| response.ok);
+    let net_helper_applied = net_helper.as_ref().is_some_and(|response| response.applied);
+    let net_helper_degraded = net_helper
+        .as_ref()
+        .is_some_and(|response| response.degraded);
+    let net_guard_status = if !cfg.enable_network_guard {
+        CheckStatus::Skip
+    } else if !net_helper_reachable
+        || net_helper_degraded
+        || (daemon_held && !net_snapshot_fresh)
+        || (net_snapshot_fresh
+            && net_snapshot.is_some_and(|net| {
+                net.degraded || !net.last_error.is_empty() || net.applied != net_helper_applied
+            }))
+    {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    add(
+        "net_guard",
+        net_guard_status,
+        format!(
+            "enabled={} helper_reachable={} helper_applied={} helper_degraded={} helper_key_id={} helper_message={} snapshot_fresh={} connected={} applied={} degraded={} interface={} priority={} wifi_latency={} rps_steering={} rps_mask={} bufferbloat_guard={} bulk_scopes={} calls_ok={} calls_err={} last_error={} up_mbps={} down_mbps={}",
+            cfg.enable_network_guard,
+            net_helper_reachable,
+            net_helper_applied,
+            net_helper_degraded,
+            net_helper.as_ref().map_or("-", |response| {
+                if response.key_id.is_empty() {
+                    "-"
+                } else {
+                    &response.key_id
+                }
+            }),
+            net_helper.as_ref().map_or("-", |response| {
+                if response.message.is_empty() {
+                    "-"
+                } else {
+                    &response.message
+                }
+            }),
+            net_snapshot_fresh,
+            net_snapshot.is_some_and(|net| net.connected),
+            net_snapshot.is_some_and(|net| net.applied),
+            net_snapshot.is_some_and(|net| net.degraded),
+            net_snapshot.map_or("-", |net| {
+                if net.interface.is_empty() {
+                    "-"
+                } else {
+                    &net.interface
+                }
+            }),
+            cfg.net_priority,
+            cfg.net_wifi_latency,
+            cfg.net_rps_steering,
+            net_snapshot.map_or("0", |net| net.rps_mask.as_str()),
+            cfg.net_bufferbloat_guard,
+            net_snapshot.map_or(0, |net| net.scopes),
+            net_snapshot.map_or(0, |net| net.calls_ok),
+            net_snapshot.map_or(0, |net| net.calls_err),
+            net_snapshot.map_or("-", |net| {
+                if net.last_error.is_empty() {
+                    "-"
+                } else {
+                    &net.last_error
+                }
+            }),
+            cfg.net_up_mbps,
+            cfg.net_down_mbps
+        ),
+    );
     let all_ok = checks.iter().all(|c| c.status != CheckStatus::Fail);
     if json {
         let mut out = format!(r#"{{"schema_version":3,"ok":{},"checks":["#, all_ok);
@@ -1818,7 +2345,7 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
 }
 
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cmds = "status watch ui export-html doctor latency history explain why bench config clean completions report daemon help";
+    let cmds = "status watch ui export-html doctor latency history explain why bench net config clean completions report daemon help";
     match shell {
         "bash" => {
             println!(
@@ -1834,6 +2361,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
         config) COMPREPLY=( $(compgen -W "check show init" -- "$cur") ) ;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
         explain) COMPREPLY=( $(compgen -W "last live policy" -- "$cur") ) ;;
+        net) COMPREPLY=( $(compgen -W "status bench" -- "$cur") ) ;;
         *) COMPREPLY=( $(compgen -W "--json --dry-run --apply --foreground --port=7878 --version --help" -- "$cur") ) ;;
     esac
 }}
@@ -1857,6 +2385,7 @@ _syszen() {{
     'explain:Diagnose an incident, live state, or policy memory'
     'why:Explain the latest freeze from the black box'
     'bench:Reproducible ABBA contention benchmark'
+    'net:Network status and TCP contention benchmark'
     'config:Check, show, or init config'
     'clean:Safe cache cleanup (dry-run default)'
     'completions:Generate shell completions'
@@ -1871,6 +2400,8 @@ _syszen() {{
     _values 'shell' bash zsh fish
   elif [[ "${{words[2]}}" == "explain" ]]; then
     _values 'target' last live policy
+  elif [[ "${{words[2]}}" == "net" ]]; then
+    _values 'action' status bench
   fi
 }}
 _syszen "$@""#
@@ -1889,6 +2420,7 @@ _syszen "$@""#
                 ("explain", "Diagnose incident, live state, or policy memory"),
                 ("why", "Explain the latest freeze from the black box"),
                 ("bench", "Reproducible ABBA contention benchmark"),
+                ("net", "Network status and TCP contention benchmark"),
                 ("config", "Check, show, or init config"),
                 ("clean", "Safe cache cleanup"),
                 ("completions", "Generate shell completions"),
@@ -1904,6 +2436,7 @@ _syszen "$@""#
             println!(
                 "complete -c syszen -n '__fish_seen_subcommand_from explain' -a 'last live policy'"
             );
+            println!("complete -c syszen -n '__fish_seen_subcommand_from net' -a 'status bench'");
             0
         }
         other => {
@@ -1963,6 +2496,22 @@ pub fn cmd_report(cfg: &Config) -> i32 {
     }
     let daemon_running = is_flock_held(&daemon::lock_path());
     println!("- **Daemon running:** `{daemon_running}`");
+    println!(
+        "- **Network:** interface=`{}` driver=`{}` speed=`{} Mbps` queues=`rx{}/tx{}` rps=`{}` irq=`{}` cc=`{}` default_qdisc=`{}` ecn=`{:?}` retrans_ratio=`{:.4}%` diagnoses=`{}` guard_enabled=`{}`",
+        m.net.interface,
+        m.net.driver,
+        m.net.speed_mbps,
+        m.net.rx_queues,
+        m.net.tx_queues,
+        m.net.rps_cpus,
+        m.net.irq,
+        m.net.congestion_control,
+        m.net.default_qdisc,
+        m.net.ecn,
+        m.net.tcp_retrans_ratio() * 100.0,
+        m.net.diagnoses().join(","),
+        cfg.enable_network_guard
+    );
     println!(
         "- **Config invariants:** `{}`",
         if cfg.validate().is_empty() {
