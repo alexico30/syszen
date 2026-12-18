@@ -171,7 +171,7 @@ sudo make uninstall-system
 ### Пример вывода
 
 ```text
-◈ syszen 1.2.0 — pure-std causal governor
+◈ syszen 1.2.1 — pure-std causal governor
 Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
 Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
 Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT

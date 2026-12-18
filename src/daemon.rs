@@ -807,6 +807,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut last_watchdog_ms = now_monotonic_ms();
     let mut telemetry = DaemonTelemetry::default();
     let mut next_expected_tick_ms;
+    policy.probe_helper();
     let initial_tick_started_ms = now_monotonic_ms();
     let _ = tick_once(
         &mut policy,
