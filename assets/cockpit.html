@@ -163,6 +163,7 @@
     <div class="pills mono">
       <span class="pill desktop" id="pill-mode">mode: --</span>
       <span class="pill hide-mini" id="pill-hw">hw_boost: --</span>
+      <span class="pill hide-mini" id="pill-net">net guard: --</span>
       <span class="pill hide-mini" id="pill-refault">refault: --</span>
       <span class="pill" id="pill-thermal">temp: --</span>
       <button type="button" class="btn-mini hide-mini" id="btn-mini">Mini-HUD</button>
@@ -251,7 +252,20 @@
     </div>
   </section>
 
-  <footer class="cockpit-foot mono hide-mini">syszen v1.2.1 &bull; pure-std causal latency &amp; memory governor &bull; 127.0.0.1 zero-crate telemetry</footer>
+  <section class="grid-2 hide-mini">
+    <div class="card">
+      <div class="card-title"><span>Network Guard</span><span class="mono" id="net-guard-status">off</span></div>
+      <div class="kpi mono" id="net-guard-kpi">--</div>
+      <div class="kpi-sub mono" id="net-guard-sub">passive observability only</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Network Mechanisms</span><span class="mono" id="net-mech-status">off</span></div>
+      <div class="kpi mono" id="net-mech-kpi">none</div>
+      <div class="kpi-sub mono" id="net-mech-sub">rps_mask: 0</div>
+    </div>
+  </section>
+
+  <footer class="cockpit-foot mono hide-mini">syszen v1.3.0 &bull; pure-std causal latency &amp; memory governor &bull; 127.0.0.1 zero-crate telemetry</footer>
 
 <script>
 window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
@@ -370,6 +384,9 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     const h = s.helper || {};
     const cpusetTxt = tel.bg_cpuset && tel.bg_cpuset !== "auto" ? " | bg_cpus=" + tel.bg_cpuset : "";
     setText("pill-hw", "hw_boost: " + (h.hw_boost ? "ON" : "off") + (h.pp_profile ? " (" + h.pp_profile + ")" : "") + cpusetTxt);
+    const ng = s.net || {};
+    const netState = !ng.enabled ? "off" : (ng.degraded ? "degraded" : (ng.applied ? "applied" : "armed"));
+    setText("pill-net", "net guard: " + netState + (ng.interface ? " (" + ng.interface + ")" : ""));
     const rf = s.refault || {};
     setText("pill-refault", "refault: " + (rf.health || "good") + " (" + ((rf.calibrated_factor_x1000 || 1000)/1000).toFixed(2) + "x)");
     const th = s.thermal || {};
@@ -402,6 +419,12 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     const ttlTxt = tel.thermal_ttl_s != null ? tel.thermal_ttl_s + "s (T" + (tel.thermal_tier||0) + ")" : "cool";
     const drmTxt = tel.drm_busy_pct != null ? tel.drm_busy_pct.toFixed(0) + "%" : "-";
     setText("helper-sub", "watermark: " + (h.watermark_scale_factor||0) + " | dma: " + (h.dma_latency_us >= 0 ? h.dma_latency_us + "us" : "off") + " | drm: " + drmTxt + " | therm_ttl: " + ttlTxt);
+    setText("net-guard-status", netState);
+    setText("net-guard-kpi", ng.interface || "--");
+    setText("net-guard-sub", "connected: " + (ng.connected ? "yes" : "no") + " | applied: " + (ng.applied ? "yes" : "no") + " | degraded: " + (ng.degraded ? "yes" : "no") + " | bulk scopes: " + (ng.bulk_scopes || 0) + " | calls: " + (ng.calls_ok || 0) + " ok / " + (ng.calls_err || 0) + " err" + (ng.last_error ? " | last error: " + ng.last_error : ""));
+    setText("net-mech-status", ng.applied ? "active" : (ng.enabled ? "armed" : "off"));
+    setText("net-mech-kpi", [ng.priority ? "CAKE+Bulk" : null, ng.wifi_latency ? "Wi-Fi" : null, ng.rps_mask && ng.rps_mask !== "0" ? "RPS" : null, ng.bufferbloat_guard ? "bufferbloat" : null].filter(Boolean).join(" + ") || "none");
+    setText("net-mech-sub", "rps_mask: " + (ng.rps_mask || "0"));
     setText("psi-lbl", "mem some10: " + ((s.psi_mem_some_avg10_x1000||0)/1000).toFixed(2) + "%");
 
     histMem.push(usedPct); if (histMem.length > 60) histMem.shift();

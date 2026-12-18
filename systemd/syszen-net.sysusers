@@ -1,0 +1,4 @@
+# Dedicated authorization group for the privileged Network Guard helper.
+# Membership is an explicit administrator decision; syszen does not add
+# users to this group automatically.
+g syszen-net - - -

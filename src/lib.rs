@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod metrics;
+pub mod net;
 pub mod policy;
 pub mod procfs;
 pub mod profile;

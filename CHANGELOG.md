@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.3.0 (2026-12-18)
+
+Minor-релиз поверх v1.2.1: Network Guard, отдельная сетевая подсистема с пассивной диагностикой и opt-in активной оптимизацией при конкуренции. Исправлено чрезмерное сужение фоновых scope в Gaming, из-за которого страдали рабочий стол, второй монитор и alt-tab. Дозы `aggressive`, формат конфига и защита foreground, видимых окон, игры, аудио и Protected-приложений сохранены; новых зависимостей нет.
+
+### Новое
+
+- **Network Guard (Linux)**: добавлена пассивная сетевая наблюдаемость в `syszen net status`, `status`, `doctor`, `report` и Cockpit: интерфейс и линк, очереди, IRQ/RPS, softnet, TCP retrans/timeouts, UDP errors, DNS, congestion control/qdisc/ECN и стабильные диагнозы. Сбор идёт из `/proc` и `/sys` на существующем tick без новых потоков, активного опроса и обязательных внешних зависимостей.
+- **`syszen net bench`**: по явному запуску выполняет TCP-connect ABBA idle/contention/contention/idle и показывает p50/p95/p99, failures и дельту loaded p95. JSON помечает `mechanism=tcp_connect_abba_contention` и `proves_bufferbloat=false`; недоступная или неразрешимая цель честно возвращает `unavailable`.
+- **Активная оптимизация сети в Gaming**: при явном `enable_network_guard = true` отдельный `syszen-net-helper` применяет CAKE `diffserv4` с flow isolation и ack-filter, понижает только единогласно deferrable Background/Indexer scope до DSCP CS1 через nft `socket cgroupv2`, выполняет RPS steering для single-queue NIC и отключает Wi-Fi power save на время игры. IRQ affinity не изменяется (net-helper не получает `CAP_SYS_ADMIN`) и остаётся пассивной диагностикой. Bufferbloat shaping остаётся отдельным opt-in и требует известных `net_up_mbps`/`net_down_mbps`.
+
+### Безопасность и откат
+
+- `syszen-net-helper` отделён от аппаратного helper и имеет только `CAP_NET_ADMIN` без `CAP_SYS_ADMIN`. Сокет — `0660` в выделенной группе `syszen-net` (systemd-sysusers), а сверх группы вызывающий авторизуется только по данным ядра: `SO_PEERCRED`, живой владелец `/proc/<pid>`, ненулевая сессия с лидером того же uid и собственный `user.slice/user-<uid>.slice/`; затем действуют owner/heartbeat и rate limits. Принимает ограниченное typed desired state без команд, путей и shell от клиента и сам выводит фиксированные argv `tc`/`nft`/`ip`/`iw`.
+- Исходный root qdisc восстанавливается точно: `fq` снимается и возвращается вместе с handle и полным набором параметров (limit, flow_limit, buckets, orphan_mask, quantum, priomap, weights, maxrate, refill/horizon таймеры и т.д.). Если параметры нельзя воспроизвести или встретился неизвестный ключ, apply закрывается fail closed как чужое состояние, а не подменяет qdisc «по имени».
+- Прогресс и degraded ведутся независимо по каждому механизму: сбой одного не скрывает здоровые и не удерживает guard в degraded после восстановления; restore трогает только механизмы, которые apply действительно успел изменить.
+- Перед сетевой мутацией записывается journal intent/before/readback в `/var/lib/syszen/net-state`. Чужие qdisc/nft/RPS/IRQ/Wi-Fi значения не перезаписываются: конфликт приводит к fail closed/Degraded. Свои изменения откатываются при выходе из Gaming, dry-run, отключении конфига, heartbeat timeout, shutdown и crash recovery.
+
+### Исправлено
+
+- **Topology steering больше не душит рабочий стол**: найден храповой баг, при котором маска фоновых scope каждые 30 секунд пересчитывалась от уже зажатого `cpuset.cpus.effective` и на 16 CPU сужалась 16 → 4 → одна SMT-пара (2 логических CPU одного физического ядра), куда попадали все обычные приложения второго монитора и alt-tab. Теперь маска считается от parent/online CPU, распределяется по физическим ядрам вместо концентрации на SMT-паре и составляет 1/2 логических CPU в `balanced`, 3/8 в `aggressive` и 1/4 в `extreme`. Cpuset-ограничение получают только `Indexer` и единогласно deferrable scope: обычный интерактивный `Background` на Linux может быть видимым окном, поэтому topology steering и CPU stutter-clamp его больше не сужают; даже для deferrable/Indexer stutter-clamp имеет floor в 2 логических CPU вместо одного.
+- **Обычный `Background` больше не получает жёстких доз**: scope, не являющийся `Indexer` или единогласно deferrable, всегда ограничен balanced-профилем, потому что видимое окно второго монитора выглядит idle по счётчикам до самого alt-tab. Stutter IO-fallback для него имеет floor 64/32, 32/16 и 16/8 МиБ/с по эскалации вместо 8/4, 4/2 и 2/1; CPU/IO weight не опускается ниже 20/40, direct reclaim ограничен 64 МиБ, thermal cap не ниже 20. Dynamic `memory.high` применяется только к scope, все процессы которого idle не менее 60 секунд и который не sustained-active, с floor 512 МиБ; недавняя активность снимает существующий clamp. Жёсткие дозы сохранены только `Indexer` и единогласно deferrable работе.
+
+### Ограничения
+
+- Активный Network Guard по умолчанию выключен; пассивная диагностика и `syszen net bench` доступны без него.
+- Windows-порт в этом срезе не получает сетевой QoS. Реальный Wi-Fi, канал с выраженной очередью и bufferbloat shaping требуют отдельной живой A/B-проверки; рост FPS не заявляется.
+
 ## v1.2.1 (2026-12-18)
 
 Patch-релиз поверх v1.2.0: исправления безопасности, корректности сигналов, восстановления после сбоев и калибровки kernel-механизмов, а также снижение цены горячих путей. Формат конфига и дозы `aggressive` совместимы; новых зависимостей нет.

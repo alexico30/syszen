@@ -267,8 +267,8 @@ impl IrqMonitor {
     }
 }
 
-/// Computes a safe background `cpuset` mask: always >=2 CPUs and >=25% of effective CPUs,
-/// leaving >=50% to the foreground/game. Returns 0 if fewer than 4 CPUs effective.
+/// Computes a quarter-size background `cpuset` mask for housekeeping work
+/// such as RPS steering. Returns 0 if fewer than 4 CPUs are effective.
 pub fn pick_bg_cpumask(
     topo: &CpuTopology,
     effective_mask: u128,
@@ -276,10 +276,31 @@ pub fn pick_bg_cpumask(
     irq_hot_mask: u128,
 ) -> (u128, i32) {
     let n = effective_mask.count_ones() as usize;
-    if n < 4 {
+    pick_bg_cpumask_with_target(
+        topo,
+        effective_mask,
+        fg_hot_mask,
+        irq_hot_mask,
+        n.div_ceil(4).max(2).min(n / 2),
+    )
+}
+
+/// Computes a background `cpuset` mask with an explicit logical-CPU target.
+/// The caller owns the dose policy; this function only ranks CPUs away from
+/// foreground-hot cores, their SMT siblings and IRQ-hot cores. Returns 0 if
+/// fewer than 4 CPUs are effective or the target has no throughput floor.
+pub fn pick_bg_cpumask_with_target(
+    topo: &CpuTopology,
+    effective_mask: u128,
+    fg_hot_mask: u128,
+    irq_hot_mask: u128,
+    target: usize,
+) -> (u128, i32) {
+    let n = effective_mask.count_ones() as usize;
+    if n < 4 || target < 2 {
         return (0, 0);
     }
-    let k = n.div_ceil(4).max(2).min(n / 2);
+    let k = target.min(n);
     let mut fg_sib_mask = 0u128;
     let mut fg_l3_mask = 0u128;
     for cpu in 0..MAX_CPUS {
@@ -326,8 +347,12 @@ pub fn pick_bg_cpumask(
                     s += 20;
                 }
             }
+            // Spread across physical cores first. Preferring an SMT pair
+            // concentrates all background work on one core and makes the
+            // second monitor and alt-tab unusable; fill siblings of cold
+            // cores only after distinct cold cores are exhausted.
             if (chosen & topo.siblings[cpu]) != 0 && (fg_sib_mask & bit) == 0 {
-                s -= 15;
+                s += 35;
             }
             if s < best_score {
                 best_score = s;
@@ -379,6 +404,15 @@ mod tests {
             "must avoid fg SMT siblings"
         );
         assert_eq!(bg & irq_hot, 0, "must avoid IRQ hot CPUs");
+        let physical = (0..8)
+            .filter(|core| bg & ((1u128 << core) | (1u128 << (core + 8))) != 0)
+            .count();
+        assert!(physical >= 3, "mask must not collapse onto one SMT pair");
+        let (wide, _) = pick_bg_cpumask_with_target(&topo, topo.online_mask, fg_hot, irq_hot, 8);
+        assert_eq!(wide.count_ones(), 8);
+        assert_eq!(wide & fg_hot, 0);
+        assert_eq!(wide & ((1u128 << 9) | (1u128 << 10)), 0);
+        assert_eq!(wide & irq_hot, 0);
         // Small machine (<4 CPUs) -> graceful no-op
         assert_eq!(pick_bg_cpumask(&topo, 0b11, 1, 0).0, 0);
     }

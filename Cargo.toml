@@ -1,6 +1,6 @@
 [package]
 name = "syszen"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 description = "Zero-dependency Rust autonomous Linux desktop/gaming resource optimizer and diagnostics toolkit"
 repository = "https://github.com/alexico30/syszen"
@@ -21,6 +21,10 @@ path = "src/bin/syszen.rs"
 [[bin]]
 name = "syszen-helper"
 path = "src/bin/syszen-helper.rs"
+
+[[bin]]
+name = "syszen-net-helper"
+path = "src/bin/syszen-net-helper.rs"
 
 [profile.release]
 opt-level = 3

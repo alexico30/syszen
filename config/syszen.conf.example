@@ -51,7 +51,30 @@ enable_ready_room = true
 # Janitor: periodic safe cache housekeeping outside Gaming mode
 enable_janitor = true
 enable_notify = true
+# Topology steering clamps only Indexer and unanimously deferrable scopes
+# to a background cpuset mask derived from the parent/online CPUs
+# (1/2 balanced, 3/8 aggressive, 1/4 extreme, spread across physical
+# cores). Ordinary interactive Background scopes are never cpuset-clamped:
+# they may be the visible window on a second monitor or the alt-tab target.
 enable_topology_steering = true
+
+# Network Guard. Passive observability (`syszen net status`, doctor and
+# `syszen net bench`) is always available. Active changes are opt-in
+# because they mutate global network state through syszen-net-helper:
+# CAKE flow isolation + Bulk marking for Background/Indexer scopes,
+# RPS steering for single-queue NICs and Wi-Fi power-save control in
+# Gaming. Every mechanism has journal/readback/rollback and can be
+# disabled independently. Bufferbloat shaping additionally requires a
+# measured link rate; 0 means unknown and shaping stays off.
+enable_network_guard = false
+net_priority = true
+net_wifi_latency = true
+net_rps_steering = true
+net_bufferbloat_guard = false
+net_up_mbps = 0
+net_down_mbps = 0
+# Empty disables active TCP probes in `syszen net bench`.
+net_probe_target = 1.1.1.1:443
 
 # Optional process classification overrides (comma-separated, case-insensitive
 # substrings). Game/protect match comm, exe, cmdline and cgroup; protect wins

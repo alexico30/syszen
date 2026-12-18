@@ -1,0 +1,16 @@
+[Unit]
+Description=syszen Network Guard helper socket
+
+[Socket]
+ListenSequentialPacket=/run/syszen-net-helper.sock
+# Global network mutation is not available to every local user. Only
+# root and members of the dedicated syszen-net group can connect; the
+# helper additionally authorizes the peer process and owner via
+# SO_PEERCRED. Provision the group with systemd-sysusers and add the
+# desktop user explicitly, then re-login.
+SocketGroup=syszen-net
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
