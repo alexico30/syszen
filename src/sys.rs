@@ -7,7 +7,19 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// This module is a hand-written syscall/ABI layer: raw `stat`/`statvfs`
+// layouts, x86_64-only flag constants and hard-coded syscall numbers
+// (getrandom = 318, openat2 = 437, pidfd_open = 434, process_madvise = 440).
+// On any other architecture the code would compile and then read garbage,
+// so refuse to build instead of failing silently at runtime.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!(
+    "src/sys.rs implements the x86_64 Linux syscall ABI only; \
+     add an explicit per-architecture layer before building syszen here"
+);
+
 pub const AT_FDCWD: i32 = -100;
+pub const AT_EMPTY_PATH: i32 = 0x1000;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
@@ -38,6 +50,7 @@ pub const SFD_CLOEXEC: i32 = 0x80000;
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
 pub const SIGHUP: i32 = 1;
+pub const SIGKILL: i32 = 9;
 pub const SIG_BLOCK: i32 = 0;
 
 pub const LOCK_EX: i32 = 2;
@@ -77,8 +90,16 @@ const SYS_IOPRIO_SET: i64 = 251;
 const SYS_PIDFD_OPEN: i64 = 434;
 const SYS_OPENAT2: i64 = 437;
 const SYS_PROCESS_MADVISE: i64 = 440;
+// getrandom(2) is a different number per architecture; the compile_error!
+// guard above already limits this crate to x86_64, and this constant makes
+// the dependency explicit instead of hiding it in a call site.
+const SYS_GETRANDOM: i64 = 318;
 
 pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
 pub const TCSANOW: i32 = 0;
 pub const ICANON: u32 = 0o000002;
 pub const ECHO: u32 = 0o000010;
@@ -314,6 +335,7 @@ extern "C" {
     fn clock_gettime(clk_id: i32, tp: *mut TimeSpec) -> i32;
     fn clock_nanosleep(clk_id: i32, flags: i32, req: *const TimeSpec, rem: *mut TimeSpec) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn isatty(fd: i32) -> i32;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
@@ -585,6 +607,26 @@ pub fn process_madvise_slices(
     }
 }
 
+/// Fills `buf` with kernel random bytes via getrandom(2).
+pub fn getrandom_fill(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let rc = unsafe {
+            syscall(
+                SYS_GETRANDOM,
+                buf[filled..].as_mut_ptr(),
+                buf.len() - filled,
+                0u32,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        filled += rc as usize;
+    }
+    Ok(())
+}
+
 pub fn ioprio_set_tid(tid: i32, idle: bool) -> io::Result<()> {
     let cls = if idle {
         IOPRIO_CLASS_IDLE
@@ -615,7 +657,19 @@ pub fn acquire_flock(path: &Path) -> io::Result<OwnedFd> {
     let s = path
         .to_str()
         .ok_or_else(|| io::Error::from_raw_os_error(22))?;
-    let fd = open_raw_fd(s, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)?;
+    // The fallback lock lives in a world-writable directory, so the open
+    // must not follow a planted symlink and the resulting inode must be a
+    // regular file of the calling user. Otherwise another local account
+    // could redirect the lock (and the pid we write into it) elsewhere.
+    let fd = open_raw_fd(s, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)?;
+    let mut st = StatRaw { bytes: [0; 144] };
+    let rc = unsafe { fstatat(fd.as_raw_fd(), c"".as_ptr(), &mut st, AT_EMPTY_PATH) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !st.is_reg() || st.uid() != current_uid() {
+        return Err(io::Error::from_raw_os_error(1));
+    }
     let rc = unsafe { flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -629,7 +683,7 @@ pub fn is_flock_held(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
     };
-    let Ok(fd) = open_raw_fd(s, O_RDONLY | O_CLOEXEC, 0) else {
+    let Ok(fd) = open_raw_fd(s, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0) else {
         return false;
     };
     let rc = unsafe { flock(fd.as_raw_fd(), LOCK_EX | LOCK_NB) };
@@ -1052,7 +1106,14 @@ fn validate_socket_activation_fd(fd: RawFd, path: &str) -> io::Result<()> {
     set_nonblocking(fd)
 }
 
-pub fn seqpacket_listen(path: &str) -> io::Result<OwnedFd> {
+/// Creates the helper listening socket.
+///
+/// `mode` is applied to the socket file when the helper is started
+/// manually. Under systemd socket activation the mode comes from the
+/// unit (`SocketMode=`), so a mismatch between the two is a real
+/// privilege boundary bug: the caller must pass the same mode as the
+/// unit declares.
+pub fn seqpacket_listen(path: &str, mode: u32) -> io::Result<OwnedFd> {
     // systemd socket activation is accepted only as a complete,
     // process-bound handoff: exactly one listening AF_UNIX seqpacket
     // socket bound to the expected path.
@@ -1112,9 +1173,9 @@ pub fn seqpacket_listen(path: &str) -> io::Result<OwnedFd> {
         let _ = std::fs::remove_file(path);
         return Err(error);
     }
-    // Match the systemd socket unit. Authorization is by SO_PEERCRED;
-    // the mode only lets the per-user daemon and doctor connect.
-    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
+    // Authorization is by SO_PEERCRED and group ownership of the socket
+    // file; the mode only decides who may attempt a connection at all.
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
         let _ = std::fs::remove_file(path);
         return Err(error);
     }
@@ -1282,14 +1343,109 @@ impl Inotify {
     }
 }
 
+/// Kills a whole process group directly through kill(2) with a negative
+/// pid. Going straight to the syscall (instead of spawning /usr/bin/kill)
+/// removes a fork/exec from a root helper and, more importantly, makes a
+/// PID-reuse race impossible: `kill(-pgid, SIGKILL)` is the same
+/// operation, without the window in which the leader pid is recycled
+/// between reaping and the kill.
+pub fn kill_process_group_raw(pgid: u32) -> io::Result<()> {
+    let rc = unsafe { kill(-(pgid as i32), SIGKILL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-blocking single-threaded readiness wait used by helpers that must
+/// not spawn OS threads (TasksMax plus panic = "abort" turn a failed
+/// thread::spawn into an abort in the middle of a privileged mutation).
+pub fn poll_readiness(fds: &mut [PollFd], timeout: Duration) -> io::Result<usize> {
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout_ms) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Reads whatever is available from a non-blocking fd. `Ok(None)` means
+/// EOF; `Ok(Some(0))` means "no data right now" (EAGAIN/EINTR).
+pub fn read_nonblocking(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    let rc = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if rc > 0 {
+        return Ok(Some(rc as usize));
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::Interrupted {
+        Ok(Some(0))
+    } else {
+        Err(error)
+    }
+}
+
+pub fn write_nonblocking(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    loop {
+        let rc = unsafe { write(fd, buf.as_ptr().cast(), buf.len()) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+pub fn set_fd_nonblocking(fd: RawFd) -> io::Result<()> {
+    set_nonblocking(fd)
+}
+
 pub fn notify_desktop(urgency: &str, title: &str, body: &str) {
-    // Double-fork via helper shell or ignore SIGCHLD? Standard double-fork avoids zombie children cleanly.
+    // A desktop notification is fire-and-forget. Between fork() and exec
+    // only async-signal-safe calls are legal, so the argv is prepared
+    // before forking and the child goes straight to execv. "notify-send"
+    // is resolved through PATH by execvp; "--" stops option parsing so a
+    // title or body starting with '-' cannot become a flag.
     extern "C" {
         fn fork() -> i32;
         fn _exit(status: i32) -> !;
         fn setsid() -> i32;
         fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn execvp(file: *const i8, argv: *const *const i8) -> i32;
     }
+    let Ok(program) = CString::new("notify-send") else {
+        return;
+    };
+    let mut argv_owned: Vec<CString> = Vec::with_capacity(7);
+    for part in [
+        Some("notify-send"),
+        Some("-u"),
+        Some(urgency),
+        Some("--"),
+        Some(title),
+        Some(body),
+        None,
+    ] {
+        match part {
+            Some(value) => match CString::new(value) {
+                Ok(value) => argv_owned.push(value),
+                Err(_) => return,
+            },
+            None => break,
+        }
+    }
+    let mut argv: Vec<*const i8> = argv_owned.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(core::ptr::null());
     let pid = unsafe { fork() };
     if pid == 0 {
         unsafe {
@@ -1297,10 +1453,10 @@ pub fn notify_desktop(urgency: &str, title: &str, body: &str) {
         }
         let pid2 = unsafe { fork() };
         if pid2 == 0 {
-            let _ = std::process::Command::new("notify-send")
-                .args(["-u", urgency, title, body])
-                .status();
-            unsafe { _exit(0) };
+            unsafe {
+                execvp(program.as_ptr(), argv.as_ptr());
+                _exit(127);
+            }
         }
         unsafe { _exit(0) };
     } else if pid > 0 {

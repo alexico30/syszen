@@ -1,6 +1,6 @@
 use crate::sys::{
-    fstatat_nofollow, now_unix_secs, open_raw_fd, openat2_beneath, unlinkat_name, O_CLOEXEC,
-    O_DIRECTORY, O_NOFOLLOW, O_RDONLY,
+    current_uid, fstatat_nofollow, now_unix_secs, open_raw_fd, openat2_beneath, unlinkat_name,
+    O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY,
 };
 use std::fs;
 use std::io;
@@ -327,6 +327,53 @@ pub fn clean_dir_safe(path: &Path, max_age_sec: u64, dry_run: bool) -> io::Resul
     clean_dir_safe_budgeted(path, max_age_sec, dry_run, &mut budget)
 }
 
+/// Cleans stale Chromium-family profile caches that applications drop in
+/// /tmp (`.org.chromium.Chromium.*`, `*-cache` directories of Chromium
+/// derivatives). These are a common root-filesystem hog on long sessions.
+/// Only directories owned by the current user are considered, and the
+/// caller supplies the deletion budget.
+pub fn clean_chromium_tmp_caches(
+    max_age_sec: u64,
+    dry_run: bool,
+    budget: &mut CleanBudget,
+) -> io::Result<CleanStats> {
+    let mut stats = CleanStats::default();
+    let entries = match fs::read_dir("/tmp") {
+        Ok(entries) => entries,
+        Err(_) => return Ok(stats),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        let chromium_style = lower.starts_with(".org.chromium.chromium.")
+            || lower.starts_with("chromium-")
+            || (lower.ends_with("-cache")
+                && (lower.contains("chromium") || lower.contains("chrome")));
+        if !chromium_style {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks and never touch another user's files.
+        if !meta.file_type().is_dir() || meta.uid() != current_uid() {
+            continue;
+        }
+        if budget.truncated() {
+            break;
+        }
+        if let Ok(slice) = clean_dir_safe_budgeted(&path, max_age_sec, dry_run, budget) {
+            stats.absorb(slice);
+        }
+        if budget.truncated() {
+            break;
+        }
+    }
+    Ok(stats)
+}
+
 pub fn clean_dir_safe_budgeted(
     path: &Path,
     max_age_sec: u64,
@@ -466,7 +513,6 @@ pub fn clean_user_tmp_top_budgeted(
         let name = item.file_name();
         let Some(nm) = name.to_str() else { continue };
         if nm.starts_with('.')
-            || nm.starts_with("helium-cache")
             || nm.starts_with("ssh-")
             || nm.starts_with("systemd-")
             || nm.starts_with("pulse-")

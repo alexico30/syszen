@@ -42,18 +42,25 @@ pub fn parse_probe_target(raw: &str) -> Option<(String, u16)> {
     if raw.is_empty() || raw.len() > 255 || raw.chars().any(char::is_whitespace) {
         return None;
     }
-    let (host, port_raw) = if let Some(rest) = raw.strip_prefix('[') {
+    let (host, port_raw, bracketed) = if let Some(rest) = raw.strip_prefix('[') {
         let (host, rest) = rest.split_once(']')?;
-        (host, rest.strip_prefix(':')?)
+        (host, rest.strip_prefix(':')?, true)
     } else {
-        raw.rsplit_once(':')?
+        let (host, port) = raw.rsplit_once(':')?;
+        (host, port, false)
     };
-    if host.is_empty()
-        || host.contains('/')
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
-    {
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    // A bare (unbracketed) host may not contain ':' or '%': "::1:443" would
+    // otherwise parse as host "::1", hiding a missing-bracket mistake. Only
+    // the bracketed form carries an IPv6 address or a zone id.
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '_')
+            || (bracketed && matches!(c, ':' | '%'))
+    };
+    if !host.chars().all(allowed) {
         return None;
     }
     let port = port_raw.parse::<u16>().ok()?;
@@ -845,5 +852,13 @@ mod tests {
         assert_eq!(parse_probe_target("example.com:0"), None);
         assert_eq!(parse_probe_target("host with space:443"), None);
         assert_eq!(parse_probe_target("noPort"), None);
+        // A bare IPv6 address without brackets must not slip through as a
+        // host with a stray colon.
+        assert_eq!(parse_probe_target("::1:443"), None);
+        assert_eq!(parse_probe_target("fe80::1%eth0:443"), None);
+        assert_eq!(
+            parse_probe_target("[fe80::1%eth0]:443"),
+            Some(("fe80::1%eth0".to_string(), 443))
+        );
     }
 }

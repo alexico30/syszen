@@ -3,8 +3,9 @@ use crate::cgroup::{
     ScopeRole,
 };
 use crate::clean::{
-    clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted, clean_user_tmp_top_budgeted,
-    same_filesystem, CleanBudget, CleanStats, DEFAULT_CLEAN_DELETES, DEFAULT_CLEAN_ENTRIES,
+    clean_chromium_tmp_caches, clean_dir_max_bytes_budgeted, clean_dir_safe_budgeted,
+    clean_user_tmp_top_budgeted, same_filesystem, CleanBudget, CleanStats, DEFAULT_CLEAN_DELETES,
+    DEFAULT_CLEAN_ENTRIES,
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
@@ -46,6 +47,9 @@ use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+// Upper bound for one `systemctl --user set-property` call in the tick.
+const OOMD_SET_PROPERTY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 const GAMING_CONFIRM_MS: u64 = 1_000;
 const GAMING_EXIT_MS: u64 = 8_000;
 const ROLE_APPLY_MS: u64 = 5_000;
@@ -2524,7 +2528,9 @@ impl PolicyEngine {
         let desired = NetGuardDesired {
             interface: metrics.net.interface.clone(),
             ifindex: metrics.net.ifindex,
-            priority: self.cfg.net_priority || self.cfg.net_bufferbloat_guard,
+            // Reported priority stays honest: CAKE runs for either
+            // priority or bufferbloat shaping, but the flag mirrors config.
+            priority: self.cfg.net_priority,
             wifi_latency: self.cfg.net_wifi_latency && metrics.net.wireless,
             rps_mask,
             bufferbloat_guard: self.cfg.net_bufferbloat_guard,
@@ -2583,7 +2589,11 @@ impl PolicyEngine {
     }
 
     fn apply_network_guard(&mut self, now_ms: u64, desired: NetGuardDesired, key: String) {
-        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000));
+        // One apply/restore runs up to five external commands, each with a
+        // 2 s timeout plus a 250 ms grace, so a short ping timeout would
+        // lose the answer after the mutation already happened.
+        let timeout =
+            Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000).max(8_000));
         let desired_key_id = desired.key_id();
         match send_net_guard(&NetGuardCommand::Apply(desired.clone()), timeout) {
             Ok(response) => {
@@ -2644,9 +2654,23 @@ impl PolicyEngine {
                 self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
                 self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
                 self.record_net_guard_desired(&desired, key, now_ms);
-                self.net_guard_applied = true;
-                self.net_guard_degraded = true;
-                self.net_guard_unknown = true;
+                // A mutation was never started when the socket is absent,
+                // permission is missing, or nothing is listening, so the
+                // previous state must not be reported as applied or unknown.
+                let never_started = matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionRefused
+                ) && !self.net_guard_needs_restore();
+                if never_started {
+                    self.net_guard_applied = false;
+                    self.net_guard_unknown = false;
+                } else {
+                    self.net_guard_applied = true;
+                    self.net_guard_unknown = true;
+                }
+                self.net_guard_degraded = self.net_guard_needs_restore();
                 let delay = self.net_guard_schedule_retry(now_ms);
                 self.net_guard_last_heartbeat_ms =
                     now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
@@ -2661,7 +2685,11 @@ impl PolicyEngine {
         if !force && now_ms < self.net_guard_backoff_until_ms {
             return false;
         }
-        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000));
+        // One apply/restore runs up to five external commands, each with a
+        // 2 s timeout plus a 250 ms grace, so a short ping timeout would
+        // lose the answer after the mutation already happened.
+        let timeout =
+            Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000).max(8_000));
         match send_net_guard(&NetGuardCommand::Restore, timeout) {
             Ok(response)
                 if response.ok
@@ -2994,6 +3022,7 @@ impl PolicyEngine {
             }
             self.run_ready_room(avail_mb, eff.low_mem_pageout_mb, eff.pregame_flush_avail_mb);
             if !self.cfg.dry_run {
+                self.retain_active_oomd_units();
                 self.apply_oomd_avoid_games();
             }
         }
@@ -4551,13 +4580,10 @@ impl PolicyEngine {
         let root = Path::new("/");
         let root_free = disk_free_bytes("/").map(|(_, a)| a).unwrap_or(u64::MAX);
         if root_free < 4 * GIB || (same_filesystem(root, &home) && home_free < 4 * GIB) {
+            // Clean stale Chromium-family profile caches under /tmp, which
+            // are usually root-filesystem space hogs during long sessions.
             let mut slice = budget.slice(50_000, 10_000);
-            if let Ok(s) = clean_dir_safe_budgeted(
-                Path::new("/tmp/helium-cache"),
-                max_age_sec,
-                dry_run,
-                &mut slice,
-            ) {
+            if let Ok(s) = clean_chromium_tmp_caches(max_age_sec, dry_run, &mut slice) {
                 stats.absorb(s);
             }
             budget.merge_slice(slice);
@@ -4611,6 +4637,24 @@ impl PolicyEngine {
         flags | HW_FLAG_WATERMARK
     }
 
+    // Drops bookkeeping for game scopes that are no longer active, so a
+    // scope that exits and a later scope that reuses the same unit name is
+    // not silently skipped because we still remember the old one.
+    fn retain_active_oomd_units(&mut self) {
+        if self.oomd_avoid_applied.is_empty() {
+            return;
+        }
+        let active: HashSet<&str> = self
+            .active_roles
+            .iter()
+            .filter(|(_, role)| *role == Role::Game)
+            .filter_map(|(rel, _)| rel.rsplit('/').next())
+            .filter(|unit| unit.ends_with(".scope"))
+            .collect();
+        self.oomd_avoid_applied
+            .retain(|unit| active.contains(unit.as_str()));
+    }
+
     fn apply_oomd_avoid_games(&mut self) {
         for (rel, role) in &self.active_roles {
             if *role != Role::Game {
@@ -4619,20 +4663,43 @@ impl PolicyEngine {
             let Some(unit) = rel.rsplit('/').next().filter(|u| u.ends_with(".scope")) else {
                 continue;
             };
-            if self.oomd_avoid_applied.insert(unit.to_string()) {
-                if let Ok(mut child) = std::process::Command::new("systemctl")
-                    .args([
-                        "--user",
-                        "set-property",
-                        "--runtime",
-                        unit,
-                        "ManagedOOMPreference=avoid",
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    let _ = child.wait();
+            if self.oomd_avoid_applied.contains(unit) {
+                continue;
+            }
+            // systemctl is not part of the tick budget: a hung user manager
+            // must not stall the daemon, so the child is waited for with a
+            // hard deadline and killed when it overruns. Only a confirmed
+            // success is remembered, otherwise the next tick retries.
+            if let Ok(mut child) = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "set-property",
+                    "--runtime",
+                    unit,
+                    "ManagedOOMPreference=avoid",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let deadline = std::time::Instant::now() + OOMD_SET_PROPERTY_TIMEOUT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if status.success() {
+                                self.oomd_avoid_applied.insert(unit.to_string());
+                            }
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
         }

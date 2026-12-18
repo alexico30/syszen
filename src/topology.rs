@@ -5,6 +5,12 @@ use std::sync::OnceLock;
 
 const MAX_CPUS: usize = 128;
 
+// IRQ controller names whose activity matters for latency steering. Matched
+// as whole words only: a plain "xe" substring also matched "xen" and "exec".
+const INTERESTING_IRQ_TOKENS: [&str; 9] = [
+    "nvme", "amdgpu", "nvidia", "i915", "xe", "xhci", "igc", "r8169", "iwlwifi",
+];
+
 #[derive(Debug, Clone)]
 pub struct CpuTopology {
     pub siblings: [u128; MAX_CPUS],
@@ -90,6 +96,10 @@ fn read_small(path: &PathBuf, buf: &mut String) -> bool {
 }
 
 pub fn cached_topology() -> &'static CpuTopology {
+    // The topology is read once per process lifetime. CPU hotplug only
+    // changes the online mask, and every caller reads that live from
+    // /sys/devices/system/cpu/online; re-reading the whole topology on
+    // hotplug would add sysfs churn for a desktop governor.
     static TOPO: OnceLock<CpuTopology> = OnceLock::new();
     TOPO.get_or_init(|| {
         let mut topo = CpuTopology::default();
@@ -147,23 +157,78 @@ pub fn cached_topology() -> &'static CpuTopology {
 
             let cap_p = PathBuf::from(format!("{base}/cpu_capacity"));
             let cppc_p = PathBuf::from(format!("{base}/acpi_cppc/highest_perf"));
-            let cap = if read_small(&cap_p, &mut buf) || read_small(&cppc_p, &mut buf) {
-                buf.trim().parse::<u16>().unwrap_or(1024)
-            } else {
-                1024
-            };
-            topo.capacity[cpu] = cap;
-            if cap < min_cap {
-                min_cap = cap;
-            }
-            if cap > max_cap {
-                max_cap = cap;
+            if read_small(&cap_p, &mut buf) || read_small(&cppc_p, &mut buf) {
+                // Only CPUs that actually expose a capacity take part in
+                // hybrid detection. A missing file is not a capacity of
+                // 1024: counting it as one fakes a wide topology spread and
+                // misclassifies plain CPUs as E-cores.
+                if let Ok(cap) = buf.trim().parse::<u16>() {
+                    topo.capacity[cpu] = cap;
+                    if cap < min_cap {
+                        min_cap = cap;
+                    }
+                    if cap > max_cap {
+                        max_cap = cap;
+                    }
+                }
             }
         }
         topo.physical_cores = unique_sibs.max(1);
         topo.has_hybrid = max_cap > min_cap && (max_cap - min_cap) >= (max_cap / 8);
         topo
     })
+}
+
+// Parses /proc/interrupts for the devices whose IRQ activity matters for
+// latency steering. Returns the CPU order listed in the header line: the
+// header only lists online CPUs, so column N is not necessarily CPU N and a
+// linear index would attribute offline-shifted interrupts to the wrong CPU.
+fn accumulate_interesting_irqs(text: &str, cur: &mut [u64; MAX_CPUS]) -> Vec<usize> {
+    let mut header_order: Vec<usize> = Vec::with_capacity(MAX_CPUS);
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 {
+            for token in line.split_ascii_whitespace() {
+                let trimmed = token.trim_start_matches("CPU");
+                let Ok(cpu) = trimmed.parse::<usize>() else {
+                    continue;
+                };
+                if cpu < MAX_CPUS {
+                    header_order.push(cpu);
+                }
+            }
+            continue;
+        }
+        // A device name must START with the token and continue with a
+        // digit, '_' or '-' (or end there): "nvme0q1", "xhci_hcd", "xe0"
+        // match, while "xen" and "exec" do not. Plain substring matching
+        // caught those and polluted the hot-CPU mask.
+        let lower = line.to_ascii_lowercase();
+        let interesting = lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|word| {
+                INTERESTING_IRQ_TOKENS.iter().any(|token| {
+                    word.strip_prefix(token).is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '_' || c == '-')
+                    })
+                })
+            });
+        if !interesting {
+            continue;
+        }
+        let mut it = line.split_ascii_whitespace();
+        let _irq = it.next();
+        for &cpu in header_order.iter() {
+            let Some(tok) = it.next() else { break };
+            if let Ok(v) = tok.parse::<u64>() {
+                cur[cpu] = cur[cpu].saturating_add(v);
+            }
+        }
+    }
+    header_order
 }
 
 pub struct IrqMonitor {
@@ -203,46 +268,26 @@ impl IrqMonitor {
             return 0;
         }
         let mut cur = [0u64; MAX_CPUS];
-        let mut header_cpus = 0usize;
-        for (idx, line) in self.scratch.lines().enumerate() {
-            if idx == 0 {
-                header_cpus = line.split_ascii_whitespace().count().min(MAX_CPUS);
-                continue;
-            }
-            let interesting = line.contains("nvme")
-                || line.contains("amdgpu")
-                || line.contains("nvidia")
-                || line.contains("i915")
-                || line.contains("xe")
-                || line.contains("xhci")
-                || line.contains("igc")
-                || line.contains("r8169")
-                || line.contains("iwlwifi");
-            if !interesting {
-                continue;
-            }
-            let mut it = line.split_ascii_whitespace();
-            let _irq = it.next();
-            for slot in cur.iter_mut().take(header_cpus) {
-                let Some(tok) = it.next() else { break };
-                if let Ok(v) = tok.parse::<u64>() {
-                    *slot = slot.saturating_add(v);
-                }
-            }
-        }
+        let header_order = accumulate_interesting_irqs(&self.scratch, &mut cur);
+        let header_cpus = header_order.len().min(MAX_CPUS);
         let dt_s = now_ms.saturating_sub(self.prev_ms) as f64 / 1000.0;
         let mut hot = 0u128;
         if self.initialized && dt_s >= 1.0 {
             let mut rates = [0u64; MAX_CPUS];
             let mut n_rates = 0usize;
-            for cpu in 0..header_cpus {
+            // Iterate the header order, not 0..header_cpus: with an offline
+            // CPU in the middle the count and the highest CPU index differ.
+            for &cpu in header_order.iter().take(header_cpus) {
                 if ((online_mask >> cpu) & 1) == 1 {
                     let r = (cur[cpu].saturating_sub(self.prev_counts[cpu]) as f64 / dt_s) as u64;
                     rates[cpu] = r;
                     n_rates += 1;
                 }
             }
-            let mut sorted: Vec<u64> = (0..header_cpus)
+            let mut sorted: Vec<u64> = header_order
+                .iter()
+                .take(header_cpus)
+                .copied()
                 .filter(|&c| ((online_mask >> c) & 1) == 1)
                 .map(|c| rates[c])
                 .collect();
@@ -253,8 +298,8 @@ impl IrqMonitor {
                 0
             };
             let thresh = 2_000u64.max(med.saturating_mul(4));
-            for (cpu, &rate) in rates.iter().enumerate().take(header_cpus) {
-                if rate > thresh {
+            for &cpu in header_order.iter().take(header_cpus) {
+                if rates[cpu] > thresh {
                     hot |= 1u128 << cpu;
                 }
             }
@@ -370,6 +415,32 @@ pub fn pick_bg_cpumask_with_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn irq_columns_follow_the_header_when_a_cpu_is_offline() {
+        // CPU1 is offline, so the header lists CPU0, CPU2, CPU3 while the
+        // data rows have exactly three columns. A linear index would credit
+        // CPU2's interrupts to CPU1 and CPU3's to CPU2.
+        let text = "           CPU0       CPU2       CPU3\n  96:       100        700        900   PCI-MSI  nvme0q0\n";
+        let mut cur = [0u64; MAX_CPUS];
+        let order = accumulate_interesting_irqs(text, &mut cur);
+        assert_eq!(order, vec![0, 2, 3]);
+        assert_eq!(cur[0], 100);
+        assert_eq!(cur[1], 0);
+        assert_eq!(cur[2], 700);
+        assert_eq!(cur[3], 900);
+    }
+
+    #[test]
+    fn irq_tokens_match_whole_words_only() {
+        // "exec" and "xen" used to match the bare "xe" needle. Real device
+        // names continue with a digit or '_' ("nvme0q1", "xe0"), which must
+        // still match.
+        let text = "  CPU0\n 12: 5 PCI-MSI exec-thing\n 13: 7 PCI-MSI xen-platform\n 14: 9 PCI-MSI xe0\n 15: 11 PCI-MSI nvme0q1\n";
+        let mut cur = [0u64; MAX_CPUS];
+        accumulate_interesting_irqs(text, &mut cur);
+        assert_eq!(cur[0], 20);
+    }
 
     #[test]
     fn cpulist_roundtrip_parses_ranges() {
