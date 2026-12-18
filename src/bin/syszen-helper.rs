@@ -1260,28 +1260,34 @@ impl Drop for HwBoostGuard {
 }
 
 fn parse_cold_anon_ranges(maps_text: &str, max_bytes: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
     if max_bytes == 0 {
-        return ranges;
+        return Vec::new();
     }
     let chunk_bytes = HELPER_MADV_CHUNK_BYTES.max(1);
+    let mut ranges = Vec::with_capacity((max_bytes / chunk_bytes).saturating_add(1).min(64));
     let mut remaining = max_bytes;
 
     for line in maps_text.lines() {
         if remaining == 0 {
             break;
         }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [addr_range, perms, _offset, _dev, inode, rest @ ..] = fields.as_slice() else {
+        let mut fields = line.split_whitespace();
+        let (Some(addr_range), Some(perms), Some(_offset), Some(_dev), Some(inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        if *perms != "rw-p" {
+        if perms != "rw-p" {
             continue;
         }
         if inode.parse::<u64>().ok() != Some(0) {
             continue;
         }
-        match rest.first().copied() {
+        match fields.next() {
             None | Some("[heap]") | Some("[anon]") => {}
             Some(path) if path.starts_with("[anon") => {}
             Some(_) => continue,
