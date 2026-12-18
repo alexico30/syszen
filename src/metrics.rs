@@ -136,6 +136,7 @@ pub struct SystemMetrics {
     pub swaps: Vec<SwapTier>,
     pub gpus: Vec<GpuInfo>,
     pub nvmes: Vec<NvmeInfo>,
+    pub io_weight_effective: bool,
     pub sched: SchedInfo,
     pub power: PowerSupplyInfo,
 }
@@ -710,6 +711,9 @@ pub fn collect_metrics() -> SystemMetrics {
         swaps: collect_swaps(&mut scratch),
         gpus: collect_gpus(),
         nvmes: collect_nvmes(&mut scratch),
+        io_weight_effective: fs::read_to_string("/sys/fs/cgroup/io.cost.qos")
+            .map(|text| iocost_enabled(&text))
+            .unwrap_or(false),
         sched: collect_sched(),
         power: collect_power_supply(),
     }
