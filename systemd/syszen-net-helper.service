@@ -1,0 +1,52 @@
+[Unit]
+Description=syszen Network Guard privileged helper
+After=network.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/syszen-net-helper
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateNetwork=no
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+StateDirectory=syszen
+StateDirectoryMode=0700
+# /sys/class/net entries are symlinks into /sys/devices, so the RPS mask
+# file is written through the resolved path. A carve-out of /sys/class/net
+# alone stays read-only (EROFS on the parent); /sys/devices is the actual
+# writable tree and is already the pattern used by syszen-helper.service.
+ReadWritePaths=-/sys/devices
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+UMask=0077
+DevicePolicy=closed
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=64M
+TasksMax=16
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=syszen-net-helper
+
+[Install]
+WantedBy=multi-user.target

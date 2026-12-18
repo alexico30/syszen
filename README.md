@@ -55,6 +55,8 @@
 - **I/O Latency Shield + Deferrable Governor:** при устойчивом I/O-давлении фоновые deferrable scope ступенчато получают `io.latency`, `io.max`, веса и, на верхнем уровне, ограниченную заморозку с duty-cycle и staggered resume. Существующие caps никогда не ослабляются; `deferrable_whitelist` применяется только когда весь scope deferrable. Глобальный I/O PSI сам по себе не считается доказательством контенции: Stutter DNA опирается на I/O stall target scope, а эскалация governor требует подтверждения от foreground stall, активности диска или writeback/dirty; при подтверждённой контенции дозы `aggressive` не ослабляются. Без iocost `io.weight` не записывается: stutter IO-доза идёт через ограниченные `io.max` caps и `io.latency` target с TTL, откатом и bounded retry.
 - **Aggressiveness profiles:** `aggressiveness = balanced|aggressive|extreme` задаёт дозу фонового сжатия. По умолчанию включён `aggressive`: reclaim/pageout/pregame начинаются раньше, бюджеты памяти и чувствительность к PSI выше, а в Gaming mode фон получает заметно меньшие CPU/IO веса, `cpu.uclamp.max` и `memory.high`. `balanced` возвращает консервативные дозы, `extreme` включается только явно.
 
+- **Network Guard:** пассивная наблюдаемость сети всегда доступна через `syszen net status`, `doctor`, `status` и Cockpit: интерфейс и линк, очереди, IRQ/RPS, softnet, TCP retrans/timeouts, UDP errors, DNS, congestion control/qdisc/ECN и стабильные диагнозы без новых потоков и активного опроса. `syszen net bench` по явному запуску делает TCP-connect ABBA и честно помечает, что не доказывает bufferbloat. Активные изменения выключены по умолчанию (`enable_network_guard = false`) и включаются только в Gaming через отдельный `syszen-net-helper`: CAKE `diffserv4` с flow isolation и ack-filter, понижение только единогласно deferrable Background/Indexer scope до DSCP CS1 через nft `socket cgroupv2`, RPS steering для single-queue NIC и отключение Wi-Fi power save на время игры. Сокет net-helper — `0660` в отдельной группе `syszen-net` (создаётся systemd-sysusers, пользователь добавляется администратором), а сверх группы вызывающий проверяется по данным ядра: `SO_PEERCRED`, живой владелец `/proc/<pid>`, сессия с лидером того же uid и собственный `user.slice/user-<uid>.slice/`. Исходный root qdisc восстанавливается точно — вместе с handle и полным набором параметров `fq`, а не только по имени класса; если параметры нельзя воспроизвести (или встретился неизвестный ключ), apply закрывается fail closed как чужое состояние. Каждый механизм ведёт независимый progress/degraded, поэтому один сбой не скрывает здоровые механизмы и не держит guard в degraded после восстановления. IRQ affinity не изменяется (для этого net-helper понадобился бы `CAP_SYS_ADMIN`) и остаётся пассивной диагностикой. Bufferbloat shaping — отдельный opt-in и требует известных `net_up_mbps`/`net_down_mbps`. Чужие qdisc/nft/RPS/Wi-Fi значения не перезаписываются: конфликт даёт fail closed/Degraded, а свои изменения журналируются с readback и откатываются при выходе из Gaming, dry-run, отключении конфига, heartbeat timeout и shutdown.
+
 ### Режимы, фазы и железо
 
 - **WorkloadPhase** различает `Gameplay`, `Loading`, `ShaderCompile` и `MenuIdle`, поэтому не мешает подгрузке ассетов агрессивной чисткой памяти.
@@ -104,7 +106,7 @@ make install-user
 sudo make install-system
 
 # 4. Включить фоновую работу
-sudo systemctl enable --now syszen-helper.socket
+sudo systemctl enable --now syszen-helper.socket syszen-net-helper.socket
 systemctl --user enable --now syszen.service
 ```
 
@@ -136,11 +138,11 @@ irm https://raw.githubusercontent.com/alexico30/syszen/windows/packaging/windows
 <details>
 <summary><strong>Удаление на Linux</strong></summary>
 
-Конфигурация и накопленный `profiles.tsv` при удалении сохраняются; `uninstall-system` дополнительно удаляет журнал восстановления helper `/var/lib/syszen/hw-state`.
+Конфигурация и накопленный `profiles.tsv` при удалении сохраняются; `uninstall-system` дополнительно удаляет журналы восстановления helper `/var/lib/syszen/hw-state` и `/var/lib/syszen/net-state`.
 
 ```bash
 systemctl --user disable --now syszen.service
-sudo systemctl disable --now syszen-helper.socket
+sudo systemctl disable --now syszen-helper.socket syszen-net-helper.socket
 make uninstall-user
 make uninstall-applet
 sudo make uninstall-system
@@ -152,7 +154,7 @@ sudo make uninstall-system
 
 | Команда | Назначение |
 | --- | --- |
-| `syszen status [--json]` | Состояние демона, PSI, ОЗУ, ZRAM, GPU, NVMe и топ процессов |
+| `syszen status [--json]` | Состояние демона, PSI, ОЗУ, ZRAM, GPU, NVMe, сети/Network Guard и топ процессов |
 | `syszen why [--json]` | Последний фриз из чёрного ящика: цель, пик, возраст и причина |
 | `syszen explain [last\|live\|policy\|<ts>]` | Причинный разбор инцидента, текущего состояния или Policy Memory |
 | `syszen watch` | Живой TUI со спарклайнами и Stutter DNA |
@@ -160,6 +162,7 @@ sudo make uninstall-system
 | `syszen doctor [--json]` | Проверка ядра, сокета, ZRAM, PSI, топологии, конфигурации, ancestor budget для `memory.low` и фактически действующих CPU/IO механизмов |
 | `syszen history [--json]` | Хронология инцидентов, режимов и фаз нагрузки |
 | `syszen bench [--json]` | Воспроизводимый ABBA nice/yield probe задержек планировщика; под sched_ext не доказывает изоляцию |
+| `syszen net status/bench [--json]` | Пассивная сетевая диагностика и явный TCP-connect ABBA probe; bench не доказывает bufferbloat |
 | `syszen latency [--json]` | Точность `clock_nanosleep` и дельта IRQ PSI |
 | `syszen export-html <file>` | Автономный офлайн Flight Recorder |
 | `syszen config <init\|check\|show>` | Создание, проверка и просмотр эффективной конфигурации |
@@ -171,10 +174,11 @@ sudo make uninstall-system
 ### Пример вывода
 
 ```text
-◈ syszen 1.2.1 — pure-std causal governor
+◈ syszen 1.3.0 — pure-std causal governor
 Daemon: running mode=desktop dwell=412s tick=15000ms age=120ms (live) profiles=23
 Advised: cold=128.4 MiB pageout=42.0 MiB 5m_net=+38.5 MiB refault_health=good (0.012/GiB, factor=1.10x)
 Helper: connected=true hw_boost=false ok=12 err=0 watermark=10 dma_lat=-1us profile=0:BOOTUP_DEFAULT
+Network Guard: enabled=false connected=false applied=false degraded=false interface=- priority=false wifi_latency=false rps_mask=0 bufferbloat_guard=false bulk_scopes=0 ok=0 err=0 last_error=-
 Telemetry: risk=8/100 (clean) | phase=desktop | FrameTime: unavailable (MangoHud log inactive) | PolicyMemory: 4 cells (2 trusted, 0 suppressed)
 Governors: pred_psi=0.0ms/s refault_halt=false thermal_tier=0 bg_cpuset=auto
 Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
@@ -190,12 +194,13 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
   </picture>
 </p>
 
-На Linux привилегии разделены между двумя процессами:
+На Linux привилегии разделены между тремя процессами:
 
 | Компонент | Ответственность |
 | --- | --- |
 | **`syszen`** | Непривилегированный пользовательский демон, CLI, TUI и Cockpit. Спит в `epoll`, управляет только пользовательским поддеревом cgroup v2 и публикует локальную телеметрию. |
 | **`syszen-helper`** | Привилегированный помощник, запускаемый systemd socket activation по требованию. Проверяет вызывающего по `SO_PEERCRED`, строго валидирует каждый запрос по команде до побочных эффектов и ограничивает флуд дорогих команд, не задерживая ping, heartbeat владельца и restore; выполняет только allowlisted действия, откатывает их по таймауту, отключению или сигналу, а после crash восстанавливает аппаратные значения из persistent journal до приёма клиентов. Сокет `0666` нужен per-user демону без выделенной группы `syszen` и компенсируется авторизацией каждой команды, owner/heartbeat-моделью, строгой валидацией и лимитами. |
+| **`syszen-net-helper`** | Отдельный привилегированный сетевой помощник, запускаемый systemd socket activation только для opt-in Network Guard. Имеет только `CAP_NET_ADMIN` без `CAP_SYS_ADMIN`; сокет `0660` в группе `syszen-net`, и сверх группы вызывающий проверяется по kernel-данным (`SO_PEERCRED`, живой владелец `/proc/<pid>`, сессия с лидером того же uid, свой `user.slice/user-<uid>.slice/`), затем — owner/heartbeat и rate limits. Принимает ограниченное typed desired state без команд, путей и shell от клиента и сам выводит фиксированные argv `tc`/`nft`/`ip`/`iw`. Перед мутацией пишет journal intent/before/readback и per-mechanism progress в `/var/lib/syszen/net-state`; чужие qdisc/nft/RPS/Wi-Fi значения не перезаписывает, исходный qdisc восстанавливает с точными параметрами и handle, а свои изменения откатывает при выходе из Gaming, dry-run, отключении конфига, heartbeat timeout, сигнале или crash recovery. |
 
 Подробный разбор: [docs/NEXT_LEVEL_ARCHITECTURE.md](docs/NEXT_LEVEL_ARCHITECTURE.md).
 
@@ -228,17 +233,17 @@ systemctl --user reload syszen.service
 | `aggressive` *(по умолчанию)* | `40%` / `28%` / `50%` | `2x` / `2x` / `2x` | `0.6x` | `<= 7` дней |
 | `extreme` *(opt-in)* | `46%` / `34%` / `56%` | `4x` / `3x` / `3x` | `0.3x` | `<= 3` дней |
 
-В Gaming mode устойчиво активный обычный `Background` scope получает дозу на ступень мягче (`aggressive` → `balanced`, `extreme` → `aggressive`), если по уже собираемым cgroup-счётчикам за окно не короче 5 секунд видна умеренная CPU-нагрузка либо CPU вместе с I/O или `memory.high` events. Пороги входа не изменены, а более низкие пороги выхода не дают профилю флаппить около границы; очень тяжёлый scope, deferrable scope, `Indexer`, `Game` и `Protected` этим смягчением не затрагиваются, новых циклов опроса не добавляется. Profile sampling каждые 10 секунд и сохранение каждые 60 секунд используют отдельные таймеры и не сдвигают друг друга. Stutter-clamp применяется только если он реально снижает текущий effective CPU/IO weight, а отменённая, просроченная или не давшая заметного улучшения verification ставит scope на 5-минутный cooldown вместо повторения шумового эксперимента. Reconciliation safety: смешанный Indexer+Background scope не получает базовый freeze, Stutter expiry ведётся отдельно для CPU и IO, неэффективный clamp снимается сразу после verification, а неудачная очистка overlay/cpuset и подавленные PolicyMemory/неудачный DirectReclaim получают bounded retry/backoff без потери tracking и без разрушения sustained-active baseline; дозы aggressive не ослаблены.
+В Gaming mode обычный `Background` scope, не являющийся единогласно deferrable, всегда ограничен balanced-профилем: видимое окно второго монитора может выглядеть idle по счётчикам ровно до момента alt-tab, поэтому sustained-active не используется как прокси видимости. Единогласно deferrable scope и `Indexer` получают настроенный профиль и жёсткие дозы; для обычного `Background` stutter CPU/IO weight не опускается ниже 20/40, IO-fallback сохраняет floor 64/32, 32/16 или 16/8 МиБ/с по эскалации, direct reclaim ограничен 64 МиБ, thermal cap не ниже 20, а dynamic `memory.high` применяется только к scope, все процессы которого idle не менее 60 секунд и который не sustained-active, с floor 512 МиБ и снятием clamp при недавней активности. Новых циклов опроса не добавляется. Profile sampling каждые 10 секунд и сохранение каждые 60 секунд используют отдельные таймеры и не сдвигают друг друга. Stutter-clamp применяется только если он реально снижает текущий effective CPU/IO weight, а отменённая, просроченная или не давшая заметного улучшения verification ставит scope на 5-минутный cooldown вместо повторения шумового эксперимента. Reconciliation safety: смешанный Indexer+Background scope не получает базовый freeze, Stutter expiry ведётся отдельно для CPU и IO, неэффективный clamp снимается сразу после verification, а неудачная очистка overlay/cpuset и подавленные PolicyMemory/неудачный DirectReclaim получают bounded retry/backoff без потери tracking и без разрушения sustained-active baseline; жёсткие дозы aggressive/extreme сохранены только для `Indexer` и единогласно deferrable работы.
 
-Ключевые опции `v1.2`: `aggressiveness`, `enable_thp_tuning`, `enable_ready_room`, `enable_janitor`, `deferrable_whitelist`. Фиксированные пороги (`low_mem_cold_mb`, `low_mem_pageout_mb`, `pregame_flush_avail_mb` > 0) перекрывают автошкалу профиля.
+Ключевые опции: `aggressiveness`, `enable_thp_tuning`, `enable_ready_room`, `enable_janitor`, `deferrable_whitelist`; Network Guard добавляет opt-in `enable_network_guard` и независимые `net_priority`, `net_wifi_latency`, `net_rps_steering`, `net_bufferbloat_guard`, `net_up_mbps`, `net_down_mbps`, `net_probe_target`. Фиксированные пороги (`low_mem_cold_mb`, `low_mem_pageout_mb`, `pregame_flush_avail_mb` > 0) перекрывают автошкалу профиля.
 
 ## Безопасность
 
 - Пользовательский демон не требует root и управляет только собственным cgroup-поддеревом.
-- Helper проверяет вызывающего через `SO_PEERCRED`, `pidfd` и `starttime`, работает в systemd-песочнице и принимает только разрешённые команды.
+- Helpers проверяют вызывающего через `SO_PEERCRED` и работают в systemd-песочницах: `syszen-helper` дополнительно использует `pidfd` и `starttime`, а отдельный `syszen-net-helper` имеет только `CAP_NET_ADMIN`, принимает ограниченное typed desired state без команд, путей и shell от клиента и выполняет только фиксированные сетевые операции.
 - Web Cockpit слушает только `127.0.0.1`, проверяет `Host` и токен, а также отдаёт строгий Content-Security-Policy.
 - syszen не инжектит DLL или `LD_PRELOAD`, не использует `ptrace`, Vulkan-слои и чтение памяти игр.
-- Настройки тюнинга откатываются через RAII при выходе, отключении helper или получении сигнала. Перед первой мутацией Linux-демон записывает write-ahead журнал cgroup в runtime-каталог: `boot_id`, identity scope (относительный путь плюс `st_dev`/`st_ino`), оригиналы и намеренные значения полей, `io.latency`/`io.max` и `cpuset.cpus`. После `SIGKILL` или crash следующий запуск до новой политики восстанавливает только значения, всё ещё равные записанным syszen; чужие изменения и пересозданный scope с тем же путём не трогаются, а неудачный restore остаётся pending для повторной попытки. Helper аналогично хранит оригиналы EPP, AMD GPU level/profile, watermark и THP в `/var/lib/syszen/hw-state` (`StateDirectory`, режим `0600`, проверка `boot_id`) и не применяет boost, если журнал нельзя записать. `dma_latency` не журналируется: ограничение снимается ядром при закрытии fd. Неизменный apply журнал не переписывает, новых циклов опроса не добавляется; в `dry_run` recovery откладывается до выхода из dry-run.
+- Настройки тюнинга откатываются через RAII при выходе, отключении helper или получении сигнала. Перед первой мутацией Linux-демон записывает write-ahead журнал cgroup в runtime-каталог: `boot_id`, identity scope (относительный путь плюс `st_dev`/`st_ino`), оригиналы и намеренные значения полей, `io.latency`/`io.max` и `cpuset.cpus`. После `SIGKILL` или crash следующий запуск до новой политики восстанавливает только значения, всё ещё равные записанным syszen; чужие изменения и пересозданный scope с тем же путём не трогаются, а неудачный restore остаётся pending для повторной попытки. Helper аналогично хранит оригиналы EPP, AMD GPU level/profile, watermark и THP в `/var/lib/syszen/hw-state` (`StateDirectory`, режим `0600`, проверка `boot_id`) и не применяет boost, если журнал нельзя записать. `dma_latency` не журналируется: ограничение снимается ядром при закрытии fd. Неизменный apply журнал не переписывает, новых циклов опроса не добавляется; в `dry_run` recovery откладывается до выхода из dry-run. Network Guard аналогично журналирует intent/before/readback и прогресс по каждому механизму в `/var/lib/syszen/net-state`, не перезаписывает чужие qdisc/nft/RPS/Wi-Fi значения и при конфликте переходит в Degraded вместо борьбы с администратором; исходный root qdisc восстанавливается с точными параметрами и handle, а свои изменения откатываются при выходе из Gaming, dry-run, отключении конфига, heartbeat timeout и shutdown.
 
 Модель угроз и порядок сообщения об уязвимостях: [SECURITY.md](SECURITY.md).
 
@@ -254,7 +259,7 @@ systemctl --user reload syszen.service
 <details>
 <summary><strong>Нужен ли root?</strong></summary>
 
-Основной демон работает от обычного пользователя. Root нужен для установки и запуска небольшого системного helper, который выполняет ограниченный набор привилегированных действий по требованию.
+Основной демон работает от обычного пользователя. Root нужен для установки и запуска небольших системных helper, которые выполняют ограниченные наборы привилегированных аппаратных и сетевых действий по требованию.
 
 </details>
 

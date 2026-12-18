@@ -45,6 +45,7 @@ fn print_help() {
     println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
     println!("  why                 explain the latest freeze from the in-memory black box");
     println!("  bench               reproducible ABBA scheduler contention benchmark");
+    println!("  net <action>        network status | bench (TCP connect ABBA contention)");
     println!("  report              anonymized Markdown system report for GitHub Issues");
     println!();
     println!("{}", paint(ui.color, "1;36", "Config & Maintenance"));
@@ -103,12 +104,12 @@ fn run() -> i32 {
                 return 0;
             }
             "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "why"
-            | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "clean"
-            | "daemon" | "help" => {
+            | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "net"
+            | "clean" | "daemon" | "help" => {
                 if command.is_some() {
                     if matches!(
                         command.as_deref(),
-                        Some("explain" | "config" | "completions" | "export-html")
+                        Some("explain" | "config" | "completions" | "export-html" | "net")
                     ) && extra_arg.is_none()
                     {
                         extra_arg = Some(arg);
@@ -123,7 +124,7 @@ fn run() -> i32 {
             other => {
                 if matches!(
                     command.as_deref(),
-                    Some("explain" | "config" | "completions" | "export-html")
+                    Some("explain" | "config" | "completions" | "export-html" | "net")
                 ) && !other.starts_with('-')
                     && extra_arg.is_none()
                 {
@@ -159,6 +160,7 @@ fn run() -> i32 {
         "ui" => cli::cmd_ui(port),
         "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
         "bench" => cli::cmd_bench(json),
+        "net" => cli::cmd_net(&cfg, extra_arg.as_deref().unwrap_or("status"), json),
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
         "daemon" => daemon::run_daemon(cfg, foreground),
         _ => 2,

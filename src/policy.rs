@@ -8,6 +8,9 @@ use crate::clean::{
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
+use crate::net::{
+    normalize_user_scope, send_net_guard, NetGuardCommand, NetGuardDesired, NET_MAX_SCOPES,
+};
 use crate::procfs::{
     list_tids_into, read_proc_exe_into, read_proc_pss_into, ProcEntry, ProcfsScratch,
 };
@@ -18,8 +21,8 @@ use crate::proto::{
     HW_FLAG_WATERMARK,
 };
 use crate::state::{
-    AdvisedSnapshot, HelperSnapshot, LastActionSnapshot, RefaultSnapshot, ScopeSnapshot,
-    StateSnapshot, ThermalSnapshot, ZramSnapshot,
+    AdvisedSnapshot, HelperSnapshot, LastActionSnapshot, NetSnapshot, RefaultSnapshot,
+    ScopeSnapshot, StateSnapshot, ThermalSnapshot, ZramSnapshot,
 };
 use crate::stutter::{
     read_target_schedstat_ns, StutterActionKind, StutterIncident, StutterSample, StutterShares,
@@ -31,7 +34,8 @@ use crate::sys::{
     seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
 };
 use crate::topology::{
-    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask_with_target, IrqMonitor,
+    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask,
+    pick_bg_cpumask_with_target, IrqMonitor,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -66,6 +70,9 @@ const PSS_TTL_CALM_MS: u64 = 15_000;
 const PSS_TTL_ACTIVE_MS: u64 = 4_000;
 const PSS_REFRESH_CALM: usize = 8;
 const PSS_REFRESH_ACTIVE: usize = 4;
+const NET_GUARD_DEBOUNCE_MS: u64 = 2_000;
+const NET_GUARD_HEARTBEAT_MS: u64 = 20_000;
+const NET_GUARD_RETRY_MS: u64 = 5_000;
 
 fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_ms: u64) -> bool {
     match pending_at_ms {
@@ -401,6 +408,31 @@ pub struct PolicyEngine {
     ioprio_applied_ms: HashMap<(i32, u64), u64>,
     hardware_applied: bool,
     last_hw_heartbeat_ms: u64,
+    net_guard_connected: bool,
+    net_guard_applied: bool,
+    net_guard_degraded: bool,
+    // The last apply outcome is uncertain (transport timeout/error after
+    // the request may have reached the helper). The desired state is
+    // recorded as possibly applied so exit/shutdown restore it and the
+    // next heartbeat reconciles instead of forgetting it.
+    net_guard_unknown: bool,
+    net_guard_retry_attempts: u8,
+    net_guard_scopes_skipped: usize,
+    net_guard_key: String,
+    net_guard_key_id: String,
+    net_guard_pending_key: String,
+    net_guard_pending_since_ms: u64,
+    net_guard_interface: String,
+    net_guard_priority: bool,
+    net_guard_wifi_latency: bool,
+    net_guard_rps_mask: u128,
+    net_guard_bufferbloat_guard: bool,
+    net_guard_scopes: usize,
+    net_guard_calls_ok: u64,
+    net_guard_calls_err: u64,
+    net_guard_last_error: String,
+    net_guard_backoff_until_ms: u64,
+    net_guard_last_heartbeat_ms: u64,
     thermal_throttled: bool,
     thermal_prev: Option<(u64, f64)>,
     thermal_slope_c_s: f64,
@@ -523,6 +555,27 @@ impl PolicyEngine {
             ioprio_applied_ms: HashMap::new(),
             hardware_applied: false,
             last_hw_heartbeat_ms: 0,
+            net_guard_connected: false,
+            net_guard_applied: false,
+            net_guard_degraded: false,
+            net_guard_unknown: false,
+            net_guard_retry_attempts: 0,
+            net_guard_scopes_skipped: 0,
+            net_guard_key: String::new(),
+            net_guard_key_id: String::new(),
+            net_guard_pending_key: String::new(),
+            net_guard_pending_since_ms: 0,
+            net_guard_interface: String::new(),
+            net_guard_priority: false,
+            net_guard_wifi_latency: false,
+            net_guard_rps_mask: 0,
+            net_guard_bufferbloat_guard: false,
+            net_guard_scopes: 0,
+            net_guard_calls_ok: 0,
+            net_guard_calls_err: 0,
+            net_guard_last_error: String::new(),
+            net_guard_backoff_until_ms: 0,
+            net_guard_last_heartbeat_ms: 0,
             thermal_throttled: false,
             thermal_prev: None,
             thermal_slope_c_s: 0.0,
@@ -657,6 +710,11 @@ impl PolicyEngine {
         }
     }
 
+    /// Hard clamps are reserved for Indexer and unanimously deferrable
+    /// scopes. An ordinary Background scope may be the visible window on
+    /// the second monitor or the alt-tab target, and Linux gives no
+    /// reliable visible-window signal here, so it only ever receives
+    /// doses with an interactive throughput floor.
     fn hard_clamp_eligible(&self, cgroup: &str) -> bool {
         self.active_roles.iter().any(|(scope, role)| {
             scope == cgroup
@@ -665,9 +723,11 @@ impl PolicyEngine {
     }
 
     fn ordinary_background(&self, cgroup: &str) -> bool {
-        self.active_roles.iter().any(|(scope, role)| {
-            scope == cgroup && *role == Role::Background && !self.deferrable_scopes.contains(cgroup)
-        })
+        !self.deferrable_scopes.contains(cgroup)
+            && self
+                .active_roles
+                .iter()
+                .any(|(scope, role)| scope == cgroup && *role == Role::Background)
     }
 
     fn scope_sustained_active(&self, cgroup: &str, now_ms: u64) -> bool {
@@ -793,19 +853,30 @@ impl PolicyEngine {
         }
         let hard = self.hard_clamp_eligible(cgroup);
         if !hard && !self.ordinary_background(cgroup) {
+            // Unknown or protected role: fail closed rather than guessing
+            // a dose for a scope the policy no longer tracks.
             return false;
         }
         let devices = self.cgroup_mgr.io_devices(cgroup);
         if devices.is_empty() {
             return false;
         }
-        let (read_mib, write_mib, read_iops, write_iops, latency_us) = match (hard, escalation) {
-            (true, 0) => (8, 4, 1_000, 500, 150_000),
-            (true, 1) => (4, 2, 500, 250, 250_000),
-            (true, _) => (2, 1, 250, 125, 400_000),
-            (false, 0) => (64, 32, 4_000, 2_000, 50_000),
-            (false, 1) => (32, 16, 2_000, 1_000, 75_000),
-            (false, _) => (16, 8, 1_000, 500, 100_000),
+        // An ordinary Background scope can be the browser on the second
+        // monitor. Its floor stays well above interactive use even at
+        // the top escalation; only Indexer/deferrable work gets the hard
+        // caps that really stop bulk IO from stalling the game.
+        let (read_mib, write_mib, read_iops, write_iops, latency_us) = if hard {
+            match escalation {
+                0 => (8, 4, 1_000, 500, 150_000),
+                1 => (4, 2, 500, 250, 250_000),
+                _ => (2, 1, 250, 125, 400_000),
+            }
+        } else {
+            match escalation {
+                0 => (64, 32, 4_000, 2_000, 50_000),
+                1 => (32, 16, 2_000, 1_000, 75_000),
+                _ => (16, 8, 1_000, 500, 100_000),
+            }
         };
         let limits = IoLimits {
             rbps: Some(read_mib * MIB),
@@ -1062,6 +1133,9 @@ impl PolicyEngine {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
         self.cfg = cfg;
+        if (self.cfg.dry_run || !self.cfg.enable_network_guard) && self.net_guard_needs_restore() {
+            self.restore_network_guard(now_monotonic_ms(), true);
+        }
         if !self.cfg.enable_janitor {
             self.pending_clean_at_ms = None;
         }
@@ -1311,6 +1385,7 @@ impl PolicyEngine {
 
         self.update_predictive_psi(now_ms, metrics, procs, &roles);
         self.update_topology_steering(now_ms, procs, &roles);
+        self.update_network_guard(now_ms, metrics, procs, &roles);
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
         self.observe_stutter_sample(now_ms, metrics, procs, &roles);
@@ -1603,12 +1678,12 @@ impl PolicyEngine {
                                             );
                                             if dec.allow {
                                                 self.action_backoff.remove(&backoff_key);
+                                                let ordinary = self.ordinary_background(&cg);
                                                 let cap = match dec.escalation_level {
                                                     0 => 20,
                                                     1 => 15,
                                                     _ => 10,
                                                 };
-                                                let ordinary = self.ordinary_background(&cg);
                                                 let cap = if ordinary { cap.max(20) } else { cap };
                                                 let applied =
                                                     if self.cgroup_mgr.cpu_controls_effective() {
@@ -1733,12 +1808,12 @@ impl PolicyEngine {
                                             );
                                             if dec.allow {
                                                 self.action_backoff.remove(&backoff_key);
+                                                let ordinary = self.ordinary_background(&cg);
                                                 let cap = match dec.escalation_level {
                                                     0 => 40,
                                                     1 => 20,
                                                     _ => 10,
                                                 };
-                                                let ordinary = self.ordinary_background(&cg);
                                                 let cap = if ordinary { cap.max(40) } else { cap };
                                                 let applied =
                                                     if self.cgroup_mgr.io_weight_effective() {
@@ -2361,6 +2436,295 @@ impl PolicyEngine {
         self.refresh_active_bg_cpuset();
     }
 
+    fn net_guard_needs_restore(&self) -> bool {
+        self.net_guard_applied || self.net_guard_unknown || !self.net_guard_key.is_empty()
+    }
+
+    fn net_guard_schedule_retry(&mut self, now_ms: u64) -> u64 {
+        let shift = self.net_guard_retry_attempts.min(4);
+        let delay = NET_GUARD_RETRY_MS.saturating_mul(1u64 << shift).min(60_000);
+        self.net_guard_retry_attempts = self.net_guard_retry_attempts.saturating_add(1);
+        self.net_guard_backoff_until_ms = now_ms.saturating_add(delay);
+        delay
+    }
+
+    fn record_net_guard_desired(&mut self, desired: &NetGuardDesired, key: String, now_ms: u64) {
+        self.net_guard_key = key;
+        self.net_guard_key_id = desired.key_id();
+        self.net_guard_pending_key.clear();
+        self.net_guard_interface = desired.interface.clone();
+        self.net_guard_priority = desired.priority;
+        self.net_guard_wifi_latency = desired.wifi_latency;
+        self.net_guard_rps_mask = desired.rps_mask;
+        self.net_guard_bufferbloat_guard = desired.bufferbloat_guard;
+        self.net_guard_scopes = desired.scopes.len();
+        self.net_guard_last_heartbeat_ms = now_ms;
+    }
+
+    fn clear_net_guard_recorded_state(&mut self) {
+        self.net_guard_key.clear();
+        self.net_guard_key_id.clear();
+        self.net_guard_interface.clear();
+        self.net_guard_priority = false;
+        self.net_guard_wifi_latency = false;
+        self.net_guard_rps_mask = 0;
+        self.net_guard_bufferbloat_guard = false;
+        self.net_guard_scopes = 0;
+    }
+
+    fn net_guard_desired(
+        &mut self,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        roles: &[Role],
+    ) -> Option<NetGuardDesired> {
+        self.net_guard_scopes_skipped = 0;
+        if !self.cfg.enable_network_guard
+            || self.cfg.dry_run
+            || self.mode != Mode::Gaming
+            || !metrics.net.present
+            || !metrics.net.carrier
+        {
+            return None;
+        }
+        let topo = cached_topology();
+        let fg_hot = self.read_fg_hot_cpumask(procs, roles);
+        let irq_affinity_mask = parse_cpulist_mask(&metrics.net.irq_affinity);
+        let irq_hot = if irq_affinity_mask.count_ones() == 1 {
+            irq_affinity_mask
+        } else {
+            0
+        };
+        let (bg_mask, _) = pick_bg_cpumask(topo, topo.online_mask, fg_hot, irq_hot);
+        let same_interface =
+            self.net_guard_applied && self.net_guard_interface == metrics.net.interface;
+        let rps_mask = if self.cfg.net_rps_steering && metrics.net.rx_queues == 1 {
+            if same_interface && self.net_guard_rps_mask != 0 {
+                self.net_guard_rps_mask
+            } else {
+                bg_mask
+            }
+        } else {
+            0
+        };
+        let uid = current_uid();
+        let mut scopes = Vec::new();
+        let mut scopes_skipped = 0usize;
+        if self.cfg.net_priority {
+            for (scope, role) in &self.active_roles {
+                if matches!(role, Role::Background | Role::Indexer)
+                    && self.deferrable_scopes.contains(scope.as_str())
+                {
+                    match normalize_user_scope(scope, uid) {
+                        Some(full) => scopes.push(full),
+                        None => scopes_skipped = scopes_skipped.saturating_add(1),
+                    }
+                }
+            }
+            scopes.sort();
+            scopes.dedup();
+            if scopes.len() > NET_MAX_SCOPES {
+                scopes_skipped = scopes_skipped.saturating_add(scopes.len() - NET_MAX_SCOPES);
+                scopes.truncate(NET_MAX_SCOPES);
+            }
+        }
+        self.net_guard_scopes_skipped = scopes_skipped;
+        let desired = NetGuardDesired {
+            interface: metrics.net.interface.clone(),
+            ifindex: metrics.net.ifindex,
+            priority: self.cfg.net_priority || self.cfg.net_bufferbloat_guard,
+            wifi_latency: self.cfg.net_wifi_latency && metrics.net.wireless,
+            rps_mask,
+            bufferbloat_guard: self.cfg.net_bufferbloat_guard,
+            up_mbps: self.cfg.net_up_mbps,
+            down_mbps: self.cfg.net_down_mbps,
+            scopes,
+        };
+        if !desired.priority
+            && !desired.wifi_latency
+            && desired.rps_mask == 0
+            && !desired.bufferbloat_guard
+        {
+            return None;
+        }
+        desired.validate().then_some(desired)
+    }
+
+    fn update_network_guard(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        roles: &[Role],
+    ) {
+        let Some(desired) = self.net_guard_desired(metrics, procs, roles) else {
+            self.net_guard_pending_key.clear();
+            if self.net_guard_needs_restore() {
+                self.restore_network_guard(now_ms, false);
+            }
+            return;
+        };
+        let key = desired.canonical_key();
+        if (self.net_guard_applied || self.net_guard_unknown) && self.net_guard_key == key {
+            self.net_guard_pending_key.clear();
+            if (self.net_guard_unknown
+                || self.net_guard_degraded
+                || now_ms.saturating_sub(self.net_guard_last_heartbeat_ms)
+                    >= NET_GUARD_HEARTBEAT_MS)
+                && now_ms >= self.net_guard_backoff_until_ms
+            {
+                self.apply_network_guard(now_ms, desired, key);
+            }
+            return;
+        }
+        if self.net_guard_pending_key != key {
+            self.net_guard_pending_key = key;
+            self.net_guard_pending_since_ms = now_ms;
+            return;
+        }
+        if now_ms.saturating_sub(self.net_guard_pending_since_ms) < NET_GUARD_DEBOUNCE_MS
+            || now_ms < self.net_guard_backoff_until_ms
+        {
+            return;
+        }
+        self.apply_network_guard(now_ms, desired, key);
+    }
+
+    fn apply_network_guard(&mut self, now_ms: u64, desired: NetGuardDesired, key: String) {
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000));
+        let desired_key_id = desired.key_id();
+        match send_net_guard(&NetGuardCommand::Apply(desired.clone()), timeout) {
+            Ok(response) => {
+                self.net_guard_connected = true;
+                let held_desired = response.key_id == desired_key_id;
+                let held_previous =
+                    !response.key_id.is_empty() && response.key_id == self.net_guard_key_id;
+                if response.ok && response.applied && held_desired {
+                    self.net_guard_applied = true;
+                    self.net_guard_degraded = response.degraded;
+                    self.net_guard_unknown = false;
+                    self.net_guard_calls_ok = self.net_guard_calls_ok.saturating_add(1);
+                    if response.degraded {
+                        self.net_guard_last_error = response.message.clone();
+                        let delay = self.net_guard_schedule_retry(now_ms);
+                        self.record_net_guard_desired(&desired, key, now_ms);
+                        self.net_guard_last_heartbeat_ms =
+                            now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
+                    } else {
+                        self.net_guard_last_error.clear();
+                        self.net_guard_retry_attempts = 0;
+                        self.net_guard_backoff_until_ms = 0;
+                        self.record_net_guard_desired(&desired, key, now_ms);
+                    }
+                    return;
+                }
+                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
+                self.net_guard_last_error = if response.applied && !held_desired && !held_previous {
+                    "owner_conflict".to_string()
+                } else if response.ok {
+                    "unexpected_response".to_string()
+                } else {
+                    response.message.clone()
+                };
+                if held_desired {
+                    self.record_net_guard_desired(&desired, key, now_ms);
+                    self.net_guard_applied = response.applied;
+                    self.net_guard_degraded = true;
+                    self.net_guard_unknown = !response.applied;
+                } else if held_previous {
+                    self.net_guard_applied = response.applied;
+                    self.net_guard_degraded = true;
+                    self.net_guard_unknown = !response.applied;
+                } else {
+                    self.net_guard_applied = false;
+                    self.net_guard_degraded = response.degraded || response.applied;
+                    self.net_guard_unknown = false;
+                    self.clear_net_guard_recorded_state();
+                }
+                let delay = self.net_guard_schedule_retry(now_ms);
+                if self.net_guard_applied || self.net_guard_unknown {
+                    self.net_guard_last_heartbeat_ms =
+                        now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
+                }
+            }
+            Err(error) => {
+                self.net_guard_connected = false;
+                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
+                self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
+                self.record_net_guard_desired(&desired, key, now_ms);
+                self.net_guard_applied = true;
+                self.net_guard_degraded = true;
+                self.net_guard_unknown = true;
+                let delay = self.net_guard_schedule_retry(now_ms);
+                self.net_guard_last_heartbeat_ms =
+                    now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
+            }
+        }
+    }
+
+    fn restore_network_guard(&mut self, now_ms: u64, force: bool) -> bool {
+        if !self.net_guard_needs_restore() {
+            return true;
+        }
+        if !force && now_ms < self.net_guard_backoff_until_ms {
+            return false;
+        }
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000));
+        match send_net_guard(&NetGuardCommand::Restore, timeout) {
+            Ok(response)
+                if response.ok
+                    && !response.applied
+                    && !response.degraded
+                    && response.key_id.is_empty() =>
+            {
+                self.net_guard_connected = true;
+                self.net_guard_applied = false;
+                self.net_guard_degraded = false;
+                self.net_guard_unknown = false;
+                self.net_guard_scopes_skipped = 0;
+                self.clear_net_guard_recorded_state();
+                self.net_guard_pending_key.clear();
+                self.net_guard_calls_ok = self.net_guard_calls_ok.saturating_add(1);
+                self.net_guard_last_error.clear();
+                self.net_guard_retry_attempts = 0;
+                self.net_guard_backoff_until_ms = 0;
+                true
+            }
+            Ok(response) => {
+                self.net_guard_connected = true;
+                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
+                self.net_guard_last_error = response.message.clone();
+                let held_ours =
+                    !response.key_id.is_empty() && response.key_id == self.net_guard_key_id;
+                if held_ours || (response.applied && response.key_id.is_empty()) {
+                    self.net_guard_applied = response.applied;
+                    self.net_guard_degraded = true;
+                    self.net_guard_unknown = !response.applied;
+                } else {
+                    self.net_guard_applied = false;
+                    self.net_guard_degraded = response.degraded || response.applied;
+                    self.net_guard_unknown = false;
+                    self.clear_net_guard_recorded_state();
+                    self.net_guard_pending_key.clear();
+                }
+                self.net_guard_schedule_retry(now_ms);
+                false
+            }
+            Err(error) => {
+                self.net_guard_connected = false;
+                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
+                self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
+                if !self.net_guard_key.is_empty() {
+                    self.net_guard_applied = true;
+                }
+                self.net_guard_degraded = true;
+                self.net_guard_unknown = true;
+                self.net_guard_schedule_retry(now_ms);
+                false
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if self.shutdown_done {
             return;
@@ -2376,6 +2740,9 @@ impl PolicyEngine {
                     .set_memory_high(&cgroup, ClampSource::DynamicMemory, None);
             }
             self.cgroup_mgr.restore_all();
+        }
+        if self.net_guard_needs_restore() {
+            self.restore_network_guard(now_monotonic_ms(), true);
         }
         if self.hardware_applied {
             let req = HelperRequest::new(HelperCmd::SetGamingHw);
@@ -3570,10 +3937,10 @@ impl PolicyEngine {
                 .filter(|(_, role)| *role == Role::Background)
                 .map(|(cgroup, _)| cgroup.as_str()),
         );
-        // Dynamic memory.high is for idle bloated scopes under pressure.
-        // A recently active or sustained-active scope may be the visible
-        // second-monitor app; excluding it here also clears an existing
-        // dynamic clamp through the retained-scope reconciliation below.
+        // A scope with any recent or sustained activity may be the
+        // visible browser or chat on the second monitor. Excluding it
+        // from both retained and new clamps means activity also releases
+        // an existing dynamic clamp through the reconciliation below.
         let mut active_scopes: HashSet<&str> = HashSet::with_capacity(candidates.len().min(64));
         active_scopes.extend(
             candidates
@@ -3870,9 +4237,8 @@ impl PolicyEngine {
                 let active_roles = std::mem::take(&mut self.active_roles);
                 for (cg, role) in &active_roles {
                     if *role == Role::Background {
-                        // A potentially visible ordinary Background scope
-                        // keeps the Balanced weight floor even under the
-                        // thermal horizon; deferrable work can go lower.
+                        // active_roles is taken here, so deferrable_scopes
+                        // is the reliable ordinary/deferrable distinction.
                         let cap = if self.deferrable_scopes.contains(cg) {
                             cap_w
                         } else {
@@ -4606,6 +4972,21 @@ impl PolicyEngine {
                 cpu_temp_c_x10: (cpu_temp * 10.0).round() as i32,
                 throttled: self.thermal_throttled,
             },
+            net: NetSnapshot {
+                enabled: self.cfg.enable_network_guard,
+                connected: self.net_guard_connected,
+                applied: self.net_guard_applied,
+                degraded: self.net_guard_degraded || self.net_guard_scopes_skipped > 0,
+                interface: self.net_guard_interface.clone(),
+                priority: self.net_guard_priority,
+                wifi_latency: self.net_guard_wifi_latency,
+                rps_mask: format!("{:x}", self.net_guard_rps_mask),
+                bufferbloat_guard: self.net_guard_bufferbloat_guard,
+                scopes: self.net_guard_scopes,
+                calls_ok: self.net_guard_calls_ok,
+                calls_err: self.net_guard_calls_err,
+                last_error: self.net_guard_last_error.clone(),
+            },
             learned_profiles: self.profiles.len(),
             scopes,
             last_action: self.last_action.clone(),
@@ -5268,10 +5649,11 @@ fn sustained_active_background(delta: &ScopeDelta, was_active: bool) -> bool {
 }
 
 fn background_profile(profile: Aggressiveness, all_deferrable: bool) -> Aggressiveness {
-    // Linux gives no reliable visible-window signal here. An ordinary
-    // Background scope may be the second-monitor app or alt-tab target,
-    // so its base dose is capped at Balanced even when it looks idle;
-    // only unanimously deferrable work receives the configured profile.
+    // Sustained activity is not a safe proxy for visibility: an idle
+    // window on the second monitor still has to answer alt-tab at once,
+    // and its counters only look active after the user already waited.
+    // Ordinary Background therefore always keeps the balanced dose,
+    // while unanimously deferrable work gets the configured profile.
     if all_deferrable {
         profile
     } else {
@@ -5779,8 +6161,8 @@ mod tests {
             fs::read_to_string(root.join(scope).join("cpuset.cpus")).unwrap(),
             ""
         );
-        // The same ordinary scope keeps a high IO throughput floor even
-        // at the top stutter escalation.
+        // The same ordinary scope gets only the soft IO floor, even at
+        // the top escalation, and expiry restores io.max/io.latency.
         assert!(engine.apply_stutter_io_fallback(scope, 2, 9_500));
         let io_max = fs::read_to_string(root.join(scope).join("io.max")).unwrap();
         assert!(io_max.contains("rbps=16777216"), "{io_max}");
@@ -6326,7 +6708,7 @@ mod tests {
             .clamp_levels
             .insert("app.slice/bg.scope".to_string(), (256 * MIB, 512 * MIB, 0));
         engine.active_roles = vec![("app.slice/bg.scope".to_string(), Role::Protected)];
-        let candidates = vec![Candidate {
+        let mut candidates = vec![Candidate {
             pid: 1,
             starttime: 1,
             comm: "helium",
@@ -6350,17 +6732,8 @@ mod tests {
         // potentially visible browser scope. It applies only after the
         // scope is idle, and activity clears the clamp again.
         engine.active_roles = vec![("app.slice/bg.scope".to_string(), Role::Background)];
-        let mut candidates = vec![Candidate {
-            pid: 1,
-            starttime: 1,
-            comm: "helium",
-            cgroup: "app.slice/bg.scope",
-            role: Role::Background,
-            resident_pss_kb: 800 * 1024,
-            anon_pss_kb: 800 * 1024,
-            file_pss_kb: 0,
-            idle_ms: 0,
-        }];
+        candidates[0].role = Role::Background;
+        candidates[0].idle_ms = 0;
         engine.apply_dynamic_memory_high(&candidates);
         assert!(engine.clamped_cgroups.is_empty());
         assert_eq!(
@@ -7007,6 +7380,8 @@ mod tests {
         assert_eq!(stutter_weight_dose(20, 20, 1), Some(10));
         assert_eq!(stutter_weight_dose(5, 20, 1), Some(2));
         assert_eq!(stutter_weight_dose(1, 20, 1), None);
+        // Ordinary Background floors: a dose may land on the floor but
+        // never below it, so an already-floored weight is left alone.
         assert_eq!(stutter_weight_dose(100, 20, 20), Some(20));
         assert_eq!(stutter_weight_dose(20, 20, 20), None);
         assert_eq!(stutter_weight_dose(100, 40, 40), Some(40));

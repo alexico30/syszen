@@ -54,8 +54,11 @@ jobs:
           make install-system DESTDIR="$root" PREFIX=/usr BINDIR=/usr/bin
           test -x "$root/usr/bin/syszen"
           test -x "$root/usr/bin/syszen-helper"
+          test -x "$root/usr/bin/syszen-net-helper"
           test -f "$root/usr/lib/systemd/system/syszen-helper.socket"
+          test -f "$root/usr/lib/systemd/system/syszen-net-helper.socket"
           grep -qx 'ExecStart=/usr/bin/syszen-helper' "$root/usr/lib/systemd/system/syszen-helper.service"
+          grep -qx 'ExecStart=/usr/bin/syszen-net-helper' "$root/usr/lib/systemd/system/syszen-net-helper.service"
           grep -qx 'ExecStart=/usr/bin/syszen daemon --foreground' "$root/usr/lib/systemd/user/syszen.service"
           test -f "$root/etc/syszen.conf.example"
           if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
@@ -66,7 +69,11 @@ jobs:
           make uninstall-system DESTDIR="$root" PREFIX=/usr BINDIR=/usr/bin
           test ! -e "$root/usr/bin/syszen"
           test ! -e "$root/usr/bin/syszen-helper"
+          test ! -e "$root/usr/bin/syszen-net-helper"
+          test ! -e "$root/usr/lib/systemd/system/syszen-helper.socket"
           test ! -e "$root/usr/lib/systemd/system/syszen-helper.service"
+          test ! -e "$root/usr/lib/systemd/system/syszen-net-helper.socket"
+          test ! -e "$root/usr/lib/systemd/system/syszen-net-helper.service"
           test ! -e "$root/usr/lib/systemd/user/syszen.service"
           if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
             for dropin in usr/lib/systemd/system/user.slice.d/60-syszen-memory-low.conf usr/lib/systemd/system/user-1000.slice.d/60-syszen-memory-low.conf usr/lib/systemd/system/user@1000.service.d/60-syszen-memory-low.conf usr/lib/systemd/user/app.slice.d/60-syszen-memory-low.conf; do
@@ -86,11 +93,11 @@ jobs:
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           stage="dist/syszen-v${version}"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging "$stage/"
           tar -czf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-v${version}"
           tar -tzf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" > dist/contents.txt
-          for required in syszen syszen-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket config/syszen.conf.example assets/cockpit.html; do
+          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html; do
             grep -qx "syszen-v${version}/$required" dist/contents.txt
           done
           if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then

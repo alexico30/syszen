@@ -55,6 +55,24 @@ enable_notify = true
 # they may be the visible window on a second monitor or the alt-tab target.
 enable_topology_steering = true
 
+# Network Guard. Passive observability (`syszen net status`, doctor and
+# `syszen net bench`) is always available. Active changes are opt-in
+# because they mutate global network state through syszen-net-helper:
+# CAKE flow isolation + Bulk marking for Background/Indexer scopes,
+# RPS steering for single-queue NICs and Wi-Fi power-save control in
+# Gaming. Every mechanism has journal/readback/rollback and can be
+# disabled independently. Bufferbloat shaping additionally requires a
+# measured link rate; 0 means unknown and shaping stays off.
+enable_network_guard = false
+net_priority = true
+net_wifi_latency = true
+net_rps_steering = true
+net_bufferbloat_guard = false
+net_up_mbps = 0
+net_down_mbps = 0
+# Empty disables active TCP probes in `syszen net bench`.
+net_probe_target = 1.1.1.1:443
+
 # Optional process classification overrides (comma-separated, case-insensitive
 # substrings). Game/protect match comm, exe, cmdline and cgroup; protect wins
 # if a process matches both lists. Deferrable matches process identity only

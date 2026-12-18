@@ -80,7 +80,7 @@ impl ProcfsScratch {
     }
 }
 
-type StatFields = (char, i32, u64, u64, u64, u32, u64, u64);
+type StatFields = (char, i32, u64, u64, u64, u32, u64, u64, u32);
 
 fn parse_after_comm(stat_text: &str) -> Option<StatFields> {
     let rparen = stat_text.rfind(')')?;
@@ -94,9 +94,13 @@ fn parse_after_comm(stat_text: &str) -> Option<StatFields> {
     let mut num_threads = 1u32;
     let mut starttime: Option<u64> = None;
     let mut rss_pages = 0u64;
+    let mut session_id = 0u32;
     for (idx, tok) in it.enumerate() {
         let f_idx = idx + 2;
         match f_idx {
+            // Field numbering here follows the file's own convention
+            // (f_idx = real stat field - 3), so session (field 6) is 3.
+            3 => session_id = tok.parse().unwrap_or(0),
             9 => majflt = tok.parse().unwrap_or(0),
             11 => utime = tok.parse().unwrap_or(0),
             12 => stime = tok.parse().unwrap_or(0),
@@ -118,11 +122,12 @@ fn parse_after_comm(stat_text: &str) -> Option<StatFields> {
         num_threads,
         starttime?,
         rss_pages,
+        session_id,
     ))
 }
 
 pub fn parse_proc_stat(stat_text: &str) -> Option<(char, i32, u64, u64, u64, u32, u64)> {
-    let (st, ppid, maj, ut, stime, thr, start, _) = parse_after_comm(stat_text)?;
+    let (st, ppid, maj, ut, stime, thr, start, _, _) = parse_after_comm(stat_text)?;
     Some((st, ppid, maj, ut, stime, thr, start))
 }
 
@@ -226,6 +231,13 @@ pub fn read_pid_uid(pid: i32) -> Option<u32> {
         .map(|m| m.uid())
 }
 
+/// Session id (field 6 of `/proc/<pid>/stat`). Zero means "cannot determine",
+/// which callers must treat as authorization failure.
+pub fn read_pid_session_id(pid: i32) -> Option<u32> {
+    let text = with_proc_path(pid, "stat", |path| fs::read_to_string(path)).ok()?;
+    parse_after_comm(&text).map(|fields| fields.8)
+}
+
 pub fn collect_procs_light(filter_uid: Option<u32>) -> Vec<ProcEntry> {
     let mut out = Vec::with_capacity(256);
     collect_procs_light_into(filter_uid, &mut out);
@@ -288,7 +300,7 @@ pub fn collect_procs_light_into(filter_uid: Option<u32>, out: &mut Vec<ProcEntry
         let Ok(stat_raw) = std::str::from_utf8(&scratch) else {
             continue;
         };
-        let Some((state, ppid, majflt, utime, stime, num_threads, starttime, rss_pages)) =
+        let Some((state, ppid, majflt, utime, stime, num_threads, starttime, rss_pages, _)) =
             parse_after_comm(stat_raw)
         else {
             continue;
@@ -516,6 +528,24 @@ mod tests {
         assert_eq!(stime, 120);
         assert_eq!(thr, 12);
         assert_eq!(start, 987654);
+    }
+
+    #[test]
+    fn parse_proc_stat_reads_session_id() {
+        // field 6 (session) is 4242 here; field 4 (ppid) is 100.
+        let line = "1234 (bash) S 100 4242 4242 0 -1 4194304 10 0 5 0 250 120 0 0 20 0 12 0 987654 1024 50";
+        let (st, ppid, _, _, _, _, _) = parse_proc_stat(line).unwrap();
+        assert_eq!(st, 'S');
+        assert_eq!(ppid, 100);
+        assert_eq!(parse_after_comm(line).unwrap().8, 4242);
+        assert_eq!(read_pid_session_id(std::process::id() as i32), {
+            let own = parse_after_comm(
+                &std::fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap(),
+            )
+            .unwrap();
+            Some(own.8)
+        });
+        assert_eq!(read_pid_session_id(-1), None);
     }
 
     #[test]

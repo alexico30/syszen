@@ -31,6 +31,35 @@ impl Aggressiveness {
     }
 }
 
+/// Parse a configured probe target. Empty means active probes are off.
+/// Supported forms are `host:port` and `[ipv6]:port`.
+///
+/// This lives in `config` rather than `net` because it is pure string
+/// parsing: `config` is compiled on every platform while `net` is
+/// Linux-only, and `Config::validate` needs it on all targets.
+pub fn parse_probe_target(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (host, port_raw) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        (host, rest.strip_prefix(':')?)
+    } else {
+        raw.rsplit_once(':')?
+    };
+    if host.is_empty()
+        || host.contains('/')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
+    {
+        return None;
+    }
+    let port = port_raw.parse::<u16>().ok()?;
+    (port != 0).then(|| (host.to_string(), port))
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub aggressiveness: Aggressiveness,
@@ -65,6 +94,14 @@ pub struct Config {
     pub enable_janitor: bool,
     pub enable_topology_steering: bool,
     pub enable_notify: bool,
+    pub enable_network_guard: bool,
+    pub net_priority: bool,
+    pub net_wifi_latency: bool,
+    pub net_rps_steering: bool,
+    pub net_bufferbloat_guard: bool,
+    pub net_up_mbps: u64,
+    pub net_down_mbps: u64,
+    pub net_probe_target: String,
     pub dry_run: bool,
     pub doctor_require: Vec<String>,
     pub game_whitelist: Vec<String>,
@@ -114,6 +151,17 @@ impl Default for Config {
             enable_janitor: true,
             enable_topology_steering: true,
             enable_notify: true,
+            // Active network mutation is opt-in: it changes global qdisc,
+            // nft, RPS or Wi-Fi state through syszen-net-helper. Passive
+            // observability and `syszen net bench` work without this flag.
+            enable_network_guard: false,
+            net_priority: true,
+            net_wifi_latency: true,
+            net_rps_steering: true,
+            net_bufferbloat_guard: false,
+            net_up_mbps: 0,
+            net_down_mbps: 0,
+            net_probe_target: "1.1.1.1:443".to_string(),
             dry_run: false,
             doctor_require: Vec::new(),
             game_whitelist: Vec::new(),
@@ -309,6 +357,48 @@ impl Config {
                     Some(b) => self.enable_notify = b,
                     None => bad = true,
                 },
+                "enable_network_guard" => match parse_bool(val) {
+                    Some(b) => self.enable_network_guard = b,
+                    None => bad = true,
+                },
+                "net_priority" => match parse_bool(val) {
+                    Some(b) => self.net_priority = b,
+                    None => bad = true,
+                },
+                "net_wifi_latency" => match parse_bool(val) {
+                    Some(b) => self.net_wifi_latency = b,
+                    None => bad = true,
+                },
+                "net_rps_steering" => match parse_bool(val) {
+                    Some(b) => self.net_rps_steering = b,
+                    None => bad = true,
+                },
+                "net_irq_steering" => match parse_bool(val) {
+                    // Removed mechanism: an old config stays readable only
+                    // when it did not enable IRQ steering. `true` fails
+                    // instead of silently doing nothing.
+                    Some(false) => {}
+                    _ => bad = true,
+                },
+                "net_bufferbloat_guard" => match parse_bool(val) {
+                    Some(b) => self.net_bufferbloat_guard = b,
+                    None => bad = true,
+                },
+                "net_up_mbps" => match val.parse::<u64>() {
+                    Ok(n) if n <= 100_000 => self.net_up_mbps = n,
+                    _ => bad = true,
+                },
+                "net_down_mbps" => match val.parse::<u64>() {
+                    Ok(n) if n <= 100_000 => self.net_down_mbps = n,
+                    _ => bad = true,
+                },
+                "net_probe_target" => {
+                    if val.len() <= 255 && !val.chars().any(char::is_whitespace) {
+                        self.net_probe_target = val.to_string();
+                    } else {
+                        bad = true;
+                    }
+                }
                 "dry_run" => match parse_bool(val) {
                     Some(b) => self.dry_run = b,
                     None => bad = true,
@@ -483,6 +573,21 @@ impl Config {
                 self.psi_memory_some10_threshold
             ));
         }
+        if self.net_bufferbloat_guard && !self.enable_network_guard {
+            errs.push("net_bufferbloat_guard requires enable_network_guard = true".to_string());
+        }
+        if self.net_bufferbloat_guard && (self.net_up_mbps == 0 || self.net_down_mbps == 0) {
+            errs.push(
+                "net_bufferbloat_guard requires net_up_mbps and net_down_mbps > 0".to_string(),
+            );
+        }
+        if !self.net_probe_target.is_empty() && parse_probe_target(&self.net_probe_target).is_none()
+        {
+            errs.push(format!(
+                "net_probe_target ({}) must be empty or host:port",
+                self.net_probe_target
+            ));
+        }
         errs
     }
 
@@ -532,6 +637,14 @@ impl Config {
                 "enable_janitor = {}\n",
                 "enable_topology_steering = {}\n",
                 "enable_notify = {}\n",
+                "enable_network_guard = {}\n",
+                "net_priority = {}\n",
+                "net_wifi_latency = {}\n",
+                "net_rps_steering = {}\n",
+                "net_bufferbloat_guard = {}\n",
+                "net_up_mbps = {}\n",
+                "net_down_mbps = {}\n",
+                "net_probe_target = {}\n",
                 "dry_run = {}\n",
                 "doctor_require = {}\n",
                 "game_whitelist = {}\n",
@@ -570,6 +683,14 @@ impl Config {
             self.enable_janitor,
             self.enable_topology_steering,
             self.enable_notify,
+            self.enable_network_guard,
+            self.net_priority,
+            self.net_wifi_latency,
+            self.net_rps_steering,
+            self.net_bufferbloat_guard,
+            self.net_up_mbps,
+            self.net_down_mbps,
+            self.net_probe_target,
             self.dry_run,
             self.doctor_require.join(", "),
             self.game_whitelist.join(", "),
@@ -702,5 +823,21 @@ mod tests {
         // Default profile is aggressive: earlier reclaim than balanced.
         assert!(e16.low_mem_cold_mb > 6000 && e16.low_mem_cold_mb < 7000);
         assert_eq!(e64.low_mem_cold_mb, 16_384);
+    }
+
+    #[test]
+    fn probe_target_parsing_is_strict() {
+        assert_eq!(
+            parse_probe_target("1.1.1.1:443"),
+            Some(("1.1.1.1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_probe_target("[2606:4700:4700::1111]:443"),
+            Some(("2606:4700:4700::1111".to_string(), 443))
+        );
+        assert_eq!(parse_probe_target(""), None);
+        assert_eq!(parse_probe_target("example.com:0"), None);
+        assert_eq!(parse_probe_target("host with space:443"), None);
+        assert_eq!(parse_probe_target("noPort"), None);
     }
 }
