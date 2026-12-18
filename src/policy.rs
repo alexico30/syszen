@@ -323,6 +323,7 @@ pub struct PolicyEngine {
     cgroup_mgr: CgroupManager,
     profiles: ProfileStore,
     proc_states: HashMap<(i32, u64), ProcState>,
+    proc_roles: Vec<Role>,
     clamped_cgroups: HashSet<String>,
     clamp_levels: HashMap<String, (u64, u64, u64)>,
     unclamp_good_since_ms: Option<u64>,
@@ -440,6 +441,7 @@ impl PolicyEngine {
             cgroup_mgr: CgroupManager::default(),
             profiles: ProfileStore::load_default(),
             proc_states: HashMap::new(),
+            proc_roles: Vec::new(),
             clamped_cgroups: HashSet::new(),
             clamp_levels: HashMap::new(),
             unclamp_good_since_ms: None,
@@ -948,6 +950,9 @@ impl PolicyEngine {
         self.cgroup_mgr
             .set_io_weight_effective(metrics.io_weight_effective);
         self.enrich_procs(now_ms, procs);
+        let mut roles = std::mem::take(&mut self.proc_roles);
+        roles.clear();
+        roles.extend(procs.iter().map(|proc_entry| self.role_for(proc_entry)));
         self.update_proc_states(now_ms, procs);
         self.update_profiles(now_ms, procs);
         self.calibrate_refault(now_ms, metrics);
@@ -969,13 +974,13 @@ impl PolicyEngine {
         let prev_battery = self.on_battery;
         self.on_battery = metrics.power.on_battery;
         let old_mode = self.mode;
-        let new_mode = self.decide_mode(now_ms, metrics, procs);
+        let new_mode = self.decide_mode(now_ms, metrics, procs, &roles);
         self.mode = new_mode;
         if old_mode != new_mode {
             self.mode_since_ms = now_ms;
         }
 
-        self.apply_roles(now_ms, metrics, procs, old_mode != new_mode);
+        self.apply_roles(now_ms, metrics, procs, &roles, old_mode != new_mode);
 
         if old_mode != new_mode {
             self.stutter.cancel_pending_verify(now_ms);
@@ -986,16 +991,16 @@ impl PolicyEngine {
                     self.cgroup_mgr.clear_source(ClampSource::Thermal);
                 }
             }
-            self.on_mode_transition(old_mode, new_mode, avail_mb, procs);
+            self.on_mode_transition(old_mode, new_mode, avail_mb, procs, &roles);
         } else if new_mode == Mode::Gaming && prev_battery != self.on_battery {
             self.apply_hardware(true);
         }
 
-        self.update_workload_phase(now_ms, metrics, procs);
+        self.update_workload_phase(now_ms, metrics, procs, &roles);
         self.update_io_governor(now_ms, metrics);
         self.update_refault_halt(now_ms, metrics);
         self.maybe_reset_memory_high(now_ms, metrics, avail_mb);
-        self.apply_oom_scores(now_ms, procs);
+        self.apply_oom_scores(now_ms, procs, &roles);
 
         if new_mode == Mode::Gaming {
             self.update_thermal_backoff(now_ms, metrics);
@@ -1004,16 +1009,17 @@ impl PolicyEngine {
             self.thermal_hot_since_ms = None;
             self.thermal_cool_since_ms = None;
             self.thermal_horizon_tier = 0;
-            self.memory_pressure_tick(now_ms, metrics, avail_mb, procs);
+            self.memory_pressure_tick(now_ms, metrics, avail_mb, procs, &roles);
         }
 
-        self.update_predictive_psi(now_ms, metrics, procs);
-        self.update_topology_steering(now_ms, procs);
+        self.update_predictive_psi(now_ms, metrics, procs, &roles);
+        self.update_topology_steering(now_ms, procs, &roles);
         self.periodic_zram(now_ms, metrics);
         self.periodic_clean(now_ms);
-        self.observe_stutter_sample(now_ms, metrics, procs);
+        self.observe_stutter_sample(now_ms, metrics, procs, &roles);
         self.prune_states(now_ms);
         self.self_flush_profiles(now_ms);
+        self.proc_roles = roles;
         self.mode
     }
 
@@ -1074,17 +1080,28 @@ impl PolicyEngine {
         now_ms: u64,
         metrics: &SystemMetrics,
         procs: &[ProcEntry],
+        roles: &[Role],
     ) {
-        let target = procs
-            .iter()
-            .filter(|p| self.role_for(p) == Role::Game)
-            .max_by_key(|p| p.rss_kb)
-            .or_else(|| {
-                procs
-                    .iter()
-                    .filter(|p| self.role_for(p) != Role::Protected)
-                    .max_by_key(|p| p.utime_ticks + p.stime_ticks)
-            });
+        let mut game_target: Option<&ProcEntry> = None;
+        let mut fallback_target: Option<&ProcEntry> = None;
+        for (proc_entry, role) in procs.iter().zip(roles) {
+            if *role == Role::Game
+                && game_target.is_none_or(|target: &ProcEntry| proc_entry.rss_kb >= target.rss_kb)
+            {
+                game_target = Some(proc_entry);
+            }
+            if *role != Role::Protected
+                && fallback_target.is_none_or(|target: &ProcEntry| {
+                    proc_entry
+                        .utime_ticks
+                        .saturating_add(proc_entry.stime_ticks)
+                        >= target.utime_ticks.saturating_add(target.stime_ticks)
+                })
+            {
+                fallback_target = Some(proc_entry);
+            }
+        }
+        let target = game_target.or(fallback_target);
         let (target_pid, target_starttime, target_name, target_cgroup, fg_majflt) = match target {
             Some(p) => (
                 p.pid,
@@ -1457,22 +1474,38 @@ impl PolicyEngine {
         }
     }
 
-    fn update_workload_phase(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+    fn update_workload_phase(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        roles: &[Role],
+    ) {
         if self.mode == Mode::Desktop {
             self.workload_phase = WorkloadPhase::Desktop;
             self.phase_cand = None;
             return;
         }
-        let fg = procs
-            .iter()
-            .filter(|p| self.role_for(p) == Role::Game)
-            .max_by_key(|p| p.rss_kb)
-            .or_else(|| {
-                procs
-                    .iter()
-                    .filter(|p| self.role_for(p) == Role::Game || self.mode == Mode::Build)
-                    .max_by_key(|p| p.utime_ticks + p.stime_ticks)
-            });
+        let mut game_target: Option<&ProcEntry> = None;
+        let mut fallback_target: Option<&ProcEntry> = None;
+        for (proc_entry, role) in procs.iter().zip(roles) {
+            if *role == Role::Game
+                && game_target.is_none_or(|target: &ProcEntry| proc_entry.rss_kb >= target.rss_kb)
+            {
+                game_target = Some(proc_entry);
+            }
+            if (*role == Role::Game || self.mode == Mode::Build)
+                && fallback_target.is_none_or(|target: &ProcEntry| {
+                    proc_entry
+                        .utime_ticks
+                        .saturating_add(proc_entry.stime_ticks)
+                        >= target.utime_ticks.saturating_add(target.stime_ticks)
+                })
+            {
+                fallback_target = Some(proc_entry);
+            }
+        }
+        let fg = game_target.or(fallback_target);
         let (fg_pid, fg_ticks, fg_rss) = fg.map_or((0, 0, 0), |p| {
             (p.pid, p.utime_ticks.saturating_add(p.stime_ticks), p.rss_kb)
         });
@@ -1688,7 +1721,13 @@ impl PolicyEngine {
         }
     }
 
-    fn update_predictive_psi(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) {
+    fn update_predictive_psi(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        roles: &[Role],
+    ) {
         // Predictive PSI PD controller
         if let Some((p_ms, p_us)) = self.pred_prev_psi {
             let dt_s = now_ms.saturating_sub(p_ms) as f64 / 1000.0;
@@ -1743,8 +1782,8 @@ impl PolicyEngine {
         }
         // Pick heaviest idle Background scope cleanly
         let mut bg_load: HashMap<&str, u64> = HashMap::new();
-        for p in procs {
-            if !p.cgroup.is_empty() && self.role_for(p) == Role::Background {
+        for (p, role) in procs.iter().zip(roles) {
+            if !p.cgroup.is_empty() && *role == Role::Background {
                 *bg_load.entry(p.cgroup.as_str()).or_default() += p.rss_kb;
             }
         }
@@ -1760,10 +1799,12 @@ impl PolicyEngine {
         }
     }
 
-    fn read_fg_hot_cpumask(&self, procs: &[ProcEntry]) -> u128 {
+    fn read_fg_hot_cpumask(&self, procs: &[ProcEntry], roles: &[Role]) -> u128 {
         let Some(fg) = procs
             .iter()
-            .filter(|p| self.role_for(p) == Role::Game)
+            .zip(roles)
+            .filter(|(_, role)| **role == Role::Game)
+            .map(|(proc_entry, _)| proc_entry)
             .max_by_key(|p| p.rss_kb)
         else {
             return 0;
@@ -1800,7 +1841,7 @@ impl PolicyEngine {
         mask
     }
 
-    fn update_topology_steering(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+    fn update_topology_steering(&mut self, now_ms: u64, procs: &[ProcEntry], roles: &[Role]) {
         let want_steer = self.cfg.enable_topology_steering
             && !self.cfg.dry_run
             && (self.mode == Mode::Gaming || self.thermal_horizon_tier >= 1);
@@ -1856,7 +1897,7 @@ impl PolicyEngine {
             self.last_topo_ms = now_ms;
             let topo = cached_topology();
             let irq_hot = self.irq_mon.hot_mask(now_ms, topo.online_mask);
-            let fg_hot = self.read_fg_hot_cpumask(procs);
+            let fg_hot = self.read_fg_hot_cpumask(procs, roles);
             let sample_cg = &desired_scopes[0];
             let eff_mask = self
                 .cgroup_mgr
@@ -2053,8 +2094,12 @@ impl PolicyEngine {
                     }
                     state.last_cpu_ticks = cpu_ticks;
                     state.last_seen_ms = now_ms;
-                    state.comm.clone_from(&proc_entry.comm);
-                    state.cgroup.clone_from(&proc_entry.cgroup);
+                    if state.comm != proc_entry.comm {
+                        state.comm.clone_from(&proc_entry.comm);
+                    }
+                    if state.cgroup != proc_entry.cgroup {
+                        state.cgroup.clone_from(&proc_entry.cgroup);
+                    }
                 }
                 None => {
                     self.proc_states.insert(
@@ -2078,8 +2123,14 @@ impl PolicyEngine {
             .retain(|_, state| now_ms.saturating_sub(state.last_seen_ms) < 10 * 60 * 1_000);
     }
 
-    fn decide_mode(&mut self, now_ms: u64, metrics: &SystemMetrics, procs: &[ProcEntry]) -> Mode {
-        let game_present = procs.iter().any(|p| self.role_for(p) == Role::Game);
+    fn decide_mode(
+        &mut self,
+        now_ms: u64,
+        metrics: &SystemMetrics,
+        procs: &[ProcEntry],
+        roles: &[Role],
+    ) -> Mode {
+        let game_present = roles.contains(&Role::Game);
         let gpu_load = is_gpu_gaming_load(metrics);
         let build_present = is_build_load(procs);
 
@@ -2118,6 +2169,7 @@ impl PolicyEngine {
         new_mode: Mode,
         avail_mb: u64,
         procs: &[ProcEntry],
+        roles: &[Role],
     ) {
         self.apply_hardware(new_mode == Mode::Gaming);
         if self.cfg.enable_notify && !self.cfg.dry_run {
@@ -2133,7 +2185,7 @@ impl PolicyEngine {
             let urgent = avail_mb < eff.low_mem_pageout_mb / 2;
             if avail_mb < eff.pregame_flush_avail_mb && (!self.refault_halt_active() || urgent) {
                 let batch = self.cfg.effective_madv_pregame_mb().saturating_mul(MIB);
-                self.run_pageout(procs, batch, 30_000);
+                self.run_pageout(procs, roles, batch, 30_000);
                 self.last_level3_ms = Some(self.current_now_ms);
             }
             self.run_ready_room(avail_mb, eff.low_mem_pageout_mb, eff.pregame_flush_avail_mb);
@@ -2188,6 +2240,7 @@ impl PolicyEngine {
         now_ms: u64,
         metrics: &SystemMetrics,
         procs: &[ProcEntry],
+        roles: &[Role],
         force: bool,
     ) {
         if self.cfg.dry_run {
@@ -2222,11 +2275,11 @@ impl PolicyEngine {
             }
         }
         let mut by_cgroup: HashMap<String, (Role, bool, bool)> = HashMap::new();
-        for proc_entry in procs {
+        for (proc_entry, role) in procs.iter().zip(roles) {
             if proc_entry.cgroup.is_empty() {
                 continue;
             }
-            let role = self.role_for(proc_entry);
+            let role = *role;
             let deferrable = matches!(role, Role::Background | Role::Indexer)
                 && is_deferrable_process(proc_entry, &self.cfg);
             match by_cgroup.get_mut(&proc_entry.cgroup) {
@@ -2856,10 +2909,16 @@ impl PolicyEngine {
         }
     }
 
-    fn candidates<'a>(&self, now_ms: u64, procs: &'a [ProcEntry]) -> Vec<Candidate<'a>> {
+    fn candidates<'a>(
+        &self,
+        now_ms: u64,
+        procs: &'a [ProcEntry],
+        roles: &[Role],
+    ) -> Vec<Candidate<'a>> {
         procs
             .iter()
-            .map(|proc_entry| {
+            .zip(roles)
+            .map(|(proc_entry, role)| {
                 let idle_ms = self
                     .proc_states
                     .get(&(proc_entry.pid, proc_entry.starttime))
@@ -2869,7 +2928,7 @@ impl PolicyEngine {
                     starttime: proc_entry.starttime,
                     comm: &proc_entry.comm,
                     cgroup: &proc_entry.cgroup,
-                    role: self.role_for(proc_entry),
+                    role: *role,
                     resident_pss_kb: proc_entry.pss_kb,
                     anon_pss_kb: attributed_anon_kb(proc_entry),
                     file_pss_kb: proc_entry.pss_file_kb,
@@ -2885,6 +2944,7 @@ impl PolicyEngine {
         metrics: &SystemMetrics,
         avail_mb: u64,
         procs: &[ProcEntry],
+        roles: &[Role],
     ) {
         let psi_threshold = self.cfg.effective_psi_memory_some10_threshold();
         let psi_some = psi_threshold > 0.0 && metrics.psi_mem.some10 >= psi_threshold;
@@ -2900,25 +2960,25 @@ impl PolicyEngine {
             if due(self.last_level3_ms, now_ms, LEVEL3_MS) {
                 self.last_level3_ms = Some(now_ms);
                 let batch = self.scaled_batch_bytes(self.cfg.effective_madv_batch_mb());
-                self.run_pageout(procs, batch, 60_000);
+                self.run_pageout(procs, roles, batch, 60_000);
             }
         } else if avail_mb < eff.low_mem_cold_mb || psi_some {
             if due(self.last_level2_ms, now_ms, LEVEL2_MS) {
                 self.last_level2_ms = Some(now_ms);
-                self.run_level2(now_ms, procs);
+                self.run_level2(now_ms, procs, roles);
             }
         } else if self.mode == Mode::Desktop
             && avail_mb < (self.last_total_mb / 2).max(eff.low_mem_cold_mb)
             && due(self.last_level1_ms, now_ms, LEVEL1_MS)
         {
             self.last_level1_ms = Some(now_ms);
-            self.run_level1(now_ms, procs);
+            self.run_level1(now_ms, procs, roles);
         }
     }
 
-    fn run_level1(&mut self, now_ms: u64, procs: &[ProcEntry]) {
+    fn run_level1(&mut self, now_ms: u64, procs: &[ProcEntry], roles: &[Role]) {
         let mut candidates: Vec<Candidate> = self
-            .candidates(now_ms, procs)
+            .candidates(now_ms, procs, roles)
             .into_iter()
             .filter(|c| {
                 c.role == Role::Background
@@ -2954,8 +3014,8 @@ impl PolicyEngine {
         }
     }
 
-    fn run_level2(&mut self, now_ms: u64, procs: &[ProcEntry]) {
-        let all = self.candidates(now_ms, procs);
+    fn run_level2(&mut self, now_ms: u64, procs: &[ProcEntry], roles: &[Role]) {
+        let all = self.candidates(now_ms, procs, roles);
         self.apply_dynamic_memory_high(&all);
         let mut candidates: Vec<Candidate> = all
             .into_iter()
@@ -2992,7 +3052,13 @@ impl PolicyEngine {
         }
     }
 
-    fn run_pageout(&mut self, procs: &[ProcEntry], per_proc_bytes: u64, min_idle_ms: u64) {
+    fn run_pageout(
+        &mut self,
+        procs: &[ProcEntry],
+        roles: &[Role],
+        per_proc_bytes: u64,
+        min_idle_ms: u64,
+    ) {
         if !self.cfg.enable_madv_pageout {
             return;
         }
@@ -3006,7 +3072,7 @@ impl PolicyEngine {
         }
         let now_ms = self.current_now_ms;
         let mut candidates: Vec<Candidate> = self
-            .candidates(now_ms, procs)
+            .candidates(now_ms, procs, roles)
             .into_iter()
             .filter(|c| {
                 c.role == Role::Background
@@ -3181,20 +3247,15 @@ impl PolicyEngine {
         !self.cfg.dry_run && self.cgroup_mgr.try_reclaim_bytes(cgroup, bytes)
     }
 
-    fn apply_oom_scores(&mut self, now_ms: u64, procs: &[ProcEntry]) {
-        for proc_entry in procs {
+    fn apply_oom_scores(&mut self, now_ms: u64, procs: &[ProcEntry], roles: &[Role]) {
+        for (proc_entry, role) in procs.iter().zip(roles) {
             let key = (proc_entry.pid, proc_entry.starttime);
-            let idle_ms = self
+            let (idle_ms, previous) = self
                 .proc_states
                 .get(&key)
-                .map_or(0, |state| state.idle_ms(now_ms));
-            let desired = desired_oom_score_adj_values(
-                self.role_for(proc_entry),
-                idle_ms,
-                &proc_entry.comm,
-                proc_entry.pss_kb,
-            );
-            let previous = self.proc_states.get(&key).and_then(|s| s.oom_sent);
+                .map_or((0, None), |state| (state.idle_ms(now_ms), state.oom_sent));
+            let desired =
+                desired_oom_score_adj_values(*role, idle_ms, &proc_entry.comm, proc_entry.pss_kb);
             if desired == previous {
                 continue;
             }
@@ -5027,7 +5088,8 @@ mod tests {
             proc_entry(304, "baloo_file", "app.slice/deferrable.scope", 100_000),
             proc_entry(305, "rsync", "app.slice/deferrable.scope", 100_000),
         ];
-        engine.apply_roles(10_000, &metrics(16_384), &procs, true);
+        let roles: Vec<Role> = procs.iter().map(|p| engine.role_for(p)).collect();
+        engine.apply_roles(10_000, &metrics(16_384), &procs, &roles, true);
         let freeze = |rel: &str| fs::read_to_string(root.join(rel).join("cgroup.freeze")).unwrap();
         // Mixed Indexer+Background: no base freeze, aggressive weights stay.
         assert_eq!(freeze("app.slice/mixed.scope"), "0");
@@ -5549,13 +5611,13 @@ mod tests {
         engine.current_now_ms = 1_000;
         engine.last_avail_mb = 3_072;
         engine.refault_halt_until_ms = 100_000;
-        engine.memory_pressure_tick(1_000, &metrics(3_072), 3_072, &[]);
+        engine.memory_pressure_tick(1_000, &metrics(3_072), 3_072, &[], &[]);
         assert_eq!(engine.last_level2_ms, None);
         assert_eq!(engine.last_level3_ms, None);
 
         engine.current_now_ms = 2_000;
         engine.last_avail_mb = 512;
-        engine.memory_pressure_tick(2_000, &metrics(512), 512, &[]);
+        engine.memory_pressure_tick(2_000, &metrics(512), 512, &[], &[]);
         assert_eq!(engine.last_level3_ms, Some(2_000));
     }
 
@@ -5689,7 +5751,7 @@ mod tests {
             Mode::Desktop
         );
         let browser_procs = [browser];
-        let candidates = engine.candidates(180_000, &browser_procs);
+        let candidates = engine.candidates(180_000, &browser_procs, &[Role::Background]);
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].idle_ms >= 180_000);
         assert!(candidates[0].score() > 0);
@@ -6094,7 +6156,7 @@ mod tests {
         assert_eq!(attributed_anon_kb(&proc_entry), 300_000);
         let engine = PolicyEngine::new(test_cfg());
         let candidate_procs = [proc_entry.clone()];
-        let candidates = engine.candidates(0, &candidate_procs);
+        let candidates = engine.candidates(0, &candidate_procs, &[Role::Background]);
         assert_eq!(candidates[0].resident_pss_kb, 900_000);
         let mut unattributed = proc_entry.clone();
         unattributed.pss_anon_kb = 0;
@@ -6254,7 +6316,8 @@ mod tests {
             proc_entry(101, "customapp", "app.slice/active.scope", 500_000),
             proc_entry(102, "customapp2", "app.slice/idle.scope", 500_000),
         ];
-        engine.apply_roles(10_000, &metrics(16_384), &procs, true);
+        let roles: Vec<Role> = procs.iter().map(|p| engine.role_for(p)).collect();
+        engine.apply_roles(10_000, &metrics(16_384), &procs, &roles, true);
         assert_eq!(
             fs::read_to_string(root.join("app.slice/active.scope/cpu.weight")).unwrap(),
             "20"
