@@ -52,13 +52,13 @@
 - **Micro-experiments:** обратимое действие над отдельным фоновым scope получает карточку «гипотеза → действие → stall до/после → reward → качество оценки» и автоматический rollback при ухудшении.
 - **Predictive PSI + Refault PD** упреждает давление памяти и мгновенно тормозит вытеснение при всплеске `workingset_refault_anon`.
 - **Resource Arbiter + Culprit Strike:** ограничения cgroup имеют владельцев (`Role`, `Phase`, `Stutter`, `Thermal`, `Freeze`, `Deferrable`, `DynamicMemory`): снятие одного overlay не стирает чужие, внешние изменения systemd/GameMode/администратора не перезаписываются, а виновный scope выбирается по дельтам счётчиков именно для доминирующей причины фриза и никогда не совпадает с foreground.
-- **I/O Latency Shield + Deferrable Governor:** при устойчивом I/O-давлении фоновые deferrable scope ступенчато получают `io.latency`, `io.max`, веса и, на верхнем уровне, ограниченную заморозку с duty-cycle и staggered resume. Существующие caps никогда не ослабляются; `deferrable_whitelist` применяется только когда весь scope deferrable. Глобальный I/O PSI сам по себе не считается доказательством контенции: Stutter DNA опирается на I/O stall target scope, а эскалация governor требует подтверждения от foreground stall, активности диска или writeback/dirty; при подтверждённой контенции дозы `aggressive` не ослабляются.
+- **I/O Latency Shield + Deferrable Governor:** при устойчивом I/O-давлении фоновые deferrable scope ступенчато получают `io.latency`, `io.max`, веса и, на верхнем уровне, ограниченную заморозку с duty-cycle и staggered resume. Существующие caps никогда не ослабляются; `deferrable_whitelist` применяется только когда весь scope deferrable. Глобальный I/O PSI сам по себе не считается доказательством контенции: Stutter DNA опирается на I/O stall target scope, а эскалация governor требует подтверждения от foreground stall, активности диска или writeback/dirty; при подтверждённой контенции дозы `aggressive` не ослабляются. Без iocost `io.weight` не записывается: stutter IO-доза идёт через ограниченные `io.max` caps и `io.latency` target с TTL, откатом и bounded retry.
 - **Aggressiveness profiles:** `aggressiveness = balanced|aggressive|extreme` задаёт дозу фонового сжатия. По умолчанию включён `aggressive`: reclaim/pageout/pregame начинаются раньше, бюджеты памяти и чувствительность к PSI выше, а в Gaming mode фон получает заметно меньшие CPU/IO веса, `cpu.uclamp.max` и `memory.high`. `balanced` возвращает консервативные дозы, `extreme` включается только явно.
 
 ### Режимы, фазы и железо
 
 - **WorkloadPhase** различает `Gameplay`, `Loading`, `ShaderCompile` и `MenuIdle`, поэтому не мешает подгрузке ассетов агрессивной чисткой памяти.
-- **Core/SMT и IRQ steering** уводит фоновые scope с горячих ядер игры и прерываний, сохраняя чужие лимиты и откатывая `cpuset.cpus` через RAII.
+- **Core/SMT и IRQ steering** уводит фоновые scope с горячих ядер игры и прерываний, сохраняя чужие лимиты и откатывая `cpuset.cpus` через RAII. При включённом sched_ext пропорциональные `cpu.weight`/`cpu.idle`/uclamp не считаются доказанными дозами и не записываются как таковые; CPU-виновник stutter временно сужается через `cpuset` ниже background mask с единым владением у topology steering, а freeze, memory и IO-механизмы продолжают действовать.
 - **Thermal Horizon** прогнозирует время до троттлинга и плавно снижает нагрузку заранее, а не после жёсткого сброса частот.
 - **Anon PSS Attribution + THP Guard:** `smaps_rollup` разделяет `Pss_Anon`, `Pss_File` и `Pss_Shmem`: бюджет `MADV_COLD/PAGEOUT` ограничен реальной анонимной памятью, file-heavy scope уходит в cgroup reclaim, а THP defrag в игре мягко переводится из `always/defer` в `defer+madvise` с восстановлением и без вмешательства в явную политику администратора. Policy перечитывает `exe` top heavy каждый tick для свежей классификации, а повторные `smaps_rollup` выполняет только для Background ограниченными порциями oldest-first; первое появление и смена `exe` не ждут очереди.
 - **Daemon Overhead Budget:** демон измеряет собственный tick/CPU/RSS, коалесцирует записи runtime JSON по hash и heartbeat, спит в `epoll` до ближайшего реального дедлайна и при устойчивой перегрузке плавно откладывает вспомогательную работу, не задерживая I/O governor.
@@ -157,9 +157,9 @@ sudo make uninstall-system
 | `syszen explain [last\|live\|policy\|<ts>]` | Причинный разбор инцидента, текущего состояния или Policy Memory |
 | `syszen watch` | Живой TUI со спарклайнами и Stutter DNA |
 | `syszen ui [--port=7878]` | Локальный Web Cockpit и Mini-HUD |
-| `syszen doctor [--json]` | Проверка ядра, сокета, ZRAM, PSI, топологии, конфигурации и фактической доступности `memory.low`/`io.weight` |
+| `syszen doctor [--json]` | Проверка ядра, сокета, ZRAM, PSI, топологии, конфигурации, ancestor budget для `memory.low` и фактически действующих CPU/IO механизмов |
 | `syszen history [--json]` | Хронология инцидентов, режимов и фаз нагрузки |
-| `syszen bench [--json]` | Воспроизводимый ABBA-бенчмарк задержек планировщика |
+| `syszen bench [--json]` | Воспроизводимый ABBA nice/yield probe задержек планировщика; под sched_ext не доказывает изоляцию |
 | `syszen latency [--json]` | Точность `clock_nanosleep` и дельта IRQ PSI |
 | `syszen export-html <file>` | Автономный офлайн Flight Recorder |
 | `syszen config <init\|check\|show>` | Создание, проверка и просмотр эффективной конфигурации |
