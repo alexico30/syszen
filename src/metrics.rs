@@ -142,16 +142,58 @@ pub struct SystemMetrics {
 }
 
 fn read_trim(path: impl AsRef<Path>) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    let mut s = fs::read_to_string(path).ok()?;
+    let start = s.len() - s.trim_start().len();
+    let end = s.trim_end().len();
+    if start >= end {
+        s.clear();
+        return Some(s);
+    }
+    s.truncate(end);
+    s.drain(..start);
+    Some(s)
 }
 
-fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
-    let s = read_trim(path)?;
+fn parse_u64_str(s: &str) -> Option<u64> {
+    let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else {
         s.parse::<u64>().ok()
     }
+}
+
+fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
+    let mut f = File::open(path.as_ref()).ok()?;
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    while len < buf.len() {
+        match f.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if len == buf.len() {
+        let mut extra = [0u8; 1];
+        loop {
+            match f.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => return read_trim(path).and_then(|s| parse_u64_str(&s)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+    parse_u64_str(std::str::from_utf8(&buf[..len]).ok()?)
+}
+
+fn child_path<'a>(path: &'a mut PathBuf, dir: &Path, name: &str) -> &'a Path {
+    path.clear();
+    path.push(dir);
+    path.push(name);
+    path
 }
 
 pub fn parse_psi_str(text: &str) -> PsiStats {
@@ -212,8 +254,8 @@ pub fn parse_bracketed(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn parse_active_dpm_mhz(path: &Path) -> u64 {
-    let Some(s) = read_trim(path) else {
+fn parse_active_dpm_mhz(path: &Path, scratch: &mut String) -> u64 {
+    let Some(s) = read_str_into(path, scratch) else {
         return 0;
     };
     for line in s.lines() {
@@ -231,8 +273,8 @@ fn parse_active_dpm_mhz(path: &Path) -> u64 {
     0
 }
 
-fn parse_active_power_profile(path: &Path) -> String {
-    let Some(s) = read_trim(path) else {
+fn parse_active_power_profile(path: &Path, scratch: &mut String) -> String {
+    let Some(s) = read_str_into(path, scratch) else {
         return String::new();
     };
     for line in s.lines() {
@@ -283,11 +325,27 @@ fn collect_meminfo(scratch: &mut String) -> MemInfo {
     let Some(text) = read_str_into("/proc/meminfo", scratch) else {
         return m;
     };
+    let mut seen = 0u16;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let Some(k) = it.next() else {
             continue;
         };
+        if !matches!(
+            k,
+            "MemTotal:"
+                | "MemAvailable:"
+                | "MemFree:"
+                | "Cached:"
+                | "Dirty:"
+                | "Writeback:"
+                | "SReclaimable:"
+                | "SUnreclaim:"
+                | "SwapTotal:"
+                | "SwapFree:"
+        ) {
+            continue;
+        }
         let Some(v_str) = it.next() else {
             continue;
         };
@@ -295,17 +353,50 @@ fn collect_meminfo(scratch: &mut String) -> MemInfo {
             continue;
         };
         match k {
-            "MemTotal:" => m.total_kb = v,
-            "MemAvailable:" => m.avail_kb = v,
-            "MemFree:" => m.free_kb = v,
-            "Cached:" => m.cached_kb = v,
-            "Dirty:" => m.dirty_kb = v,
-            "Writeback:" => m.writeback_kb = v,
-            "SReclaimable:" => m.sreclaim_kb = v,
-            "SUnreclaim:" => m.sunreclaim_kb = v,
-            "SwapTotal:" => m.swap_total_kb = v,
-            "SwapFree:" => m.swap_free_kb = v,
+            "MemTotal:" => {
+                m.total_kb = v;
+                seen |= 1;
+            }
+            "MemAvailable:" => {
+                m.avail_kb = v;
+                seen |= 1 << 1;
+            }
+            "MemFree:" => {
+                m.free_kb = v;
+                seen |= 1 << 2;
+            }
+            "Cached:" => {
+                m.cached_kb = v;
+                seen |= 1 << 3;
+            }
+            "Dirty:" => {
+                m.dirty_kb = v;
+                seen |= 1 << 4;
+            }
+            "Writeback:" => {
+                m.writeback_kb = v;
+                seen |= 1 << 5;
+            }
+            "SReclaimable:" => {
+                m.sreclaim_kb = v;
+                seen |= 1 << 6;
+            }
+            "SUnreclaim:" => {
+                m.sunreclaim_kb = v;
+                seen |= 1 << 7;
+            }
+            "SwapTotal:" => {
+                m.swap_total_kb = v;
+                seen |= 1 << 8;
+            }
+            "SwapFree:" => {
+                m.swap_free_kb = v;
+                seen |= 1 << 9;
+            }
             _ => {}
+        }
+        if seen == 0x03ff {
+            break;
         }
     }
     m
@@ -321,6 +412,22 @@ fn parse_vmstat_str(text: &str) -> VmStat {
         let Some((k, val_s)) = line.split_once(' ') else {
             continue;
         };
+        if !matches!(
+            k,
+            "pgmajfault"
+                | "pswpin"
+                | "pswpout"
+                | "workingset_refault_anon"
+                | "workingset_refault_file"
+                | "oom_kill"
+                | "nr_writeback"
+                | "nr_dirty"
+                | "pgsteal_direct"
+                | "pgscan_direct"
+        ) && !k.starts_with("allocstall_")
+        {
+            continue;
+        }
         let Ok(val) = val_s.trim().parse::<u64>() else {
             continue;
         };
@@ -352,7 +459,7 @@ fn collect_zram(scratch: &mut String) -> ZramInfo {
         return z;
     }
     z.present = true;
-    if let Some(mm) = read_str_into(base.join("mm_stat"), scratch) {
+    if let Some(mm) = read_str_into("/sys/block/zram0/mm_stat", scratch) {
         let mut it = mm.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
         if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
             z.orig_data_size = a;
@@ -376,7 +483,7 @@ fn collect_zram(scratch: &mut String) -> ZramInfo {
             z.huge_pages_since = v;
         }
     }
-    if let Some(io_s) = read_str_into(base.join("io_stat"), scratch) {
+    if let Some(io_s) = read_str_into("/sys/block/zram0/io_stat", scratch) {
         let mut it = io_s
             .split_whitespace()
             .filter_map(|t| t.parse::<u64>().ok());
@@ -385,10 +492,10 @@ fn collect_zram(scratch: &mut String) -> ZramInfo {
             z.failed_writes = b;
         }
     }
-    if let Some(alg) = read_str_into(base.join("comp_algorithm"), scratch) {
+    if let Some(alg) = read_str_into("/sys/block/zram0/comp_algorithm", scratch) {
         z.comp_algorithm = parse_bracketed(alg);
     }
-    if let Some(ralg) = read_str_into(base.join("recomp_algorithm"), scratch) {
+    if let Some(ralg) = read_str_into("/sys/block/zram0/recomp_algorithm", scratch) {
         z.recomp_algorithm = parse_bracketed(ralg);
     }
     z
@@ -400,14 +507,20 @@ fn collect_swaps(scratch: &mut String) -> Vec<SwapTier> {
         return out;
     };
     for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 {
-            let size_kb = cols[2].parse::<u64>().unwrap_or(0);
-            let used_kb = cols[3].parse::<u64>().unwrap_or(0);
-            let priority = cols[4].parse::<i32>().unwrap_or(0);
+        let mut cols = line.split_whitespace();
+        if let (Some(path), Some(kind), Some(size), Some(used), Some(priority)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) {
+            let size_kb = size.parse::<u64>().unwrap_or(0);
+            let used_kb = used.parse::<u64>().unwrap_or(0);
+            let priority = priority.parse::<i32>().unwrap_or(0);
             out.push(SwapTier {
-                path: cols[0].to_string(),
-                kind: cols[1].to_string(),
+                path: path.to_string(),
+                kind: kind.to_string(),
                 size_bytes: size_kb * 1024,
                 used_bytes: used_kb * 1024,
                 priority,
@@ -504,31 +617,47 @@ fn cached_gpus() -> &'static [CachedGpu] {
     })
 }
 
-fn collect_gpus() -> Vec<GpuInfo> {
-    let mut out = Vec::with_capacity(2);
-    for meta in cached_gpus() {
+fn collect_gpus(scratch: &mut String) -> Vec<GpuInfo> {
+    let metas = cached_gpus();
+    let mut out = Vec::with_capacity(metas.len());
+    let mut path = PathBuf::with_capacity(64);
+    for meta in metas {
         let dev = &meta.dev_dir;
         let mut g = GpuInfo {
             card: meta.card.clone(),
             model: meta.model.clone(),
-            gpu_busy_pct: read_u64(dev.join("gpu_busy_percent"))
+            gpu_busy_pct: read_u64(child_path(&mut path, dev, "gpu_busy_percent"))
                 .map(|v| v as i32)
                 .unwrap_or(-1),
-            sclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_sclk")),
-            mclk_mhz: parse_active_dpm_mhz(&dev.join("pp_dpm_mclk")),
-            vram_used_b: read_u64(dev.join("mem_info_vram_used")).unwrap_or(0),
+            sclk_mhz: parse_active_dpm_mhz(child_path(&mut path, dev, "pp_dpm_sclk"), scratch),
+            mclk_mhz: parse_active_dpm_mhz(child_path(&mut path, dev, "pp_dpm_mclk"), scratch),
+            vram_used_b: read_u64(child_path(&mut path, dev, "mem_info_vram_used")).unwrap_or(0),
             vram_total_b: meta.vram_total_b,
-            gtt_used_b: read_u64(dev.join("mem_info_gtt_used")).unwrap_or(0),
-            dpm_level: read_trim(dev.join("power_dpm_force_performance_level")).unwrap_or_default(),
-            power_profile: parse_active_power_profile(&dev.join("pp_power_profile_mode")),
+            gtt_used_b: read_u64(child_path(&mut path, dev, "mem_info_gtt_used")).unwrap_or(0),
+            dpm_level: read_trim(child_path(
+                &mut path,
+                dev,
+                "power_dpm_force_performance_level",
+            ))
+            .unwrap_or_default(),
+            power_profile: parse_active_power_profile(
+                child_path(&mut path, dev, "pp_power_profile_mode"),
+                scratch,
+            ),
             ..GpuInfo::default()
         };
         if let Some(ref hwmon) = meta.hwmon_dir {
-            g.temp_edge_c = read_u64(hwmon.join("temp1_input")).unwrap_or(0) as f64 / 1000.0;
-            g.temp_junc_c = read_u64(hwmon.join("temp2_input")).unwrap_or(0) as f64 / 1000.0;
-            g.fan_rpm = read_u64(hwmon.join("fan1_input")).unwrap_or(0) as u32;
-            g.power_w = read_u64(hwmon.join("power1_average")).unwrap_or(0) as f64 / 1_000_000.0;
-            g.power_cap_w = read_u64(hwmon.join("power1_cap")).unwrap_or(0) as f64 / 1_000_000.0;
+            g.temp_edge_c =
+                read_u64(child_path(&mut path, hwmon, "temp1_input")).unwrap_or(0) as f64 / 1000.0;
+            g.temp_junc_c =
+                read_u64(child_path(&mut path, hwmon, "temp2_input")).unwrap_or(0) as f64 / 1000.0;
+            g.fan_rpm = read_u64(child_path(&mut path, hwmon, "fan1_input")).unwrap_or(0) as u32;
+            g.power_w = read_u64(child_path(&mut path, hwmon, "power1_average")).unwrap_or(0)
+                as f64
+                / 1_000_000.0;
+            g.power_cap_w = read_u64(child_path(&mut path, hwmon, "power1_cap")).unwrap_or(0)
+                as f64
+                / 1_000_000.0;
         }
         out.push(g);
     }
@@ -574,39 +703,56 @@ fn collect_nvmes(scratch: &mut String) -> Vec<NvmeInfo> {
     if devs.is_empty() {
         return Vec::new();
     }
+    let mut stats = vec![None; devs.len()];
+    if let Some(diskstats) = read_str_into("/proc/diskstats", scratch) {
+        for line in diskstats.lines() {
+            let mut cols = line.split_ascii_whitespace();
+            let (Some(_), Some(_), Some(name)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            let Some(idx) = devs.iter().position(|meta| meta.name == name) else {
+                continue;
+            };
+            if stats[idx].is_some() {
+                continue;
+            }
+            // diskstats cols after name: [3]=rd_ios, [4]=rd_merges, [5]=rd_sectors ... [9]=wr_sectors ... [12]=io_ticks
+            let _c3 = cols.next();
+            let _c4 = cols.next();
+            let read_bytes = cols
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_mul(512);
+            let _c6 = cols.next();
+            let _c7 = cols.next();
+            let _c8 = cols.next();
+            let write_bytes = cols
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_mul(512);
+            let _c10 = cols.next();
+            let _c11 = cols.next();
+            let io_ticks_ms = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            stats[idx] = Some((read_bytes, write_bytes, io_ticks_ms));
+        }
+    }
     let mut out = Vec::with_capacity(devs.len());
-    let diskstats = read_str_into("/proc/diskstats", scratch).unwrap_or("");
-    for meta in devs {
-        let scheduler = read_trim(meta.base.join("queue/scheduler"))
-            .map(|s| parse_bracketed(&s))
-            .unwrap_or_default();
+    let mut path = PathBuf::with_capacity(64);
+    for (meta, stat) in devs.iter().zip(stats) {
+        let scheduler = read_str_into(
+            child_path(&mut path, &meta.base, "queue/scheduler"),
+            scratch,
+        )
+        .map(parse_bracketed)
+        .unwrap_or_default();
         let temp_c = meta
             .temp_path
             .as_ref()
             .and_then(read_u64)
             .map(|mc| mc as f64 / 1000.0);
-        let mut read_bytes = 0;
-        let mut write_bytes = 0;
-        let mut io_ticks_ms = 0;
-        for line in diskstats.lines() {
-            let mut cols = line.split_ascii_whitespace();
-            let _maj = cols.next();
-            let _min = cols.next();
-            if cols.next() == Some(meta.name.as_str()) {
-                // diskstats cols after name: [3]=rd_ios, [4]=rd_merges, [5]=rd_sectors ... [9]=wr_sectors ... [12]=io_ticks
-                let _c3 = cols.next();
-                let _c4 = cols.next();
-                read_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
-                let _c6 = cols.next();
-                let _c7 = cols.next();
-                let _c8 = cols.next();
-                write_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
-                let _c10 = cols.next();
-                let _c11 = cols.next();
-                io_ticks_ms = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                break;
-            }
-        }
+        let (read_bytes, write_bytes, io_ticks_ms) = stat.unwrap_or_default();
         out.push(NvmeInfo {
             name: meta.name.clone(),
             model: meta.model.clone(),
@@ -634,7 +780,7 @@ fn cached_c3_latency_path() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-fn collect_sched() -> SchedInfo {
+fn collect_sched(scratch: &mut String) -> SchedInfo {
     SchedInfo {
         sched_ext_state: read_trim("/sys/kernel/sched_ext/state")
             .unwrap_or_else(|| "unavailable".into()),
@@ -647,26 +793,29 @@ fn collect_sched() -> SchedInfo {
             .unwrap_or_default(),
         mglru_enabled: read_u64("/sys/kernel/mm/lru_gen/enabled"),
         mglru_min_ttl_ms: read_u64("/sys/kernel/mm/lru_gen/min_ttl_ms"),
-        thp_enabled: read_trim("/sys/kernel/mm/transparent_hugepage/enabled")
-            .map(|t| parse_bracketed(&t))
+        thp_enabled: read_str_into("/sys/kernel/mm/transparent_hugepage/enabled", scratch)
+            .map(parse_bracketed)
             .unwrap_or_default(),
         watermark_scale_factor: read_u64("/proc/sys/vm/watermark_scale_factor"),
         c3_latency_us: cached_c3_latency_path().and_then(read_u64),
     }
 }
 
-fn collect_power_supply() -> PowerSupplyInfo {
+fn collect_power_supply(scratch: &mut String) -> PowerSupplyInfo {
     let mut info = PowerSupplyInfo::default();
     let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
         return info;
     };
     let mut ac_online: Option<bool> = None;
     let mut discharging = false;
+    let mut path = PathBuf::with_capacity(64);
     for entry in rd.flatten() {
         let dir = entry.path();
-        let kind = read_trim(dir.join("type")).unwrap_or_default();
+        let kind = read_str_into(child_path(&mut path, &dir, "type"), scratch)
+            .map(|s| s.trim())
+            .unwrap_or("");
         if kind == "Mains" || kind == "USB" {
-            if let Some(online) = read_u64(dir.join("online")) {
+            if let Some(online) = read_u64(child_path(&mut path, &dir, "online")) {
                 if online == 1 {
                     ac_online = Some(true);
                 } else if ac_online.is_none() {
@@ -675,10 +824,12 @@ fn collect_power_supply() -> PowerSupplyInfo {
             }
         } else if kind == "Battery" {
             info.has_battery = true;
-            if let Some(cap) = read_u64(dir.join("capacity")) {
+            if let Some(cap) = read_u64(child_path(&mut path, &dir, "capacity")) {
                 info.battery_pct = Some(cap.min(100) as u8);
             }
-            if read_trim(dir.join("status")).as_deref() == Some("Discharging") {
+            if read_str_into(child_path(&mut path, &dir, "status"), scratch).map(|s| s.trim())
+                == Some("Discharging")
+            {
                 discharging = true;
             }
         }
@@ -688,7 +839,7 @@ fn collect_power_supply() -> PowerSupplyInfo {
 }
 
 pub fn collect_metrics() -> SystemMetrics {
-    let mut scratch = String::with_capacity(4096);
+    let mut scratch = String::with_capacity(8192);
     let (cpu_model, k10temp_c) = collect_cpu_info();
     SystemMetrics {
         cpu_model,
@@ -709,13 +860,13 @@ pub fn collect_metrics() -> SystemMetrics {
         vmstat: collect_vmstat(&mut scratch),
         zram: collect_zram(&mut scratch),
         swaps: collect_swaps(&mut scratch),
-        gpus: collect_gpus(),
+        gpus: collect_gpus(&mut scratch),
         nvmes: collect_nvmes(&mut scratch),
-        io_weight_effective: fs::read_to_string("/sys/fs/cgroup/io.cost.qos")
-            .map(|text| iocost_enabled(&text))
+        io_weight_effective: read_str_into("/sys/fs/cgroup/io.cost.qos", &mut scratch)
+            .map(iocost_enabled)
             .unwrap_or(false),
-        sched: collect_sched(),
-        power: collect_power_supply(),
+        sched: collect_sched(&mut scratch),
+        power: collect_power_supply(&mut scratch),
     }
 }
 
