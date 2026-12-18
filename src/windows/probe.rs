@@ -197,7 +197,7 @@ pub fn collect_procs() -> Vec<WinProc> {
     };
     let (fg_pid, visible) = visible_window_pids();
     let mut entry = PROCESSENTRY32W::default();
-    let mut procs = Vec::new();
+    let mut procs = Vec::with_capacity(256);
     if unsafe { Process32FirstW(snap.as_raw(), &mut entry) } == 0 {
         return procs;
     }
@@ -272,10 +272,48 @@ pub fn collect_procs() -> Vec<WinProc> {
     procs
 }
 
+fn eq_lower_ascii(value: &str, lower: &str) -> bool {
+    value.len() == lower.len()
+        && value
+            .bytes()
+            .zip(lower.bytes())
+            .all(|(value_byte, lower_byte)| value_byte.to_ascii_lowercase() == lower_byte)
+}
+
+fn contains_lower_ascii(value: &str, lower: &str) -> bool {
+    if lower.is_empty() {
+        return true;
+    }
+    if lower.len() > value.len() {
+        return false;
+    }
+    value.as_bytes().windows(lower.len()).any(|window| {
+        window
+            .iter()
+            .zip(lower.bytes())
+            .all(|(value_byte, lower_byte)| value_byte.to_ascii_lowercase() == lower_byte)
+    })
+}
+
+fn ends_lower_ascii(value: &str, lower: &str) -> bool {
+    value.len() >= lower.len()
+        && value.as_bytes()[value.len() - lower.len()..]
+            .iter()
+            .zip(lower.bytes())
+            .all(|(value_byte, lower_byte)| value_byte.to_ascii_lowercase() == lower_byte)
+}
+
+macro_rules! matches_lower_ascii {
+    ($value:expr, $($expected:literal)|+) => {
+        [$($expected),+]
+            .iter()
+            .any(|expected| eq_lower_ascii($value, expected))
+    };
+}
+
 fn is_shell_launcher_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
+    matches_lower_ascii!(
+        name,
         "explorer.exe"
             | "svchost.exe"
             | "services.exe"
@@ -292,9 +330,8 @@ fn is_shell_launcher_name(name: &str) -> bool {
 }
 
 fn is_multiprocess_browser_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
+    matches_lower_ascii!(
+        name,
         "chrome.exe"
             | "msedge.exe"
             | "firefox.exe"
@@ -315,51 +352,52 @@ pub fn propagate_active_descendants(procs: &mut [WinProc]) {
     if procs.is_empty() {
         return;
     }
-    let mut fg_exes: HashSet<(u32, String)> = HashSet::new();
-    let mut vis_exes: HashSet<(u32, String)> = HashSet::new();
-    for p in procs.iter() {
+    let mut browser_keys: Vec<(usize, u32, String)> = Vec::new();
+    for (idx, p) in procs.iter().enumerate() {
         if is_multiprocess_browser_name(&p.name) {
-            let key = (
+            browser_keys.push((
+                idx,
                 p.session_id,
                 if p.exe_path.is_empty() {
                     p.name.to_ascii_lowercase()
                 } else {
                     p.exe_path.to_ascii_lowercase()
                 },
-            );
-            if p.is_foreground {
-                fg_exes.insert(key.clone());
-            }
-            if p.visible_window {
-                vis_exes.insert(key);
-            }
+            ));
         }
     }
-    for p in procs.iter_mut() {
-        if is_multiprocess_browser_name(&p.name) {
-            let key = (
-                p.session_id,
-                if p.exe_path.is_empty() {
-                    p.name.to_ascii_lowercase()
-                } else {
-                    p.exe_path.to_ascii_lowercase()
-                },
-            );
-            if fg_exes.contains(&key) {
-                p.is_foreground = true;
-            }
-            if vis_exes.contains(&key) {
-                p.visible_window = true;
-            }
+    let mut fg_exes: HashSet<(u32, &str)> = HashSet::new();
+    let mut vis_exes: HashSet<(u32, &str)> = HashSet::new();
+    for (idx, session_id, exe) in &browser_keys {
+        let p = &procs[*idx];
+        if p.is_foreground {
+            fg_exes.insert((*session_id, exe.as_str()));
+        }
+        if p.visible_window {
+            vis_exes.insert((*session_id, exe.as_str()));
+        }
+    }
+    for (idx, session_id, exe) in &browser_keys {
+        if fg_exes.contains(&(*session_id, exe.as_str())) {
+            procs[*idx].is_foreground = true;
+        }
+        if vis_exes.contains(&(*session_id, exe.as_str())) {
+            procs[*idx].visible_window = true;
         }
     }
 
+    let shell_launchers: Vec<bool> = procs
+        .iter()
+        .map(|p| is_shell_launcher_name(&p.name))
+        .collect();
+    let mut fg_parents: HashSet<u32> = HashSet::new();
+    let mut vis_parents: HashSet<u32> = HashSet::new();
     let max_hops = procs.len().min(6);
     for _ in 0..max_hops {
-        let mut fg_parents: HashSet<u32> = HashSet::new();
-        let mut vis_parents: HashSet<u32> = HashSet::new();
-        for p in procs.iter() {
-            if is_shell_launcher_name(&p.name) {
+        fg_parents.clear();
+        vis_parents.clear();
+        for (p, shell_launcher) in procs.iter().zip(&shell_launchers) {
+            if *shell_launcher {
                 continue;
             }
             if p.is_foreground {
@@ -391,19 +429,16 @@ pub fn is_protected_process(p: &WinProc, self_pid: u32) -> bool {
 }
 
 pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) -> bool {
-    let lower = p.name.to_ascii_lowercase();
-    let lower_path = p.exe_path.to_ascii_lowercase();
-    if extra.iter().any(|w| {
-        !w.is_empty()
-            && (lower == *w || lower.contains(w.as_str()) || lower_path.contains(w.as_str()))
-    }) {
-        return true;
-    }
     if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || p.is_foreground || p.visible_window {
         return true;
     }
-    matches!(
-        lower.as_str(),
+    if extra.iter().any(|w| {
+        !w.is_empty() && (contains_lower_ascii(&p.name, w) || contains_lower_ascii(&p.exe_path, w))
+    }) {
+        return true;
+    }
+    matches_lower_ascii!(
+        &p.name,
         "system"
             | "registry"
             | "smss.exe"
@@ -456,9 +491,8 @@ pub fn is_protected_process_cfg(p: &WinProc, self_pid: u32, extra: &[String]) ->
 }
 
 pub fn is_indexer_process(p: &WinProc) -> bool {
-    let lower = p.name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
+    matches_lower_ascii!(
+        &p.name,
         "searchindexer.exe"
             | "searchprotocolhost.exe"
             | "searchfilterhost.exe"
@@ -511,13 +545,8 @@ pub fn is_deferrable_process_cfg(p: &WinProc, extra: &[String]) -> bool {
     if is_indexer_process(p) {
         return true;
     }
-    let lower_name = p.name.to_ascii_lowercase();
-    let lower_path = p.exe_path.to_ascii_lowercase();
     extra.iter().any(|w| {
-        !w.is_empty()
-            && (lower_name == *w
-                || lower_name.contains(w.as_str())
-                || lower_path.contains(w.as_str()))
+        !w.is_empty() && (contains_lower_ascii(&p.name, w) || contains_lower_ascii(&p.exe_path, w))
     })
 }
 
@@ -529,16 +558,13 @@ pub fn is_game_process_cfg(p: &WinProc, whitelist: &[String]) -> bool {
     if p.session_id == 0 || is_protected_only_name(&p.name) {
         return false;
     }
-    let lower_path = p.exe_path.to_ascii_lowercase();
-    let lower_name = p.name.to_ascii_lowercase();
-    if whitelist
-        .iter()
-        .any(|w| !w.is_empty() && (lower_name == *w || lower_path.contains(w.as_str())))
-    {
+    if whitelist.iter().any(|w| {
+        !w.is_empty() && (eq_lower_ascii(&p.name, w) || contains_lower_ascii(&p.exe_path, w))
+    }) {
         return true;
     }
-    if matches!(
-        lower_name.as_str(),
+    if matches_lower_ascii!(
+        &p.name,
         "steam.exe"
             | "steamwebhelper.exe"
             | "epicgameslauncher.exe"
@@ -551,15 +577,15 @@ pub fn is_game_process_cfg(p: &WinProc, whitelist: &[String]) -> bool {
     ) {
         return false;
     }
-    lower_path.contains("\\steamapps\\common\\")
-        || lower_path.contains("\\epic games\\")
-        || lower_name.ends_with("-win64-shipping.exe")
-        || matches!(lower_name.as_str(), "robloxplayerbeta.exe")
+    contains_lower_ascii(&p.exe_path, r"\steamapps\common\")
+        || contains_lower_ascii(&p.exe_path, r"\epic games\")
+        || ends_lower_ascii(&p.name, "-win64-shipping.exe")
+        || eq_lower_ascii(&p.name, "robloxplayerbeta.exe")
 }
 
 fn is_protected_only_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
+    matches_lower_ascii!(
+        name,
         "system" | "svchost.exe" | "dwm.exe" | "audiodg.exe" | "explorer.exe"
     )
 }
