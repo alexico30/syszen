@@ -878,10 +878,17 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     add(
         "sched_ext",
         ext_status,
-        format!(
-            "state={} ops={}",
-            m.sched.sched_ext_state, m.sched.sched_ext_ops
-        ),
+        if m.sched.sched_ext_state == "enabled" {
+            format!(
+                "state={} ops={}; a BPF scheduler may not implement cgroup CPU callbacks, so the effect of cpu.weight/cpu.idle/uclamp is unproven here and syszen does not write them as doses; cpuset, freeze, memory and io.max/io.latency carry the policy instead",
+                m.sched.sched_ext_state, m.sched.sched_ext_ops
+            )
+        } else {
+            format!(
+                "state={} ops={}",
+                m.sched.sched_ext_state, m.sched.sched_ext_ops
+            )
+        },
     );
     let all = collect_procs_light(None);
     let ananicy = all
@@ -1048,16 +1055,24 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         .map(|text| iocost_enabled(&text))
         .unwrap_or(false);
     let bfq = bfq_scheduler_present();
+    let io_max = std::path::Path::new("/sys/fs/cgroup/io.max").exists();
+    let io_latency = std::path::Path::new("/sys/fs/cgroup/io.latency").exists();
     add(
         "io_weight_control",
-        if iocost {
+        if iocost || io_max || io_latency {
             CheckStatus::Ok
         } else {
             CheckStatus::Warn
         },
-        format!(
-            "iocost_enabled={iocost} bfq_scheduler={bfq}; io.weight proportional control requires iocost (BFQ uses io.bfq.weight); syszen does not write ineffective io.weight"
-        ),
+        if iocost {
+            format!(
+                "iocost_enabled={iocost} bfq_scheduler={bfq}; io.weight proportional control has an executor"
+            )
+        } else {
+            format!(
+                "iocost_enabled={iocost} bfq_scheduler={bfq} io_max={io_max} io_latency={io_latency}; io.weight requires iocost (BFQ uses io.bfq.weight), so syszen does not write it and uses bounded io.max caps with io.latency targets instead"
+            )
+        },
     );
     match disk_free_bytes("/") {
         Ok((total, free)) => add(
@@ -1959,7 +1974,10 @@ pub fn cmd_bench(json: bool) -> i32 {
     let base_p50 = percentile(&base, 50.0);
     let base_p99 = percentile(&base, 99.0);
 
-    // Spawn 4 synthetic background CPU hogs and measure ABBA contention: normal priority vs SCHED_IDLE/nice=19
+    // Spawn 4 synthetic background CPU hogs and measure ABBA contention:
+    // normal priority vs nice=19/yield. This probes whether the running
+    // scheduler honours nice at all; it does not measure the cpuset or
+    // freeze isolation syszen applies when sched_ext ignores nice.
     let stop = Arc::new(AtomicBool::new(false));
     let low_prio = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
@@ -2019,9 +2037,10 @@ pub fn cmd_bench(json: bool) -> i32 {
 
     if json {
         println!(
-            r#"{{"schema_version":1,"cpu":"{}","sched_ext":"{}","base_p50_us":{},"base_p99_us":{},"unclamped_p50_us":{},"unclamped_p99_us":{},"clamped_p50_us":{},"clamped_p99_us":{},"effect_size_mad":{:.3}}}"#,
+            r#"{{"schema_version":2,"cpu":"{}","sched_ext":"{}","sched_ext_state":"{}","mechanism":"nice19_yield","proves_isolation":false,"base_p50_us":{},"base_p99_us":{},"unclamped_p50_us":{},"unclamped_p99_us":{},"clamped_p50_us":{},"clamped_p99_us":{},"effect_size_mad":{:.3}}}"#,
             esc(&m.cpu_model),
             esc(&m.sched.sched_ext_ops),
+            esc(&m.sched.sched_ext_state),
             base_p50,
             base_p99,
             unc_p50,
@@ -2032,7 +2051,7 @@ pub fn cmd_bench(json: bool) -> i32 {
         );
     } else {
         let style = render::UiStyle::detect();
-        let lines = vec![
+        let mut lines = vec![
             format!("CPU: {}", m.cpu_model),
             format!("Scheduler: {} (seed=0x535a424e)", m.sched.sched_ext_ops),
             format!(
@@ -2044,7 +2063,7 @@ pub fn cmd_bench(json: bool) -> i32 {
                 unc_p50, unc_p99
             ),
             format!(
-                "Isolated (nice=19/yield) : p50={}us   p99={}us",
+                "Deprioritized nice/yield : p50={}us   p99={}us",
                 clm_p50, clm_p99
             ),
             format!(
@@ -2053,6 +2072,12 @@ pub fn cmd_bench(json: bool) -> i32 {
                 effect_size
             ),
         ];
+        if m.sched.sched_ext_state == "enabled" {
+            lines.push(
+                "sched_ext is enabled: nice/yield may be ignored, so this probe does not prove isolation; syszen uses cpuset and freeze there"
+                    .to_string(),
+            );
+        }
         for row in render::panel(
             "syszen bench (ABBA)",
             &lines,
