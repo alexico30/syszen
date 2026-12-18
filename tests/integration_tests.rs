@@ -14,6 +14,7 @@ use syszen::proto::{
     GpuProfile, HelperCmd, HelperRequest, HelperResponse, HW_FLAG_ACTIVE, HW_FLAG_DMA_LATENCY,
     HW_FLAG_EPP_PERF, HW_FLAG_GPU_BOOST, HW_FLAG_WATERMARK,
 };
+use syszen::state::StateSnapshot;
 
 fn temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -217,4 +218,55 @@ fn helper_protocol_gaming_hw_flags_and_profile() {
     let resp = HelperResponse::ok(HelperCmd::SetGamingHw);
     let dec_resp = HelperResponse::from_bytes(resp.as_bytes()).unwrap();
     assert_eq!(dec_resp.status, 0);
+}
+
+#[test]
+fn release_metadata_is_consistent() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let version = env!("CARGO_PKG_VERSION");
+    let read = |rel: &str| {
+        fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    };
+    assert!(read("Cargo.toml").contains(&format!("version = \"{version}\"")));
+    assert!(read("CHANGELOG.md").contains(&format!("v{version}")));
+    let notes = read(&format!(".github/release-notes/v{version}.md"));
+    for artifact in [
+        format!("syszen-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
+        format!("syszen-v{version}-my-pc-znver4-unknown-linux-gnu.tar.gz"),
+        format!("syszen-v{version}-x86_64-pc-windows-msvc.zip"),
+    ] {
+        assert!(notes.contains(&artifact), "release notes miss {artifact}");
+    }
+    assert!(read("README.md").contains(&format!("syszen {version}")));
+    assert!(read("assets/cockpit.html").contains(&format!("v{version}")));
+}
+
+#[test]
+fn malformed_external_inputs_do_not_panic() {
+    for len in 0..64 {
+        let bytes = vec![0xff; len];
+        if let Some(req) = HelperRequest::from_bytes(&bytes) {
+            assert!(!req.validate(false));
+            assert!(!req.validate(true));
+        }
+        if let Some(resp) = HelperResponse::from_bytes(&bytes) {
+            assert!(!resp.validate_for(HelperCmd::Ping));
+        }
+    }
+    // Deterministic printable garbage through the config and state parsers:
+    // they may reject or ignore it, but must never panic on hostile input.
+    let mut seed = 0x1234_5678u32;
+    let mut text = String::new();
+    for _ in 0..4096 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        text.push(char::from_u32(32 + (seed >> 24) % 95).unwrap());
+        if seed & 0x0f == 0 {
+            text.push('\n');
+        }
+    }
+    let mut cfg = Config::default();
+    let mut warnings = Vec::new();
+    cfg.apply_str(&text, "malformed-input-test", &mut warnings);
+    let _ = cfg.validate();
+    let _ = StateSnapshot::from_json(&text);
 }

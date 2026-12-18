@@ -11,14 +11,21 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-linux:
     name: Linux x86_64 (main)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -40,6 +47,16 @@ jobs:
           cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}"
+
+      - name: Verify Linux archive
+        shell: bash
+        run: |
+          archive="dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -tzf "$archive" > dist/linux-contents.txt
+          for required in syszen syszen-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket config/syszen.conf.example assets/cockpit.html; do
+            grep -qx "syszen-${GITHUB_REF_NAME}/$required" dist/linux-contents.txt
+          done
+          "dist/syszen-${GITHUB_REF_NAME}/syszen" --version | grep -F "syszen ${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -49,10 +66,12 @@ jobs:
   build-my-pc:
     name: Linux znver4 (my-pc)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           ref: "mypc-${{ github.ref_name }}"
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -78,6 +97,18 @@ jobs:
           cp target/release/syszen target/release/syszen-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging scripts "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}-my-pc"
+
+      - name: Verify my-pc archive and overlay
+        shell: bash
+        run: |
+          grep -q 'target-cpu=znver4' .cargo/config.toml
+          grep -q '^aggressiveness = aggressive' config/syszen.conf.example
+          bash -n scripts/deploy-my-pc.sh
+          archive="dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz"
+          tar -tzf "$archive" > dist/my-pc-contents.txt
+          for required in syszen syszen-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile systemd/syszen.service config/syszen.conf.example assets/cockpit.html packaging/arch/PKGBUILD scripts/deploy-my-pc.sh; do
+            grep -qx "syszen-${GITHUB_REF_NAME}-my-pc/$required" dist/my-pc-contents.txt
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: my-pc
@@ -87,10 +118,12 @@ jobs:
   build-windows:
     name: Windows x86_64 (windows)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           ref: "windows-${{ github.ref_name }}"
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -106,6 +139,21 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
+      - name: Parse PowerShell packaging scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem packaging/windows -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Host "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
+            }
+          }
+          if ($failed) { throw "PowerShell parse errors" }
+
       - name: Package Windows archive
         shell: pwsh
         run: |
@@ -118,6 +166,23 @@ jobs:
           Copy-Item -Recurse packaging/windows "$stage/packaging/windows"
           Copy-Item -Recurse assets "$stage/assets"
           Compress-Archive -Path $stage -DestinationPath "dist/syszen-$version-x86_64-pc-windows-msvc.zip"
+
+      - name: Verify Windows archive and overlay
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath "src/windows/daemon.rs" -PathType Leaf)) { throw "windows overlay is missing src/windows/daemon.rs" }
+          $version = "${{ github.ref_name }}"
+          $zip = "dist/syszen-$version-x86_64-pc-windows-msvc.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($required in @("syszen-$version-windows/syszen.exe", "syszen-$version-windows/README.windows.md", "syszen-$version-windows/syszen.conf.example", "syszen-$version-windows/packaging/windows/bootstrap.ps1", "syszen-$version-windows/assets/cockpit.html")) {
+              if ($entries -notcontains $required) { throw "Missing $required in $zip" }
+            }
+          } finally { $archive.Dispose() }
+          $reported = & target/release/syszen.exe --version
+          if ($reported -notlike "*syszen $($version.TrimStart('v'))*") { throw "Unexpected version: $reported" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -126,12 +191,16 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [build-linux, build-my-pc, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           path: source
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -140,7 +209,11 @@ jobs:
         shell: bash
         run: |
           ls -la dist
-          (cd dist && sha256sum syszen-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          test -f "source/.github/release-notes/${GITHUB_REF_NAME}.md"
+          count="$(find dist -maxdepth 1 -type f \( -name 'syszen-*.tar.gz' -o -name 'syszen-*.zip' \) | wc -l)"
+          count="${count//[[:space:]]/}"
+          test "$count" -eq 3
+          (cd dist && sha256sum syszen-* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
           name: "syszen ${{ github.ref_name }}"

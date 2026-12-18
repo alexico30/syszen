@@ -17,8 +17,11 @@ jobs:
   linux:
     if: github.ref != 'refs/heads/windows' && github.base_ref != 'windows'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -37,11 +40,35 @@ jobs:
           fi
           cargo build --release --locked
 
+      - name: Syntax-check shell scripts
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for f in scripts/*.sh; do bash -n "$f"; done
+
+      - name: Smoke-test Linux archive layout
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          stage="dist/syszen-v${version}"
+          mkdir -p "$stage"
+          cp target/release/syszen target/release/syszen-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp -r systemd config assets docs packaging "$stage/"
+          tar -czf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-v${version}"
+          tar -tzf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" > dist/contents.txt
+          for required in syszen syszen-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket config/syszen.conf.example assets/cockpit.html; do
+            grep -qx "syszen-v${version}/$required" dist/contents.txt
+          done
+          "$stage/syszen" --version | grep -F "syszen $version"
+
   windows:
     if: github.ref == 'refs/heads/windows' || github.base_ref == 'windows'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -49,3 +76,42 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
+
+      - name: Parse PowerShell packaging scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem packaging/windows -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Host "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
+            }
+          }
+          if ($failed) { throw "PowerShell parse errors" }
+
+      - name: Smoke-test Windows archive layout
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          $stage = "dist/syszen-v$version-windows"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, LICENSE $stage/
+          Copy-Item config/syszen.conf.example "$stage/syszen.conf.example"
+          New-Item -ItemType Directory -Force "$stage/packaging" | Out-Null
+          Copy-Item -Recurse packaging/windows "$stage/packaging/windows"
+          Copy-Item -Recurse assets "$stage/assets"
+          $zip = "dist/syszen-v$version-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($required in @("syszen-v$version-windows/syszen.exe", "syszen-v$version-windows/README.windows.md", "syszen-v$version-windows/syszen.conf.example", "syszen-v$version-windows/packaging/windows/bootstrap.ps1", "syszen-v$version-windows/assets/cockpit.html")) {
+              if ($entries -notcontains $required) { throw "Missing $required in $zip" }
+            }
+          } finally { $archive.Dispose() }
+          $reported = & target/release/syszen.exe --version
+          if ($reported -notlike "*syszen $version*") { throw "Unexpected version: $reported" }
