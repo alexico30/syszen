@@ -708,6 +708,33 @@ fn bfq_scheduler_present() -> bool {
     })
 }
 
+fn io_fallback_interfaces_in(root: &Path, uid: u32) -> (bool, bool) {
+    // The cgroup root has no io.max/io.latency files. The executable
+    // fallback is proven by the io controller being delegated through
+    // app.slice to the scopes syszen manages, plus the interface files
+    // on app.slice itself.
+    let app_slice = root.join(format!(
+        "user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    ));
+    let io_delegated =
+        fs::read_to_string(app_slice.join("cgroup.subtree_control")).is_ok_and(|controllers| {
+            controllers
+                .split_whitespace()
+                .any(|controller| controller == "io")
+        });
+    if !io_delegated {
+        return (false, false);
+    }
+    (
+        app_slice.join("io.max").is_file(),
+        app_slice.join("io.latency").is_file(),
+    )
+}
+
+fn io_fallback_interfaces(uid: u32) -> (bool, bool) {
+    io_fallback_interfaces_in(Path::new("/sys/fs/cgroup"), uid)
+}
+
 pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     let m: SystemMetrics = collect_metrics();
     let mut checks: Vec<Check> = Vec::new();
@@ -1055,8 +1082,7 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         .map(|text| iocost_enabled(&text))
         .unwrap_or(false);
     let bfq = bfq_scheduler_present();
-    let io_max = std::path::Path::new("/sys/fs/cgroup/io.max").exists();
-    let io_latency = std::path::Path::new("/sys/fs/cgroup/io.latency").exists();
+    let (io_max, io_latency) = io_fallback_interfaces(current_uid());
     add(
         "io_weight_control",
         if iocost || io_max || io_latency {
@@ -1070,7 +1096,15 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             )
         } else {
             format!(
-                "iocost_enabled={iocost} bfq_scheduler={bfq} io_max={io_max} io_latency={io_latency}; io.weight requires iocost (BFQ uses io.bfq.weight), so syszen does not write it and uses bounded io.max caps with io.latency targets instead"
+                "iocost_enabled={iocost} bfq_scheduler={bfq} io_max={io_max} io_latency={io_latency}; io.weight requires iocost (BFQ uses io.bfq.weight), so syszen does not write it; {}",
+                match (io_max, io_latency) {
+                    (true, true) =>
+                        "bounded io.max caps and io.latency targets carry the fallback",
+                    (true, false) => "bounded io.max caps carry the fallback",
+                    (false, true) => "io.latency targets carry the fallback",
+                    (false, false) =>
+                        "no delegated io.max/io.latency fallback is available in app.slice"
+                }
             )
         },
     );
@@ -2106,5 +2140,40 @@ pub fn cmd_export_html(path: &str) -> i32 {
             eprintln!("syszen export-html: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_fallback_interfaces_require_delegated_app_slice() {
+        let root =
+            std::env::temp_dir().join(format!("syszen-cli-io-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app_slice = root.join("user.slice/user-1000.slice/user@1000.service/app.slice");
+        fs::create_dir_all(&app_slice).unwrap();
+        // Files in the cgroup root do not prove that the scopes syszen
+        // manages can use the fallback.
+        fs::write(root.join("io.max"), "").unwrap();
+        fs::write(root.join("io.latency"), "").unwrap();
+        fs::write(app_slice.join("io.max"), "").unwrap();
+        fs::write(app_slice.join("io.latency"), "").unwrap();
+        fs::write(
+            app_slice.join("cgroup.subtree_control"),
+            "cpuset cpu memory pids",
+        )
+        .unwrap();
+        assert_eq!(io_fallback_interfaces_in(&root, 1000), (false, false));
+        fs::write(
+            app_slice.join("cgroup.subtree_control"),
+            "cpuset cpu io memory pids",
+        )
+        .unwrap();
+        assert_eq!(io_fallback_interfaces_in(&root, 1000), (true, true));
+        fs::remove_file(app_slice.join("io.latency")).unwrap();
+        assert_eq!(io_fallback_interfaces_in(&root, 1000), (true, false));
+        let _ = fs::remove_dir_all(root);
     }
 }
