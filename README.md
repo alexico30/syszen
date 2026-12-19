@@ -203,6 +203,7 @@ Mem: 22.8/31.2 GiB avail [####----------] 27% cached 5.2 GiB
 | **`syszen-net-helper`** | Отдельный привилегированный сетевой помощник, запускаемый systemd socket activation только для opt-in Network Guard. Имеет только `CAP_NET_ADMIN` без `CAP_SYS_ADMIN`; сокет `0660` в группе `syszen-net`, и сверх группы вызывающий проверяется по kernel-данным (`SO_PEERCRED`, живой владелец `/proc/<pid>`, сессия с лидером того же uid, свой `user.slice/user-<uid>.slice/`), затем — owner/heartbeat и rate limits. Принимает ограниченное typed desired state без команд, путей и shell от клиента и сам выводит фиксированные argv `tc`/`nft`/`ip`/`iw`. Перед мутацией пишет journal intent/before/readback и per-mechanism progress в `/var/lib/syszen/net-state`; чужие qdisc/nft/RPS/Wi-Fi значения не перезаписывает, исходный qdisc восстанавливает с точными параметрами и handle, а свои изменения откатывает при выходе из Gaming, dry-run, отключении конфига, heartbeat timeout, сигнале или crash recovery. |
 
 Подробный разбор: [docs/NEXT_LEVEL_ARCHITECTURE.md](docs/NEXT_LEVEL_ARCHITECTURE.md).
+Живые замеры с методом и ограничениями: [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Ветки
 
