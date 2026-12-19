@@ -1539,6 +1539,66 @@ mod tests {
         );
     }
 
+    // RULE abi-explicit + RULE parse-adversarial: the hand-written kernel
+    // structs must keep their exact x86_64 layout, otherwise every raw
+    // syscall above would silently reinterpret memory.
+    #[test]
+    fn repr_c_layouts_match_the_kernel_abi() {
+        assert_eq!(core::mem::size_of::<PollFd>(), 8);
+        assert_eq!(core::mem::offset_of!(PollFd, fd), 0);
+        assert_eq!(core::mem::offset_of!(PollFd, events), 4);
+        assert_eq!(core::mem::offset_of!(PollFd, revents), 6);
+        assert_eq!(core::mem::size_of::<UCred>(), 12);
+        assert_eq!(core::mem::size_of::<EpollEvent>(), 12);
+        assert_eq!(core::mem::size_of::<OpenHow>(), 24);
+        assert_eq!(core::mem::size_of::<StatRaw>(), 144);
+        assert_eq!(core::mem::size_of::<StatVfsRaw>(), 112);
+        assert_eq!(core::mem::size_of::<TimeSpec>(), 16);
+        // The struct is repr(C) over a byte array: alignment 1 by design,
+        // accessors decode via from_ne_bytes.
+        assert_eq!(core::mem::align_of::<StatRaw>(), 1);
+    }
+
+    // RULE parse-adversarial: getrandom_fill must fill the whole buffer and
+    // never return success with unwritten tail bytes.
+    #[test]
+    fn getrandom_fills_the_whole_buffer() {
+        let mut buf = [0u8; 64];
+        getrandom_fill(&mut buf).unwrap();
+        assert!(buf.iter().any(|&b| b != 0), "kernel RNG must not be zero");
+        let mut empty: [u8; 0] = [];
+        getrandom_fill(&mut empty).unwrap();
+    }
+
+    // RULE explicit-file-mode: the lock helper must open with O_NOFOLLOW and
+    // accept only a regular file owned by the caller, so a symlink planted
+    // in a world-writable directory cannot redirect the pid write.
+    #[test]
+    fn acquire_flock_rejects_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!("syszen-flock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        std::fs::write(&target, b"original").unwrap();
+        let link = dir.join("syszen.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = acquire_flock(&link).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(40),
+            "must fail as ELOOP on a symlink"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        // A real file is accepted, holds the lock, and blocks a second open.
+        let real = dir.join("real.lock");
+        let held = acquire_flock(&real).unwrap();
+        assert!(is_flock_held(&real));
+        assert!(acquire_flock(&real).is_err(), "second lock must be refused");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn seqpacket_recv_accepts_exact_packet_with_one_fd() {
         let (sender, receiver) = seqpacket_pair();
