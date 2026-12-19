@@ -7982,6 +7982,129 @@ mod tests {
     }
 
     #[test]
+    fn net_guard_records_and_clears_the_applied_state_consistently() {
+        let mut engine = gaming_engine();
+        assert!(!engine.net_guard_needs_restore());
+
+        let desired = NetGuardDesired {
+            interface: "enp9s0".to_string(),
+            ifindex: 2,
+            priority: true,
+            wifi_latency: false,
+            rps_mask: 0x00ff,
+            bufferbloat_guard: false,
+            up_mbps: 0,
+            down_mbps: 0,
+            scopes: vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-bulk.scope".to_string(),
+            ],
+        };
+        assert!(desired.validate(), "sample desired must be valid");
+
+        let key = desired.canonical_key();
+        engine.record_net_guard_desired(&desired, key.clone(), 1_000);
+        assert!(
+            engine.net_guard_needs_restore(),
+            "a recorded key needs restore"
+        );
+        assert_eq!(engine.net_guard_key, key);
+        assert_eq!(engine.net_guard_key_id, desired.key_id());
+        assert_eq!(engine.net_guard_interface, "enp9s0");
+        assert!(engine.net_guard_priority);
+        assert!(!engine.net_guard_wifi_latency);
+        assert_eq!(engine.net_guard_rps_mask, 0x00ff);
+        assert_eq!(engine.net_guard_scopes, 1);
+        assert_eq!(engine.net_guard_last_heartbeat_ms, 1_000);
+        assert!(
+            engine.net_guard_pending_key.is_empty(),
+            "recording clears the debounce"
+        );
+
+        // The recorded intent alone is what the clear path owns; the applied
+        // and unknown flags belong to the transport outcome and are cleared
+        // separately once restore has been confirmed.
+        engine.clear_net_guard_recorded_state();
+        assert!(!engine.net_guard_needs_restore());
+        assert!(engine.net_guard_key.is_empty());
+        assert!(engine.net_guard_key_id.is_empty());
+        assert!(engine.net_guard_interface.is_empty());
+        assert!(!engine.net_guard_priority);
+        assert!(!engine.net_guard_wifi_latency);
+        assert_eq!(engine.net_guard_rps_mask, 0);
+        assert_eq!(engine.net_guard_scopes, 0);
+    }
+
+    #[test]
+    fn net_guard_needs_restore_tracks_every_outstanding_state_class() {
+        let mut engine = gaming_engine();
+        // Nothing applied, nothing unknown, no key: nothing to restore.
+        assert!(!engine.net_guard_needs_restore());
+
+        engine.net_guard_applied = true;
+        assert!(engine.net_guard_needs_restore());
+        engine.net_guard_applied = false;
+
+        // An apply whose result is unknown may have mutated the helper.
+        engine.net_guard_unknown = true;
+        assert!(engine.net_guard_needs_restore());
+        engine.net_guard_unknown = false;
+
+        // A recorded key without the applied flag still means ownership.
+        engine.net_guard_key = "enp9s0|1|1|0|0|0".to_string();
+        assert!(engine.net_guard_needs_restore());
+    }
+
+    #[test]
+    fn read_fg_hot_cpumask_follows_only_game_processes_with_live_tasks() {
+        let engine = gaming_engine();
+        // No processes at all: nothing to protect, no hot mask.
+        assert_eq!(engine.read_fg_hot_cpumask(&[], &[]), 0);
+
+        // A background process must never feed the foreground mask, even
+        // when it is the only one present.
+        let bg = proc_entry(99, "bash", "app.slice/app-shell.scope", 1_000);
+        assert_eq!(engine.read_fg_hot_cpumask(&[bg], &[Role::Background]), 0);
+
+        // A game process whose /proc entry does not exist cannot produce a
+        // mask; the reader must degrade to 0 instead of panicking.
+        let gone = proc_entry(i32::MAX - 2, "sober", "app.slice/app-sober.scope", 900_000);
+        assert_eq!(engine.read_fg_hot_cpumask(&[gone], &[Role::Game]), 0);
+
+        // The current process is a real, live task tree, so asking for it as
+        // the game yields at least the CPU one of its threads runs on.
+        let me = proc_entry(
+            std::process::id() as i32,
+            "syszen-test",
+            "app.slice/app-test.scope",
+            900_000,
+        );
+        let mask = engine.read_fg_hot_cpumask(&[me], &[Role::Game]);
+        assert_ne!(mask, 0, "a live game task must report its hot CPU");
+    }
+
+    #[test]
+    fn topology_steering_eligibility_excludes_interactive_background() {
+        // Eligibility is Indexer or unanimously deferrable Background only:
+        // an interactive Background may be a visible window on Linux, so it
+        // must never be pinned into a narrow cpuset "for the game".
+        assert!(PolicyEngine::topology_steer_eligible(Role::Indexer, false));
+        assert!(PolicyEngine::topology_steer_eligible(Role::Indexer, true));
+        assert!(PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            true
+        ));
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            false
+        ));
+        assert!(!PolicyEngine::topology_steer_eligible(Role::Game, true));
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Protected,
+            true
+        ));
+    }
+
+    #[test]
     fn topology_target_count_shrinks_with_aggressiveness_and_guards_small_machines() {
         use crate::config::Aggressiveness;
         // Tiny partitions are never steered: they have no slack.
