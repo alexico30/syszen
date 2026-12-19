@@ -907,6 +907,79 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_roundtrips_through_a_real_file_atomically() {
+        let dir = std::env::temp_dir().join(format!("syszen-state-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested/state.json");
+        let s = StateSnapshot {
+            seq: 7,
+            mode: "build".to_string(),
+            mem_available_kb: 5_000_000,
+            ..StateSnapshot::default()
+        };
+        s.write_atomic(&path).expect("state written");
+        // No temporary sibling survives a successful write.
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["state.json".to_string()]);
+        let back = StateSnapshot::read_from(&path).expect("state read");
+        assert_eq!(back.seq, 7);
+        assert_eq!(back.mode, "build");
+        assert_eq!(back.mem_available_kb, 5_000_000);
+        // A second write truncates rather than appending.
+        let mut s2 = back;
+        s2.seq = 8;
+        s2.write_atomic(&path).unwrap();
+        assert_eq!(StateSnapshot::read_from(&path).unwrap().seq, 8);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(StateSnapshot::read_from(&path).is_none());
+    }
+
+    #[test]
+    fn from_json_refuses_non_objects_and_unversioned_documents() {
+        assert!(StateSnapshot::from_json("").is_none());
+        assert!(StateSnapshot::from_json("[]").is_none());
+        assert!(StateSnapshot::from_json("{\"v\":0}").is_none());
+        assert!(StateSnapshot::from_json("{\"seq\":5}").is_none());
+        // A document without any optional fields is still a valid v=1 state.
+        let minimal = StateSnapshot::from_json("{\"v\":1}").expect("minimal state");
+        assert_eq!(minimal.v, 1);
+        assert_eq!(minimal.seq, 0);
+    }
+
+    #[test]
+    fn numeric_scalar_parsers_reject_garbage_and_non_finite_values() {
+        let doc = r#"{"a":42,"neg":-17,"cost":12.75,"bad":"x","nan":NaN,"dash":-}"#;
+        assert_eq!(find_u64(doc, "a"), Some(42));
+        assert_eq!(find_u64(doc, "neg"), None, "unsigned must not take a minus");
+        assert_eq!(find_u64(doc, "missing"), None);
+        assert_eq!(find_i64(doc, "neg"), Some(-17));
+        assert_eq!(find_i64(doc, "dash"), None);
+        assert_eq!(find_f64(doc, "cost"), Some(12.75));
+        // NaN / infinity and a bare dash must never survive as numbers.
+        assert_eq!(find_f64(r#"{"nan":NaN}"#, "nan"), None);
+        assert_eq!(find_f64(r#"{"inf":inf}"#, "inf"), None);
+        assert_eq!(find_f64(doc, "dash"), None);
+        assert_eq!(find_bool(doc, "bad"), None);
+        assert_eq!(find_bool(r#"{"t":true,"f":false}"#, "t"), Some(true));
+    }
+
+    #[test]
+    fn string_and_delimited_parsers_handle_escapes_and_nesting() {
+        let doc = r#"{"s":"a\"b\\c\nd","obj":{"in":{"deep":1}},"arr":[{"x":1},{"y":2}],"q":plain}"#;
+        assert_eq!(find_str(doc, "s").as_deref(), Some("a\"b\\c\nd"));
+        assert_eq!(find_str(doc, "q"), None, "unquoted value is not a string");
+        assert_eq!(find_object(doc, "obj"), Some(r#"{"in":{"deep":1}}"#));
+        assert_eq!(find_array(doc, "arr"), Some(r#"[{"x":1},{"y":2}]"#));
+        assert_eq!(
+            split_objects(r#"[{"x":1},{"y":2}]"#),
+            vec![r#"{"x":1}"#, r#"{"y":2}"#]
+        );
+    }
+
+    #[test]
     fn find_f64_and_shares_work() {
         let line = r#"{"stall_ms":16.25,"outcome_pct":-24.1,"shares":[0.10,0.06,0.02,0.02,0.68,0.02,0.00]}"#;
         assert_eq!(find_f64(line, "stall_ms"), Some(16.25));
