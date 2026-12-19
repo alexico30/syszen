@@ -205,7 +205,21 @@ pub fn print_policy_memory_panel(
         println!("{}", store.policy_json(now_u));
         return 0;
     }
-    let style = UiStyle::detect();
+    for row in policy_memory_lines(store, filter, now_u, title, UiStyle::detect()) {
+        println!("{row}");
+    }
+    0
+}
+
+/// Builds the framed Policy Memory panel. Pure for the same reason as the
+/// other renderers: the table format is a contract worth pinning.
+pub fn policy_memory_lines(
+    store: &crate::profile::ProfileStore,
+    filter: &str,
+    now_u: u64,
+    title: &str,
+    style: UiStyle,
+) -> Vec<String> {
     let cells = store.policy_cells_for(filter);
     let mut lines = Vec::new();
     if cells.is_empty() {
@@ -230,16 +244,13 @@ pub fn print_policy_memory_panel(
             ));
         }
     }
-    for row in panel(
+    panel(
         title,
         &lines,
         style.width.clamp(84, 118),
         style.color,
         style.unicode,
-    ) {
-        println!("{row}");
-    }
-    0
+    )
 }
 
 pub fn stutter_breakdown_lines(
@@ -291,7 +302,15 @@ pub fn print_live_stutter_explain(raw: &str, json: bool) -> i32 {
         println!("{}", raw.trim());
         return 0;
     }
-    let style = UiStyle::detect();
+    for row in live_stutter_explain_lines(raw, UiStyle::detect()) {
+        println!("{row}");
+    }
+    0
+}
+
+/// Builds the framed live Stutter explain panel. Pure so the field layout
+/// and the absent-value fallbacks can be asserted without a terminal.
+pub fn live_stutter_explain_lines(raw: &str, style: UiStyle) -> Vec<String> {
     let shares = parse_shares_7(raw).unwrap_or([0.0; 7]);
     let unknown = find_f64(raw, "unknown").unwrap_or(1.0);
     let conf = find_f64(raw, "confidence").unwrap_or(0.0);
@@ -355,21 +374,31 @@ pub fn print_live_stutter_explain(raw: &str, json: bool) -> i32 {
         style.color,
         style.unicode,
     ));
-    for row in panel(
+    panel(
         "syszen why [black box]",
         &lines,
         style.width.clamp(68, 96),
         style.color,
         style.unicode,
-    ) {
-        println!("{row}");
-    }
-    0
+    )
 }
 
 pub fn try_print_stutter_dna_incident(raw: &str, style: UiStyle) -> bool {
-    if find_str(raw, "type").as_deref() != Some("stutter_dna") && parse_shares_7(raw).is_none() {
+    let Some(lines) = stutter_dna_incident_lines(raw, style) else {
         return false;
+    };
+    for row in lines {
+        println!("{row}");
+    }
+    true
+}
+
+/// Builds the framed Stutter DNA panel, or `None` when the record is not a
+/// Stutter DNA incident. Kept free of stdout so the rendering contract can
+/// be tested without capturing a terminal.
+pub fn stutter_dna_incident_lines(raw: &str, style: UiStyle) -> Option<Vec<String>> {
+    if find_str(raw, "type").as_deref() != Some("stutter_dna") && parse_shares_7(raw).is_none() {
+        return None;
     }
     let box_w = style.width.clamp(68, 96);
     let ts = find_u64(raw, "ts").unwrap_or(0);
@@ -417,19 +446,25 @@ pub fn try_print_stutter_dna_incident(raw: &str, style: UiStyle) -> bool {
         style.color,
         style.unicode,
     ));
-    for row in panel(
+    Some(panel(
         "Stutter DNA Incident",
         &panel_lines,
         box_w,
         style.color,
         style.unicode,
-    ) {
-        println!("{row}");
-    }
-    true
+    ))
 }
 
 pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle) {
+    for row in stutter_rollup_lines(lines, target, style) {
+        println!("{row}");
+    }
+}
+
+/// Aggregates Stutter DNA records into a session rollup, or an empty vector
+/// when fewer than two matching incidents exist. Pure so the time-weighted
+/// maths can be asserted directly.
+pub fn stutter_rollup_lines(lines: &[&str], target: Option<&str>, style: UiStyle) -> Vec<String> {
     let filter_q = match target {
         None | Some("last") | Some("summary") => None,
         Some(q) => Some(q),
@@ -474,17 +509,15 @@ pub fn print_stutter_rollup(lines: &[&str], target: Option<&str>, style: UiStyle
             0,
             format!("Time-weighted across {dna_count} Stutter DNA incidents"),
         );
-        println!();
-        for row in panel(
+        return panel(
             "Session Stutter DNA Rollup",
             &rollup,
             style.width.clamp(68, 96),
             style.color,
             style.unicode,
-        ) {
-            println!("{row}");
-        }
+        );
     }
+    Vec::new()
 }
 
 pub fn panel(
@@ -736,5 +769,154 @@ mod tests {
     fn sparkline_fixed_scale_bounded() {
         let sp = sparkline(&[0.0, 5.0, 10.0, 50.0, f64::NAN], 10.0, 5, true);
         assert_eq!(sp, "▁▅██▁");
+    }
+
+    fn plain_style(width: usize) -> UiStyle {
+        UiStyle {
+            color: false,
+            unicode: true,
+            width,
+        }
+    }
+
+    fn dna_record(ts: u64, dur_ms: u64, peak: f64, action: &str) -> String {
+        format!(
+            r#"{{"type":"stutter_dna","ts":{ts},"mode":"gaming","reason":"stutter_dna","top_cause":"cpu_runqueue_contention","dur_ms":{dur_ms},"peak_stall_ms":{peak:.2},"confidence":0.79,"target_pid":4242,"target_name":"sober","shares":[0.95,0.0,0.0,0.0,0.0003,0.0,0.0],"unknown":0.0497,"action":{action},"outcome_pct":-12.5}}"#
+        )
+    }
+
+    #[test]
+    fn stutter_dna_incident_lines_reject_other_records_and_frame_ours() {
+        assert!(stutter_dna_incident_lines("{\"mode\":\"gaming\"}", plain_style(80)).is_none());
+        assert!(stutter_dna_incident_lines("", plain_style(80)).is_none());
+        let raw = dna_record(1_700_000_000, 16_024, 14.52, "\"cpu_weight_clamp\"");
+        let lines = stutter_dna_incident_lines(&raw, plain_style(80)).expect("dna record renders");
+        let joined = lines.join("\n");
+        assert!(joined.contains("Stutter DNA Incident"), "{joined}");
+        assert!(joined.contains("Timestamp: 1700000000"), "{joined}");
+        assert!(joined.contains("Mode: gaming"), "{joined}");
+        assert!(joined.contains("Target: sober (pid=4242)"), "{joined}");
+        assert!(joined.contains("Top Cause:"), "{joined}");
+        assert!(joined.contains("cpu_runqueue_contention"), "{joined}");
+        assert!(joined.contains("Duration: 16024 ms"), "{joined}");
+        // The panel clips a long row, so assert the visible prefix only.
+        assert!(joined.contains("Peak Stall: 14.52"), "{joined}");
+        assert!(joined.contains("Action   :"), "{joined}");
+        assert!(joined.contains("cpu_weight_clamp"), "{joined}");
+        assert!(joined.contains("DNA Bar"), "{joined}");
+        let width = visible_width(&lines[0]);
+        for line in &lines {
+            assert_eq!(
+                visible_width(line),
+                width,
+                "panel frame stays aligned: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn stutter_rollup_needs_two_incidents_and_respects_its_filter() {
+        let one = dna_record(1, 1_000, 10.0, "null");
+        assert!(stutter_rollup_lines(&[one.as_str()], None, plain_style(80)).is_empty());
+        let a = dna_record(1, 1_000, 10.0, "null");
+        let b = dna_record(2, 3_000, 20.0, "null");
+        let lines = stutter_rollup_lines(&[a.as_str(), b.as_str()], None, plain_style(80));
+        assert!(lines[0].contains("Session Stutter DNA Rollup"), "{lines:?}");
+        assert!(
+            lines[1].contains("Time-weighted across 2 Stutter DNA incidents"),
+            "{lines:?}"
+        );
+        // A filter that matches nothing yields nothing.
+        assert!(stutter_rollup_lines(
+            &[a.as_str(), b.as_str()],
+            Some("no-such-app"),
+            plain_style(80)
+        )
+        .is_empty());
+        // Both records name sober, so the filter matches both.
+        let filtered =
+            stutter_rollup_lines(&[a.as_str(), b.as_str()], Some("sober"), plain_style(80));
+        assert!(
+            filtered[1].contains("across 2 Stutter DNA incidents"),
+            "{filtered:?}"
+        );
+    }
+
+    #[test]
+    fn live_stutter_explain_lines_fall_back_cleanly() {
+        let lines = live_stutter_explain_lines("{}", plain_style(80));
+        let joined = lines.join("\n");
+        assert!(joined.contains("Dominant :"), "{joined}");
+        assert!(joined.contains("clean"), "{joined}");
+        assert!(
+            !joined.contains("Black box"),
+            "no blackbox block without data: {joined}"
+        );
+        let raw = r#"{"dominant":"cpu_runqueue_contention","stall_ms":12.5,"blackbox":{"target":"sober","target_pid":99,"peak_stall_ms":31.5,"peak_age_ms":4000,"window_ms":60000,"points":40,"peak_cause":"cpu_runqueue_contention","peak_confidence":0.81}}"#;
+        let lines = live_stutter_explain_lines(raw, plain_style(80));
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Dominant : cpu_runqueue_contention"),
+            "{joined}"
+        );
+        assert!(joined.contains("stall=12.50 ms"), "{joined}");
+        assert!(joined.contains("Black box: sober (pid=99)"), "{joined}");
+        assert!(joined.contains("Window   : 60.0s, 40 points"), "{joined}");
+    }
+
+    #[test]
+    fn policy_memory_lines_report_absence_then_learned_cells() {
+        let store = crate::profile::ProfileStore::default();
+        let lines =
+            policy_memory_lines(&store, "", 1_700_000_000, "Policy Memory", plain_style(100));
+        let joined = lines.join("\n");
+        assert!(joined.contains("Policy Memory"), "{joined}");
+        assert!(
+            joined.contains("No causal policy outcomes learned yet"),
+            "{joined}"
+        );
+
+        let mut store = crate::profile::ProfileStore::default();
+        for round in 0..3 {
+            store.record_policy_outcome(
+                "sober",
+                "cpu_runqueue_contention",
+                "cpu_weight_clamp",
+                -12.5,
+                0.9,
+                1_700_000_000 + round,
+            );
+        }
+        let lines = policy_memory_lines(
+            &store,
+            "sober",
+            1_700_000_100,
+            "Policy Memory",
+            plain_style(100),
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("sober"), "{joined}");
+        assert!(joined.contains("cpu_runqueue_contention"), "{joined}");
+        // The panel clips a very long cell row, so assert the visible prefix.
+        assert!(joined.contains("mean=-12.5%"), "{joined}");
+        assert!(joined.contains("[LCB -"), "{joined}");
+        assert!(joined.contains("p=21%"), "{joined}");
+        assert!(
+            !joined.contains("No causal policy outcomes learned yet"),
+            "{joined}"
+        );
+        let filtered_out = policy_memory_lines(
+            &store,
+            "no-such-app",
+            1_700_000_100,
+            "Policy Memory",
+            plain_style(100),
+        );
+        assert!(
+            filtered_out
+                .join("\n")
+                .contains("No causal policy outcomes learned yet"),
+            "{filtered_out:?}"
+        );
     }
 }
