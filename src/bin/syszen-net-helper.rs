@@ -4688,6 +4688,309 @@ mod linux_impl {
                 .iter()
                 .all(|(_, state)| *state == MechanismState::Skipped));
         }
+
+        #[test]
+        fn qdisc_snapshot_parser_rejects_every_unrestorable_shape() {
+            // pfifo_fast with the multiqueue optimisation is not the shape the
+            // kernel default prints, so we refuse to guess how to rebuild it.
+            let multiqueue = r#"[{"kind":"pfifo_fast","handle":"2345:","root":true,"refcnt":2,"options":{"bands":3,"priomap":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1],"multiqueue":true}}]"#;
+            assert_eq!(
+                parse_qdisc_snapshot(multiqueue),
+                Err(QdiscSnapshotError::Unsupported)
+            );
+            // noqueue carries no options at all; anything else is a foreign shape.
+            let noqueue =
+                r#"[{"kind":"noqueue","handle":"0:","root":true,"refcnt":2,"options":{}}]"#;
+            let parsed = parse_qdisc_snapshot(noqueue).unwrap();
+            assert_eq!(parsed.kind(), "noqueue");
+            assert_eq!(parsed.handle(), "0:");
+            assert_eq!(
+                parse_qdisc_snapshot(&noqueue.replace("\"options\":{}", "\"options\":{\"x\":1}")),
+                Err(QdiscSnapshotError::Unsupported)
+            );
+            // Unknown kinds, two roots, no root, a non-string kind, a zero
+            // refcnt and a non-object options block are all parse failures.
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"fq_codel","handle":"1:","root":true,"refcnt":2,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Unsupported)
+            );
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"noqueue","handle":"0:","root":true,"refcnt":2,"options":{}},{"kind":"noqueue","handle":"1:","root":true,"refcnt":2,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Parse)
+            );
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"noqueue","handle":"0:","root":false,"refcnt":2,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Parse)
+            );
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":7,"handle":"0:","root":true,"refcnt":2,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Parse)
+            );
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"noqueue","handle":"0:","root":true,"refcnt":0,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Parse)
+            );
+            // A missing mandatory key (`refcnt`) is a shape we do not
+            // recognise, so it is Unsupported rather than a broken document.
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"noqueue","handle":"0:","root":true,"options":{}}]"#
+                ),
+                Err(QdiscSnapshotError::Unsupported)
+            );
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"noqueue","handle":"0:","root":true,"refcnt":2,"options":[]}]"#
+                ),
+                Err(QdiscSnapshotError::Parse)
+            );
+            // A shape we can only partly describe must not be silently downgraded.
+            assert_eq!(
+                parse_qdisc_snapshot(
+                    r#"[{"kind":"fq","handle":"1:","root":true,"refcnt":2,"options":{"limit":100}}]"#
+                ),
+                Err(QdiscSnapshotError::Unsupported)
+            );
+        }
+
+        #[test]
+        fn qdisc_restore_args_rebuild_each_kind_and_omit_unset_options() {
+            let noqueue = QdiscSnapshot::Noqueue {
+                handle: "8006:".to_string(),
+            };
+            assert_eq!(noqueue.kind(), "noqueue");
+            assert_eq!(noqueue.handle(), "8006:");
+            assert_eq!(
+                noqueue.restore_args("enp9s0"),
+                args(&["qdisc", "replace", "dev", "enp9s0", "root", "handle", "8006:", "noqueue"])
+            );
+            assert!(noqueue.is_restorable(None, None));
+
+            let pfifo = QdiscSnapshot::PfifoFast {
+                handle: "2345:".to_string(),
+            };
+            assert_eq!(pfifo.kind(), "pfifo_fast");
+            // pfifo_fast refuses option parsing on the tc command line, so the
+            // restore must not append a priomap it cannot accept.
+            assert_eq!(
+                pfifo.restore_args("enp9s0"),
+                args(&[
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    "enp9s0",
+                    "root",
+                    "handle",
+                    "2345:",
+                    "pfifo_fast"
+                ])
+            );
+
+            let bare_fq = QdiscSnapshot::Fq {
+                handle: "1234:".to_string(),
+                params: Box::new(FqParams::kernel_default(1500)),
+            };
+            assert_eq!(bare_fq.kind(), "fq");
+            let argv = bare_fq.restore_args("enp9s0");
+            assert!(!argv.iter().any(|arg| arg == "maxrate"));
+            assert!(!argv.iter().any(|arg| arg == "ce_threshold"));
+            assert!(argv
+                .windows(2)
+                .any(|pair| pair[0] == "pacing" || pair[0] == "nopacing"));
+            assert!(!argv.iter().any(|arg| arg == "orbhans_mask"));
+            assert!(argv
+                .windows(2)
+                .any(|pair| pair[0] == "orphan_mask" && pair[1] == "1023"));
+            // Handle 0: with the wrong default qdisc is not restorable at all.
+            let kernel_default_zero = QdiscSnapshot::Fq {
+                handle: "0:".to_string(),
+                params: Box::new(FqParams::kernel_default(1500)),
+            };
+            assert!(!kernel_default_zero.is_restorable(None, Some(1500)));
+            assert!(!kernel_default_zero.is_restorable(Some("fq"), None));
+        }
+
+        #[test]
+        fn pipe_state_drains_to_eof_and_flags_overflow() {
+            // No descriptor means nothing to do, and it must stay a no-op.
+            let mut idle = PipeState::new(None);
+            let mut error = None;
+            idle.drain(&mut error);
+            assert!(error.is_none());
+            assert!(idle.data.is_empty());
+
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd: OwnedFd = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
+            set_fd_nonblocking(fd.as_raw_fd()).unwrap();
+            let mut state = PipeState::new(Some(fd));
+            (&writer).write_all(b"hello").unwrap();
+            state.drain(&mut error);
+            assert_eq!(state.data, b"hello");
+            assert!(!state.overflow);
+            // Once the peer closes the descriptor is released exactly once.
+            // EOF on a Unix socket is an asynchronous kernel transition, so poll
+            // for it instead of asserting on a single non-blocking read.
+            drop(writer);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.fd.is_some() && Instant::now() < deadline {
+                state.drain(&mut error);
+                if state.fd.is_some() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(state.fd.is_none(), "peer close must release the descriptor");
+            assert!(error.is_none());
+            assert_eq!(state.data, b"hello");
+
+            // A buffer already at the cap must report overflow instead of
+            // growing without bound.
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd: OwnedFd = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
+            set_fd_nonblocking(fd.as_raw_fd()).unwrap();
+            let mut full = PipeState {
+                fd: Some(fd),
+                data: vec![b'x'; MAX_COMMAND_OUTPUT_BYTES],
+                overflow: false,
+            };
+            (&writer).write_all(b"more").unwrap();
+            full.drain(&mut error);
+            assert_eq!(full.data.len(), MAX_COMMAND_OUTPUT_BYTES);
+            assert!(full.overflow);
+        }
+
+        #[test]
+        fn key_id_and_stamp_track_the_state_we_actually_hold() {
+            assert_eq!(fresh_helper().held_key_id(), "");
+            let held = held_helper();
+            let expected = sample_desired().key_id();
+            assert_eq!(held.held_key_id(), expected);
+            // Whatever the response already said, stamping replaces only the
+            // key id so the client learns what we hold, not what it asked for.
+            let stamped = held.stamp(NetGuardResponse::err(EIO, true, true, "boom"));
+            assert_eq!(stamped.key_id, expected);
+            assert_eq!(stamped.errno, EIO);
+            assert!(stamped.degraded);
+            assert_eq!(stamped.message, "boom");
+            assert_eq!(
+                fresh_helper()
+                    .stamp(NetGuardResponse::ok(true, false, "x"))
+                    .key_id,
+                ""
+            );
+        }
+
+        #[test]
+        fn heartbeat_timeout_skips_fresh_states_and_recent_retries() {
+            // Nothing held: the watchdog must not invent a restore attempt.
+            let mut empty = fresh_helper();
+            empty.check_heartbeat_timeout();
+            assert!(empty.state.is_none());
+            assert!(empty.last_restore_attempt.is_none());
+
+            // A freshly heartbeated state is not expired.
+            let mut fresh = held_helper();
+            fresh.check_heartbeat_timeout();
+            assert!(fresh.state.is_some());
+            assert!(fresh.last_restore_attempt.is_none());
+
+            // An expired state whose last restore attempt is recent is left
+            // alone: restore is rate limited instead of hammering the kernel.
+            let mut retried = held_helper();
+            if let Some(state) = retried.state.as_mut() {
+                state.last_seen = Instant::now() - HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+            }
+            retried.last_restore_attempt = Some(Instant::now());
+            retried.check_heartbeat_timeout();
+            assert!(retried.state.is_some());
+        }
+
+        #[test]
+        fn journal_decoder_rejects_duplicates_whitespace_and_trailing_data() {
+            let state = sample_applied_state();
+            let good = encode_journal(&state, "applied", "boot-test");
+            assert!(decode_journal(&good).is_some());
+            // The same key twice is ambiguous, not last-one-wins.
+            assert_eq!(
+                decode_journal(&good.replace("phase applied", "phase applied\nphase applied")),
+                None
+            );
+            // A value carrying whitespace cannot be represented on one line.
+            assert_eq!(
+                decode_journal(&good.replace("owner 1000", "owner 10 00")),
+                None
+            );
+            // Anything after `end` must be empty.
+            assert_eq!(decode_journal(&(good.clone() + "leftover\n")), None);
+            // Without `end` the record is incomplete.
+            assert_eq!(decode_journal(&good.replace("\nend\n", "\n")), None);
+            // Unknown keys are refused instead of ignored.
+            assert_eq!(
+                decode_journal(&good.replace("\nend\n", "\nmystery 1\nend\n")),
+                None
+            );
+            assert_eq!(
+                decode_journal(
+                    &good.replace("interface enp9s0", "interface enp9s0\ninterface wlp8s0")
+                ),
+                None
+            );
+            // A partial progress set is neither complete nor legacy.
+            assert_eq!(
+                decode_journal(&format!(
+                    "{}\n",
+                    good.lines()
+                        .filter(|line| !line.starts_with("progress_qdisc "))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )),
+                None
+            );
+            // A journal that claims to have steered IRQ affinity stays
+            // incompatible rather than being silently ignored.
+            assert_eq!(
+                decode_journal(&good.replace("\nend\n", "\nirq_mask ff\nend\n")),
+                None
+            );
+        }
+
+        #[test]
+        fn sysfs_probes_stay_honest_about_absent_devices() {
+            assert_eq!(parse_power_save("Power save: on"), Some(true));
+            assert_eq!(parse_power_save("Power save: off"), Some(false));
+            assert_eq!(parse_power_save("Power save: disabled"), None);
+            assert_eq!(parse_power_save(""), None);
+
+            // A loopback interface is neither wireless nor physical, it has no
+            // link speed and no RPS knob we could attribute to a real NIC.
+            assert!(!is_wireless("lo"));
+            assert!(!is_physical_interface("lo"));
+            assert_eq!(link_speed_mbps("syszen-no-such-if"), None);
+            assert_eq!(rx_queue_count("syszen-no-such-if"), 0);
+            assert_eq!(
+                rps_path("enp9s0"),
+                PathBuf::from("/sys/class/net/enp9s0/queues/rx-0/rps_cpus")
+            );
+            assert_eq!(
+                interface_root("enp9s0"),
+                PathBuf::from("/sys/class/net/enp9s0")
+            );
+            // Probing an interface that does not exist can never claim the
+            // ingress objects are ours.
+            assert_eq!(ingress_probe("syszen-no-such-if"), ObjectProbe::Unknown);
+            // Our IFB device is absent on a clean host, so its probe is Absent
+            // rather than Foreign (which would block fail-closed) or Unknown.
+            assert_eq!(ifb_probe(), ObjectProbe::Absent);
+        }
     }
 }
 
