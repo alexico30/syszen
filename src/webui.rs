@@ -605,6 +605,234 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Drive one request through `handle_conn` over a real loopback socket.
+    fn serve_one(token: &str, build: impl Fn(u16) -> String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let actual = listener.local_addr().unwrap().port();
+        let sse = Arc::new(AtomicUsize::new(0));
+        let sse_worker = Arc::clone(&sse);
+        let tok = token.to_string();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_conn(stream, actual, &tok, &sse_worker);
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", actual)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(build(actual).as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        let _ = server.join();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn http_handlers_answer_every_documented_route() {
+        let tok = "deadbeefcafebabe0123456789abcdef";
+        let root = serve_one(tok, |p| {
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
+        });
+        assert!(root.starts_with("HTTP/1.1 200 OK"), "{root}");
+        assert!(root.contains("text/html; charset=utf-8"), "{root}");
+        assert!(root.contains("<!DOCTYPE html>"), "cockpit shell served");
+        assert!(root.contains("Content-Security-Policy:"), "CSP header set");
+        assert!(root.contains("X-Content-Type-Options: nosniff"));
+
+        // An API route without the token is forbidden, never served.
+        let denied = serve_one(tok, |p| {
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
+        });
+        assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+        assert!(denied.contains("missing or invalid X-Syszen-Token"));
+
+        // With the token every API route answers JSON.
+        for (route, needle) in [
+            ("/api/state", "\"v\""),
+            ("/api/stutter", "\"live\""),
+            ("/api/policy", "{"),
+            ("/api/telemetry", "\"risk\""),
+            ("/api/doctor", "\"schema_version\":3"),
+        ] {
+            let resp = serve_one(tok, |p| {
+                format!(
+                    "GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nX-Syszen-Token: {tok}\r\n\r\n"
+                )
+            });
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{route}: {resp}");
+            assert!(
+                resp.contains("application/json"),
+                "{route} must be JSON: {resp}"
+            );
+            assert!(resp.contains(needle), "{route} body: {resp}");
+        }
+
+        // An unknown route is a clean 404, not the cockpit shell.
+        let missing = serve_one(tok, |p| {
+            format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nX-Syszen-Token: {tok}\r\n\r\n")
+        });
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found"), "{missing}");
+        assert!(missing.contains("not found"));
+
+        // A non-GET method is rejected by the shared validator.
+        let post = serve_one(tok, |p| {
+            format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
+        });
+        assert!(post.starts_with("HTTP/1.1 400 Bad Request"), "{post}");
+        assert!(post.contains("only GET supported"));
+    }
+
+    #[test]
+    fn handle_conn_rejects_empty_and_non_utf8_requests() {
+        // Closing the write half immediately leaves no bytes at all.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let actual = listener.local_addr().unwrap().port();
+        let sse = Arc::new(AtomicUsize::new(0));
+        let worker = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_conn(stream, actual, "tok", &sse);
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", actual)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        let _ = worker.join();
+        let resp = String::from_utf8_lossy(&out).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+        assert!(resp.contains("bad request"));
+
+        // Bytes that are not valid UTF-8 are refused before validation.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let actual = listener.local_addr().unwrap().port();
+        let sse = Arc::new(AtomicUsize::new(0));
+        let worker = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_conn(stream, actual, "tok", &sse);
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", actual)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(&[0xff, 0xfe, 0xfd]).unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        let _ = worker.join();
+        let resp = String::from_utf8_lossy(&out).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+        assert!(resp.contains("invalid utf8"), "{resp}");
+    }
+
+    #[test]
+    fn sse_stream_emits_a_frame_and_caps_its_slots() {
+        // A real subscriber receives the event-stream header and a tick frame.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let actual = listener.local_addr().unwrap().port();
+        let sse = Arc::new(AtomicUsize::new(0));
+        let sse_worker = Arc::clone(&sse);
+        let tok = "deadbeefcafebabe0123456789abcdef".to_string();
+        let worker = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_conn(stream, actual, &tok, &sse_worker);
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", actual)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .write_all(
+                format!("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{actual}\r\nX-Syszen-Token: deadbeefcafebabe0123456789abcdef\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        // The header and the first frame may arrive in separate reads, so keep
+        // reading until the tick frame shows up (bounded so a regression fails
+        // instead of hanging).
+        let mut text = String::new();
+        let mut head = [0u8; 8192];
+        for _ in 0..8 {
+            match client.read(&mut head) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&head[..n]));
+                    if text.contains("event: tick") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(text.contains("text/event-stream"), "{text}");
+        assert!(text.contains("event: tick"), "{text}");
+        drop(client);
+        let _ = worker.join();
+        // The slot counter must be released when the stream ends.
+        assert_eq!(sse.load(Ordering::Relaxed), 0);
+
+        // The fifth concurrent subscriber is refused outright. The refusal
+        // path writes a bounded error response, so read with a deadline
+        // instead of waiting for an EOF the server never sends.
+        let full = Arc::new(AtomicUsize::new(4));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let mut client_side = TcpStream::connect(a).unwrap();
+        let (mut server_side, _) = l.accept().unwrap();
+        drop(l);
+        stream_sse(&mut server_side, &full);
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 4096];
+        client_side
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        loop {
+            match client_side.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+            }
+        }
+        let resp = String::from_utf8_lossy(&resp).into_owned();
+        assert!(resp.contains("too many sse streams"), "{resp}");
+        assert_eq!(full.load(Ordering::Relaxed), 4, "refusal must not leak");
+    }
+
+    #[test]
+    fn state_paths_and_tokens_follow_the_documented_layout() {
+        assert!(stutter_state_path().ends_with("syszen-stutter.json"));
+        assert!(policy_state_path().ends_with("syszen-policy.json"));
+        assert!(telemetry_state_path().ends_with("syszen-telemetry.json"));
+        assert!(default_incidents_path().ends_with("syszen/incidents.jsonl"));
+
+        let token = generate_token_hex();
+        assert_eq!(token.len(), 32, "16 bytes hex-encoded");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token, generate_token_hex(), "tokens must not repeat");
+
+        // The policy payload is always a JSON object, even with no store.
+        let policy = build_policy_payload();
+        assert!(policy.starts_with('{') && policy.ends_with('}'), "{policy}");
+    }
+
+    #[test]
+    fn export_bundle_embeds_live_state_without_placeholders() {
+        let dir = std::env::temp_dir().join(format!("syszen-webui-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("flight.html");
+        export_cockpit_html(&out).unwrap();
+        let html = fs::read_to_string(&out).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(!html.contains("/*__SYSZEN_EXPORT_JSON__*/null"));
+        assert!(html.contains(concat!("\"version\":\"", env!("CARGO_PKG_VERSION"), "\"")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn http_security_rejects_rebinding_csrf_traversal_and_bad_tokens() {
         let tok = "deadbeefcafebabe0123456789abcdef";
