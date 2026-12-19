@@ -351,10 +351,11 @@ fn read_str_into(path: impl AsRef<Path>, buf: &mut String) -> Option<&str> {
 }
 
 fn collect_meminfo(scratch: &mut String) -> MemInfo {
+    read_str_into("/proc/meminfo", scratch).map_or_else(MemInfo::default, parse_meminfo_str)
+}
+
+fn parse_meminfo_str(text: &str) -> MemInfo {
     let mut m = MemInfo::default();
-    let Some(text) = read_str_into("/proc/meminfo", scratch) else {
-        return m;
-    };
     let mut seen = 0u16;
     for line in text.lines() {
         let mut it = line.split_whitespace();
@@ -573,31 +574,35 @@ fn collect_one_zram_into(device: &Path, scratch: &mut String, z: &mut ZramInfo) 
 }
 
 fn collect_swaps_into(scratch: &mut String, out: &mut Vec<SwapTier>) {
-    let mut count = 0usize;
     if let Some(text) = read_str_into("/proc/swaps", scratch) {
-        for line in text.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            if let (Some(path), Some(kind), Some(size), Some(used), Some(priority)) = (
-                cols.next(),
-                cols.next(),
-                cols.next(),
-                cols.next(),
-                cols.next(),
-            ) {
-                let size_kb = size.parse::<u64>().unwrap_or(0);
-                let used_kb = used.parse::<u64>().unwrap_or(0);
-                let priority = priority.parse::<i32>().unwrap_or(0);
-                if count == out.len() {
-                    out.push(SwapTier::default());
-                }
-                let slot = &mut out[count];
-                assign_str(&mut slot.path, path);
-                assign_str(&mut slot.kind, kind);
-                slot.size_bytes = size_kb * 1024;
-                slot.used_bytes = used_kb * 1024;
-                slot.priority = priority;
-                count += 1;
+        parse_swaps_str(text, out);
+    }
+}
+
+fn parse_swaps_str(text: &str, out: &mut Vec<SwapTier>) {
+    let mut count = 0usize;
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        if let (Some(path), Some(kind), Some(size), Some(used), Some(priority)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) {
+            let size_kb = size.parse::<u64>().unwrap_or(0);
+            let used_kb = used.parse::<u64>().unwrap_or(0);
+            let priority = priority.parse::<i32>().unwrap_or(0);
+            if count == out.len() {
+                out.push(SwapTier::default());
             }
+            let slot = &mut out[count];
+            assign_str(&mut slot.path, path);
+            assign_str(&mut slot.kind, kind);
+            slot.size_bytes = size_kb * 1024;
+            slot.used_bytes = used_kb * 1024;
+            slot.priority = priority;
+            count += 1;
         }
     }
     out.truncate(count);
@@ -994,6 +999,10 @@ pub fn collect_metrics_into(scratch: &mut String, metrics: &mut SystemMetrics) {
 
 pub fn read_cpu_totals() -> Option<(u64, u64)> {
     let text = fs::read_to_string("/proc/stat").ok()?;
+    parse_cpu_totals_str(&text)
+}
+
+fn parse_cpu_totals_str(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().next()?;
     let mut vals = line
         .split_whitespace()
@@ -1012,9 +1021,12 @@ pub fn read_cpu_totals() -> Option<(u64, u64)> {
 }
 
 pub fn has_mount_opt(mountpoint: &str, opt: &str) -> bool {
-    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
+    fs::read_to_string("/proc/self/mountinfo")
+        .map(|text| mountinfo_has_opt(&text, mountpoint, opt))
+        .unwrap_or(false)
+}
+
+fn mountinfo_has_opt(text: &str, mountpoint: &str, opt: &str) -> bool {
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
@@ -1087,6 +1099,73 @@ mod tests {
             Some((512, "user.slice".to_string()))
         );
         assert_eq!(memory_low_cap(&[]), None);
+    }
+
+    #[test]
+    fn meminfo_parser_extracts_exact_keys_and_ignores_noise() {
+        let m = parse_meminfo_str(
+            "MemTotal: 16300000 kB\nMemAvailable: 9000000 kB\nMemFree: 1000 kB\nCached: 2000 kB\nDirty: 4 kB\nWriteback: 8 kB\nSReclaimable: 16 kB\nSUnreclaim: 32 kB\nSwapTotal: 4000000 kB\nSwapFree: 3000000 kB\nHugePages_Total: 0\nMemTotal: 1 kB\n",
+        );
+        assert_eq!(m.total_kb, 16_300_000);
+        assert_eq!(m.avail_kb, 9_000_000);
+        assert_eq!(m.free_kb, 1_000);
+        assert_eq!(m.cached_kb, 2_000);
+        assert_eq!(m.dirty_kb, 4);
+        assert_eq!(m.writeback_kb, 8);
+        assert_eq!(m.sreclaim_kb, 16);
+        assert_eq!(m.sunreclaim_kb, 32);
+        assert_eq!(m.swap_total_kb, 4_000_000);
+        assert_eq!(m.swap_free_kb, 3_000_000);
+        assert_eq!(parse_meminfo_str("").total_kb, 0);
+        let junk = parse_meminfo_str("MemTotal: notanumber kB\nMemAvailable:\n\n");
+        assert_eq!(junk.total_kb, 0);
+        assert_eq!(junk.avail_kb, 0);
+    }
+
+    #[test]
+    fn cpu_totals_parse_the_first_stat_line() {
+        let (total, idle) =
+            parse_cpu_totals_str("cpu  100 10 30 400 50 6 7 8 0 0 0\ncpu0 1 1 1 1 1 1 1 1\n")
+                .unwrap();
+        assert_eq!(total, 100 + 10 + 30 + 400 + 50 + 6 + 7 + 8);
+        assert_eq!(idle, 400 + 50);
+        // A short line still parses: optional tail columns default to zero.
+        let (total, idle) = parse_cpu_totals_str("cpu  1 2 3 4\n").unwrap();
+        assert_eq!(total, 10);
+        assert_eq!(idle, 4);
+        assert!(parse_cpu_totals_str("").is_none());
+        assert!(parse_cpu_totals_str("garbage no numbers\n").is_none());
+    }
+
+    #[test]
+    fn swaps_parser_reads_the_data_rows_only() {
+        let mut out = Vec::new();
+        parse_swaps_str(
+            "Filename\t\t\t\tType\t\t\tSize\tUsed\tPriority\n/swapfile file\t4194300\t0\t-2\n/zram0 partition\t1048576\t512\t100\nshort-row\n",
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].size_bytes, 4_194_300 * 1024);
+        assert_eq!(out[0].priority, -2);
+        assert_eq!(out[1].used_bytes, 512 * 1024);
+        assert_eq!(out[1].priority, 100);
+        let mut empty = Vec::new();
+        parse_swaps_str("", &mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn mountinfo_option_match_is_exact_per_column() {
+        let text = "36 35 0:34 / /sys rw,nosuid,nodev,noexec,relatime shared:9 - sysfs sysfs rw\n841 23 0:45 / /home rw,relatime shared:1 - ext4 /dev/nvme0n1p3 rw\n";
+        assert!(mountinfo_has_opt(text, "/home", "relatime"));
+        assert!(!mountinfo_has_opt(text, "/home", "nosuid"));
+        assert!(mountinfo_has_opt(text, "/sys", "nosuid"));
+        assert!(!mountinfo_has_opt(text, "/missing", "rw"));
+        assert!(!mountinfo_has_opt(
+            "broken line without separator",
+            "/sys",
+            "rw"
+        ));
     }
 
     #[test]
