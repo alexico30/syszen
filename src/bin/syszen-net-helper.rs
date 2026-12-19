@@ -2883,8 +2883,12 @@ impl NetHelper {
         }
         match apply_mechanism(Mechanism::Nft, &desired) {
             Ok(()) => {
+                // A checkpoint failure must leave an honest degraded record
+                // instead of an "applying" journal that a later restart would
+                // read as an interrupted mutation.
                 if !state.checkpoint(Mechanism::Nft, MechanismState::Applied, "applying") {
-                    return Ok(false);
+                    let _ = state.checkpoint(Mechanism::Nft, MechanismState::Degraded, "degraded");
+                    return Err(EIO);
                 }
                 let snapshot = state.clone();
                 Ok(write_journal(&snapshot, "applied"))
