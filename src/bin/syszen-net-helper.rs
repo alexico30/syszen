@@ -3293,6 +3293,143 @@ mod tests {
         }
     }
 
+    fn fresh_helper() -> NetHelper {
+        NetHelper::new()
+    }
+
+    fn blocked_helper() -> NetHelper {
+        NetHelper {
+            journal_blocked: true,
+            ..NetHelper::new()
+        }
+    }
+
+    fn held_helper() -> NetHelper {
+        NetHelper {
+            state: Some(sample_applied_state()),
+            ..NetHelper::new()
+        }
+    }
+
+    fn valid_shape_desired() -> NetGuardDesired {
+        NetGuardDesired {
+            interface: "enp9s0".to_string(),
+            ifindex: 2,
+            priority: true,
+            wifi_latency: false,
+            rps_mask: 0,
+            bufferbloat_guard: false,
+            up_mbps: 0,
+            down_mbps: 0,
+            scopes: vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-never-exists-1.scope"
+                    .to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn handle_dispatch_is_fail_closed_and_idempotent() {
+        // Ping on a helper that holds nothing: an honest `ok` with
+        // applied=false and degraded=false, never a fabricated success state.
+        let ping = fresh_helper().handle(NetGuardCommand::Ping, 1000);
+        assert!(ping.ok);
+        assert_eq!(ping.errno, 0);
+        assert!(!ping.applied);
+        assert!(!ping.degraded);
+        assert_eq!(ping.message, "ping");
+
+        // Restore with no held state is idempotent and must not invent work.
+        let restore = fresh_helper().handle(NetGuardCommand::Restore, 1000);
+        assert!(restore.ok);
+        assert_eq!(restore.message, "restored");
+        assert!(!restore.applied);
+        assert!(!restore.degraded);
+
+        // A blocked journal refuses both mutations with EIO and keeps the
+        // degraded flag visible to the caller. Ping is not a mutation: it
+        // still answers `ok` while reporting the blocked state honestly.
+        let mut apply_blocked = blocked_helper();
+        let blocked_ping = blocked_helper().handle(NetGuardCommand::Ping, 1000);
+        assert!(blocked_ping.ok);
+        assert_eq!(blocked_ping.errno, 0);
+        assert!(blocked_ping.degraded);
+        assert_eq!(blocked_ping.message, "journal_blocked");
+        for response in [
+            blocked_helper().handle(NetGuardCommand::Restore, 1000),
+            apply_blocked.handle(NetGuardCommand::Apply(sample_desired()), 1000),
+        ] {
+            assert!(!response.ok);
+            assert_eq!(response.errno, EIO);
+            assert!(response.degraded);
+            assert_eq!(response.message, "journal_blocked");
+        }
+
+        // Sub-1000 non-root uids are rejected before any mutation starts.
+        for command in [
+            NetGuardCommand::Apply(sample_desired()),
+            NetGuardCommand::Restore,
+        ] {
+            let response = fresh_helper().handle(command, 999);
+            assert!(!response.ok);
+            assert_eq!(response.errno, EPERM);
+            assert_eq!(response.message, "uid_not_allowed");
+            assert!(!response.applied);
+        }
+
+        // A second uid cannot seize or drop another owner's state.
+        let mut foreign = held_helper();
+        let conflict = foreign.handle(NetGuardCommand::Apply(sample_desired()), 2000);
+        assert!(!conflict.ok);
+        assert_eq!(conflict.errno, EPERM);
+        assert_eq!(conflict.message, "owner_conflict");
+        assert!(conflict.applied);
+        let conflict_restore = foreign.handle(NetGuardCommand::Restore, 2000);
+        assert_eq!(conflict_restore.message, "owner_conflict");
+        // The foreign attempt left the held state untouched.
+        assert!(foreign.applied());
+
+        // An apply that only fails structural validation never reaches the
+        // network and reports applied=false, degraded=false.
+        let mut invalid = fresh_helper();
+        let mut desired = valid_shape_desired();
+        desired.ifindex = 0;
+        let rejected = invalid.handle(NetGuardCommand::Apply(desired), 1000);
+        assert!(!rejected.ok);
+        assert_eq!(rejected.errno, EINVAL);
+        assert_eq!(rejected.message, "invalid_desired");
+        assert!(!rejected.applied);
+        assert!(!rejected.degraded);
+        assert!(!invalid.applied());
+
+        // A scope that does not exist fails closed with EINVAL before the
+        // interface is touched, so nothing is left half-applied.
+        let mut missing = fresh_helper();
+        let rejected = missing.handle(NetGuardCommand::Apply(valid_shape_desired()), 1000);
+        assert!(!rejected.ok);
+        assert_eq!(rejected.errno, EINVAL);
+        assert_eq!(rejected.message, "scope_missing");
+        assert!(!rejected.applied);
+        assert!(!missing.applied());
+    }
+
+    #[test]
+    fn handle_reports_degraded_only_for_the_touched_mechanism() {
+        let mut helper = held_helper();
+        let healthy = helper.handle(NetGuardCommand::Ping, 1000);
+        assert!(healthy.ok);
+        assert!(healthy.applied);
+        assert!(!healthy.degraded);
+
+        if let Some(state) = &mut helper.state {
+            state.progress.set(Mechanism::Rps, MechanismState::Degraded);
+        }
+        let broken = helper.handle(NetGuardCommand::Ping, 1000);
+        assert!(broken.ok);
+        assert!(broken.applied);
+        assert!(broken.degraded, "a degraded mechanism must surface on ping");
+    }
+
     #[test]
     fn mechanism_progress_tracks_touched_and_degraded_independently() {
         let state = sample_applied_state();
