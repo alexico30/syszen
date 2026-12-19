@@ -1595,6 +1595,10 @@ mod tests {
         unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) }
     }
 
+    fn sender_bytes(fd: &OwnedFd, data: &[u8]) {
+        seqpacket_send_fd(fd.as_raw_fd(), data, None).unwrap();
+    }
+
     // RULE explicit-file-mode: the privileged net helper must never
     // create a world-accessible socket, whatever launch path is used.
     #[test]
@@ -1708,6 +1712,203 @@ mod tests {
         assert!(is_flock_held(&real));
         assert!(acquire_flock(&real).is_err(), "second lock must be refused");
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_accessors_decode_the_kernel_layout() {
+        // Raw accessors are byte-offset readers over the kernel struct; a
+        // wrong offset would silently misread permissions or sizes.
+        let mut st = StatRaw { bytes: [0; 144] };
+        st.bytes[0..8].copy_from_slice(&7u64.to_ne_bytes());
+        st.bytes[8..16].copy_from_slice(&19u64.to_ne_bytes());
+        st.bytes[24..28].copy_from_slice(&(S_IFREG | 0o644).to_ne_bytes());
+        st.bytes[28..32].copy_from_slice(&1234u32.to_ne_bytes());
+        st.bytes[48..56].copy_from_slice(&4096i64.to_ne_bytes());
+        st.bytes[88..96].copy_from_slice(&1_700_000_000i64.to_ne_bytes());
+        st.bytes[96..104].copy_from_slice(&123_456_789i64.to_ne_bytes());
+        assert_eq!(st.dev(), 7);
+        assert_eq!(st.ino(), 19);
+        assert_eq!(st.uid(), 1234);
+        assert_eq!(st.size(), 4096);
+        assert_eq!(st.mtime_sec(), 1_700_000_000);
+        assert_eq!(st.mtime_nsec(), 123_456_789);
+        assert!(st.is_reg() && !st.is_dir() && !st.is_lnk());
+
+        let mut dir = StatRaw { bytes: [0; 144] };
+        dir.bytes[24..28].copy_from_slice(&S_IFDIR.to_ne_bytes());
+        assert!(dir.is_dir() && !dir.is_reg());
+
+        let mut link = StatRaw { bytes: [0; 144] };
+        link.bytes[24..28].copy_from_slice(&S_IFLNK.to_ne_bytes());
+        assert!(link.is_lnk() && !link.is_reg());
+    }
+
+    #[test]
+    fn statvfs_accessors_read_the_documented_words() {
+        let sv = StatVfsRaw {
+            words: [4096, 4096, 100, 5, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(sv.bsize(), 4096);
+        assert_eq!(sv.frsize(), 4096);
+        assert_eq!(sv.blocks(), 100);
+        assert_eq!(sv.bavail(), 42, "bavail is word 4, not word 3");
+    }
+
+    #[test]
+    fn epoll_reports_readiness_and_times_out_politely() {
+        let (sender, receiver) = seqpacket_pair();
+        let epoll = Epoll::new().unwrap();
+        epoll
+            .add(receiver.as_raw_fd(), EPOLLIN, 0xdead_beef)
+            .unwrap();
+        let mut events = [EpollEvent { events: 0, data: 0 }; 4];
+        // Nothing written yet: an empty wait must time out with zero events.
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+        sender_bytes(&sender, b"hi");
+        let ready = epoll.wait(&mut events, 1_000).unwrap();
+        assert_eq!(ready, 1, "the readable end becomes ready");
+        // EpollEvent is a packed struct, so the fields must be copied out
+        // of the array before they can be compared.
+        let (token, flags) = {
+            let event = events[0];
+            (event.data, event.events)
+        };
+        assert_eq!(token, 0xdead_beef, "token round-trips");
+        assert_ne!(flags & EPOLLIN, 0);
+    }
+
+    #[test]
+    fn timerfd_fires_and_drains() {
+        let timer = TimerFd::new().unwrap();
+        timer.set_interval_ms(1).unwrap();
+        let mut events = [EpollEvent { events: 0, data: 7 }; 2];
+        let epoll = Epoll::new().unwrap();
+        epoll.add(timer.as_raw_fd(), EPOLLIN, 7).unwrap();
+        let ready = epoll.wait(&mut events, 2_000).unwrap();
+        assert_eq!(ready, 1, "a 1 ms timer fires within two seconds");
+        timer.drain();
+        // After draining, an immediate poll must report no pending events.
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn signalfd_delivers_the_blocked_signal() {
+        extern "C" {
+            fn raise(sig: i32) -> i32;
+        }
+        let signals = SignalFd::new(&[SIGTERM]).unwrap();
+        assert!(signals.read_signal().is_none(), "nothing pending yet");
+        let rc = unsafe { raise(SIGTERM) };
+        assert_eq!(rc, 0, "raise returns zero");
+        let mut seen = None;
+        for _ in 0..100 {
+            if let Some(signal) = signals.read_signal() {
+                seen = Some(signal);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            seen,
+            Some(SIGTERM),
+            "the blocked SIGTERM arrives via signalfd"
+        );
+    }
+
+    #[test]
+    fn nonblocking_helpers_report_eof_and_eagain() {
+        let (sender, receiver) = seqpacket_pair();
+        set_fd_nonblocking(receiver.as_raw_fd()).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            read_nonblocking(receiver.as_raw_fd(), &mut buf).unwrap(),
+            Some(0),
+            "nothing queued reads as EAGAIN, not EOF"
+        );
+        sender_bytes(&sender, b"abc");
+        assert_eq!(
+            read_nonblocking(receiver.as_raw_fd(), &mut buf).unwrap(),
+            Some(3)
+        );
+        assert_eq!(&buf[..3], b"abc");
+        drop(sender);
+        // The peer-close notification on SOCK_SEQPACKET is not
+        // instantaneous, so poll briefly until the read reports EOF rather
+        // than asserting on a single race-prone read.
+        let mut saw_eof = false;
+        for _ in 0..200 {
+            match read_nonblocking(receiver.as_raw_fd(), &mut buf).unwrap() {
+                None => {
+                    saw_eof = true;
+                    break;
+                }
+                Some(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Some(n) => panic!("unexpected {n} bytes after the peer closed"),
+            }
+        }
+        assert!(saw_eof, "a closed peer eventually reads as EOF");
+    }
+
+    #[test]
+    fn nonblocking_write_reports_the_written_length() {
+        let (sender, receiver) = seqpacket_pair();
+        set_fd_nonblocking(sender.as_raw_fd()).unwrap();
+        let written = write_nonblocking(sender.as_raw_fd(), b"payload").unwrap();
+        assert_eq!(written, b"payload".len());
+        let mut buf = [0u8; 16];
+        let (n, attached) = seqpacket_recv_fd(receiver.as_raw_fd(), &mut buf).unwrap();
+        assert!(attached.is_none());
+        assert_eq!(&buf[..n], b"payload");
+    }
+
+    #[test]
+    fn poll_readiness_sees_data_and_times_out() {
+        let (sender, receiver) = seqpacket_pair();
+        let mut fds = [PollFd {
+            fd: receiver.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(
+            poll_readiness(&mut fds, std::time::Duration::from_millis(0)).unwrap(),
+            0,
+            "no data means no ready descriptors"
+        );
+        sender_bytes(&sender, b"x");
+        assert_eq!(
+            poll_readiness(&mut fds, std::time::Duration::from_millis(1_000)).unwrap(),
+            1
+        );
+        assert_ne!(fds[0].revents & POLLIN, 0);
+    }
+
+    #[test]
+    fn sd_notify_is_a_noop_without_a_socket_and_reaches_a_real_one() {
+        // With no NOTIFY_SOCKET the call must return quietly instead of
+        // panicking or opening a random path.
+        let previous = std::env::var_os("NOTIFY_SOCKET");
+        std::env::remove_var("NOTIFY_SOCKET");
+        sd_notify("READY=1");
+
+        let dir = std::env::temp_dir().join(format!("syszen-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("notify.sock");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_millis(1_000)))
+            .unwrap();
+        std::env::set_var("NOTIFY_SOCKET", &socket_path);
+        sd_notify("READY=1");
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).expect("notification arrives");
+        assert_eq!(&buf[..n], b"READY=1");
+
+        match previous {
+            Some(value) => std::env::set_var("NOTIFY_SOCKET", value),
+            None => std::env::remove_var("NOTIFY_SOCKET"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
