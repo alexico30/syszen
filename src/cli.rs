@@ -2747,4 +2747,122 @@ mod tests {
         assert_eq!(io_fallback_interfaces_in(&root, 1000), (true, false));
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn esc_sanitises_control_characters_for_json_lines() {
+        assert_eq!(esc("plain"), "plain");
+        assert_eq!(esc("a\"b"), "a\\\"b");
+        assert_eq!(esc("back\\slash"), "back\\\\slash");
+        assert_eq!(esc("new\nline\rtab\there"), "new line tab here");
+        // C0 control bytes (below 0x20) are dropped; DEL (0x7f) and
+        // everything above stays, matching the documented filter.
+        assert_eq!(esc("a\u{1}b\u{7f}c"), "ab\u{7f}c");
+        assert_eq!(esc("keep ünïcode ✓"), "keep ünïcode ✓");
+    }
+
+    #[test]
+    fn meter_bar_clamps_and_rejects_degenerate_inputs() {
+        assert_eq!(meter_bar(0, 100, 10), "[----------] 0%");
+        assert_eq!(meter_bar(100, 100, 10), "[##########] 100%");
+        assert_eq!(meter_bar(50, 100, 10), "[#####-----] 50%");
+        // used above total clamps to a full bar, never an over-long one.
+        assert_eq!(meter_bar(500, 100, 10), "[##########] 100%");
+        assert_eq!(meter_bar(1, 0, 10), "");
+        assert_eq!(meter_bar(1, 100, 0), "");
+    }
+
+    #[test]
+    fn psi_line_reports_absence_and_formats_present_values() {
+        let absent = crate::metrics::PsiStats::default();
+        assert_eq!(psi_line("cpu", &absent), "cpu: n/a");
+        let present = crate::metrics::PsiStats {
+            some10: 1.234,
+            some60: 5.0,
+            full10: 0.5,
+            full_total_us: 1234,
+            present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            psi_line("mem", &present),
+            "mem: some10=1.23 some60=5.00 full10=0.50 full_total=1234us"
+        );
+    }
+
+    #[test]
+    fn rates_needs_a_previous_sample_and_positive_dt() {
+        let p = crate::procfs::ProcEntry {
+            pid: 42,
+            comm: "proc".to_string(),
+            read_bytes: 100,
+            write_bytes: 50,
+            ctxt_switches: 10,
+            ..Default::default()
+        };
+        let empty: PrevMap = HashMap::new();
+        // No previous sample -> zero rates, not a huge first-interval spike.
+        assert_eq!(rates(&p, &empty, 1.0), (0.0, 0.0, 0.0));
+        let mut prev: PrevMap = HashMap::new();
+        prev.insert(p.key(), (0, 0, 0));
+        let (r, w, c) = rates(&p, &prev, 2.0);
+        assert!((r - 100.0 / 2.0 / 1_048_576.0).abs() < 1e-12);
+        assert!((w - 50.0 / 2.0 / 1_048_576.0).abs() < 1e-12);
+        assert!((c - 5.0).abs() < 1e-12);
+        // dt == 0 must not divide by zero even with a previous sample.
+        assert_eq!(rates(&p, &prev, 0.0), (0.0, 0.0, 0.0));
+        // A shrinking counter (process restart) saturates at zero.
+        prev.insert(p.key(), (200, 100, 20));
+        assert_eq!(rates(&p, &prev, 2.0), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn percentile_is_clamped_and_handles_edges() {
+        let sorted = [10u64, 20, 30, 40];
+        assert_eq!(percentile(&sorted, 0.0), 10);
+        assert_eq!(percentile(&sorted, 50.0), 20);
+        assert_eq!(percentile(&sorted, 100.0), 40);
+        assert_eq!(percentile(&sorted, 250.0), 40);
+        assert_eq!(percentile(&[], 50.0), 0);
+        assert_eq!(percentile(&[7u64], 99.9), 7);
+    }
+
+    #[test]
+    fn mad_has_a_floor_and_matches_the_definition() {
+        assert_eq!(mad(&[], 10), 1.0);
+        let sorted = [10u64, 10, 10, 16];
+        // deviations 0,0,0,6 -> median deviation 0 -> floored to 1.0
+        assert_eq!(mad(&sorted, 10), 1.0);
+        let spread = [0u64, 10, 20, 30, 40];
+        // deviations 10,0,10,20,30 -> sorted 0,10,10,20,30 -> middle 10
+        assert_eq!(mad(&spread, 10), 10.0);
+    }
+
+    #[test]
+    fn incident_parser_reads_all_documented_fields_and_rejects_garbage() {
+        assert!(parse_incident_line("").is_none());
+        assert!(parse_incident_line("not json").is_none());
+        let line = r#"{"ts":1700000000,"mode":"gaming","reason":"stutter","psi_mem_full_total_us":11,"psi_io_full_total_us":22,"mem_avail_kb":33,"zram_used_kb":44,"swap_disk_kb":55,"refault_anon":66,"gpu_busy":80,"gpu_vram_mb":512,"procs":[{"pid":7,"comm":"game","rss_kb":900000},{"pid":0,"comm":"skip-zero","rss_kb":1},{"pid":-3,"comm":"skip-negative","rss_kb":1}]}"#;
+        let inc = parse_incident_line(line).unwrap();
+        assert_eq!(inc.ts, 1700000000);
+        assert_eq!(inc.mode, "gaming");
+        assert_eq!(inc.reason, "stutter");
+        assert_eq!(inc.mem_full_us, 11);
+        assert_eq!(inc.io_full_us, 22);
+        assert_eq!(inc.mem_avail_kb, 33);
+        assert_eq!(inc.zram_used_kb, 44);
+        assert_eq!(inc.swap_disk_kb, 55);
+        assert_eq!(inc.refault_anon, 66);
+        assert_eq!(inc.gpu_busy, 80);
+        assert_eq!(inc.gpu_vram_mb, 512);
+        assert_eq!(inc.top_procs, vec![(7, "game".to_string(), 900_000)]);
+        // Legacy line without a reason falls back to legacy_<mode>.
+        let legacy = r#"{"ts":1,"mode":"desktop"}"#;
+        let inc = parse_incident_line(legacy).unwrap();
+        assert_eq!(inc.reason, "legacy_desktop");
+        // A missing ts makes the whole line unusable.
+        assert!(parse_incident_line(r#"{"mode":"gaming"}"#).is_none());
+        // Legacy zram byte field is converted to KiB.
+        let old = parse_incident_line(r#"{"ts":2,"zram_mem_used_bytes":2048}"#).unwrap();
+        assert_eq!(old.zram_used_kb, 2);
+    }
 }
