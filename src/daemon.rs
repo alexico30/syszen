@@ -259,7 +259,7 @@ fn notify_issues(
         }
         last.insert(key, now);
         match Command::new("notify-send")
-            .args(["-u", "normal", "syszen", msg])
+            .args(["-u", "normal", "--", "syszen", msg])
             .spawn()
         {
             Ok(child) => children.push(child),
@@ -464,8 +464,10 @@ fn write_runtime_json(path: &PathBuf, body: &str) {
             .unwrap_or("syszen"),
         std::process::id()
     ));
-    if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, path).is_err() {
+        // Do not leave stale tmp files accumulating next to the runtime
+        // JSON when the target directory is not writable.
+        let _ = fs::remove_file(&tmp);
     }
 }
 

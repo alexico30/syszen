@@ -3,7 +3,6 @@
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-
     use std::fs;
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -1339,21 +1338,26 @@ mod linux_impl {
         ranges
     }
 
+    // Fail closed: an unreadable status file means we cannot prove the target
+    // has no locked pages, and touching a locked realtime process is worse than
+    // skipping the madvise.
     fn has_vm_lock(pid: i32) -> bool {
         let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-            return false;
+            return true;
         };
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmLck:") {
-                let kb = rest
+                let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
+                else {
+                    return true;
+                };
                 return kb > 0;
             }
         }
-        false
+        true
     }
 
     fn handle_madv(

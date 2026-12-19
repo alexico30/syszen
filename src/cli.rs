@@ -1490,7 +1490,10 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         },
         format!("noatime={noatime} relatime={relatime}"),
     );
-    let home = std::env::var("HOME").unwrap_or_default();
+    // The doctor must not chase a bogus HOME into relative or weird paths.
+    let home = crate::clean::validated_home_dir(std::env::var_os("HOME"))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
     let df_native = PathBuf::from(&home).join(".config/discord-flags.conf");
     let df_flatpak =
         PathBuf::from(&home).join(".var/app/com.discordapp.Discord/config/discord-flags.conf");
