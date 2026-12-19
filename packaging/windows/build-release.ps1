@@ -1,5 +1,7 @@
 param(
-    [string]$Version = "v1.2.1"
+    # Optional override. By default the version is read from Cargo.toml so
+    # the script never lags behind a release bump.
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,13 +12,16 @@ if ((Test-Path $CargoBin) -and ($env:Path -notlike "*$CargoBin*")) {
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "cargo was not found. Install Rust via rustup, reopen PowerShell, or run packaging/windows/bootstrap.ps1 from the repository root."
 }
-if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
-    throw "Invalid version '$Version' (expected something like v1.2.1)"
-}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $Root
 try {
     $CargoVersion = (Select-String -Path "Cargo.toml" -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+    if (-not $Version) {
+        $Version = "v$CargoVersion"
+    }
+    if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?$') {
+        throw "Invalid version '$Version' (expected something like v1.2.1)"
+    }
     if ($Version.TrimStart('v') -ne $CargoVersion) {
         throw "Version $Version does not match Cargo.toml version $CargoVersion"
     }
