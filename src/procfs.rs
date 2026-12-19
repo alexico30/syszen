@@ -563,6 +563,55 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_extraction_takes_the_v2_line_only() {
+        let mut out = String::from("stale");
+        extract_cgroup_from_bytes_into(
+            b"12:cpu:/legacy\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope"
+        );
+        // No v2 line: the buffer is cleared rather than left holding stale text.
+        extract_cgroup_from_bytes_into(b"12:cpu:/legacy\n", &mut out);
+        assert!(out.is_empty());
+        // Invalid UTF-8 must not panic and must leave an empty value.
+        extract_cgroup_from_bytes_into(&[0xff, 0xfe, b'\n'], &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn cmdline_extraction_strips_nul_padding_and_caps_length() {
+        let mut out = String::new();
+        extract_cmdline_from_bytes_into(b"\0\0/usr/bin/sober\0--flag\0\0", &mut out);
+        assert_eq!(out, "/usr/bin/sober --flag");
+        // Empty input yields an empty string, not a panic.
+        extract_cmdline_from_bytes_into(b"", &mut out);
+        assert!(out.is_empty());
+        // Over-long command lines are truncated to the first 256 bytes and the
+        // truncated tail is still valid UTF-8 text.
+        let long = vec![b'a'; 400];
+        extract_cmdline_from_bytes_into(&long, &mut out);
+        assert_eq!(out.len(), 256);
+        // Non-UTF-8 bytes fall back to a byte-wise conversion instead of failing.
+        extract_cmdline_from_bytes_into(&[b'x', 0xff, b'y'], &mut out);
+        assert!(out.starts_with('x') && out.ends_with('y'));
+    }
+
+    #[test]
+    fn stat_parser_rejects_malformed_lines() {
+        assert_eq!(parse_proc_stat(""), None);
+        assert_eq!(parse_proc_stat("1234 no-comm-here S 1 2"), None);
+        // A comm with a closing paren is still split on the LAST paren.
+        let line = "9 (odd ) name) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 0 0 987 1 1";
+        let parsed = parse_proc_stat(line).expect("valid stat line");
+        assert_eq!(parsed.0, 'R');
+        assert_eq!(parsed.1, 1);
+        assert_eq!(parsed.6, 987);
+    }
+
+    #[test]
     fn scratch_reuses_proc_path_buffer() {
         let mut scratch = ProcfsScratch::default();
         scratch.set_proc_path(1234, "smaps_rollup");

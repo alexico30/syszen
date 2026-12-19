@@ -587,6 +587,43 @@ mod tests {
     }
 
     #[test]
+    fn visible_width_ignores_ansi_sequences() {
+        assert_eq!(visible_width("plain"), 5);
+        assert_eq!(visible_width("\x1b[31mred\x1b[0m"), 3);
+        assert_eq!(visible_width(""), 0);
+        // A truncated escape at the end is not counted as visible text.
+        assert_eq!(visible_width("ab\x1b[3"), 2);
+    }
+
+    #[test]
+    fn bar_clamps_out_of_range_and_non_finite_ratios() {
+        assert_eq!(bar(2.0, 4, false, true), "████ 100%");
+        assert_eq!(bar(-1.0, 4, false, true), "░░░░   0%");
+        assert_eq!(bar(f64::NAN, 4, false, true), "░░░░   0%");
+        // Zero-width bars still render the percentage without a byte of fill.
+        assert_eq!(bar(0.5, 0, false, true), "  50%");
+    }
+
+    #[test]
+    fn sparkline_ascii_and_width_clamping() {
+        assert_eq!(sparkline(&[0.0, 10.0], 10.0, 2, false), ".%");
+        // width smaller than the sample count keeps only the newest samples.
+        assert_eq!(sparkline(&[0.0, 5.0, 10.0], 10.0, 2, true), "▅█");
+        // width larger than the sample count left-pads with the lowest glyph.
+        assert_eq!(sparkline(&[10.0], 10.0, 3, true), "▁▁█");
+        assert_eq!(sparkline(&[1.0], 10.0, 0, true), "");
+    }
+
+    #[test]
+    fn strip_ansi_truncate_keeps_reset_and_respects_width() {
+        assert_eq!(strip_ansi_truncate("abcdef", 3), "abc");
+        assert_eq!(strip_ansi_truncate("abcdef", 99), "abcdef");
+        let coloured = strip_ansi_truncate("\x1b[32mabcdef\x1b[0m", 2);
+        assert_eq!(visible_width(&coloured), 2);
+        assert!(coloured.ends_with("\x1b[0m"));
+    }
+
+    #[test]
     fn sparkline_fixed_scale_bounded() {
         let sp = sparkline(&[0.0, 5.0, 10.0, 50.0, f64::NAN], 10.0, 5, true);
         assert_eq!(sp, "▁▅██▁");
