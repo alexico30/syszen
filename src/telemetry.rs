@@ -385,24 +385,43 @@ pub fn telemetry_live_json(
     canary_jitter_ms: f64,
     p2: &Phase2Telemetry<'_>,
 ) -> String {
-    let drm_s = drm_busy_pct.map_or_else(|| "null".to_string(), |v| format!("{v:.1}"));
+    // Frame-time inputs come from an external CSV: a `nan`/`inf` sample would
+    // serialize as a bare `NaN`/`inf` token and make the whole document
+    // invalid JSON, so non-finite values are clamped to a finite zero.
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let ft_median = finite(ft.median_ms);
+    let ft_p95 = finite(ft.p95_ms);
+    let ft_p99 = finite(ft.p99_ms);
+    let ft_fps_avg = finite(ft.fps_avg);
+    let ft_fps_low = finite(ft.fps_1pct_low);
+    let canary = finite(canary_jitter_ms);
+    let pred_psi = finite(p2.pred_psi);
+    let drm_s = drm_busy_pct
+        .map(|v| {
+            if v.is_finite() {
+                format!("{v:.1}")
+            } else {
+                "null".to_string()
+            }
+        })
+        .unwrap_or_else(|| "null".to_string());
     let ttl_s = thermal_ttl_s.map_or_else(|| "null".to_string(), |v| v.to_string());
     format!(
         r#"{{"risk":{},"dominant":"{}","frame_source":"{}","ft_median_ms":{:.2},"ft_p95_ms":{:.2},"ft_p99_ms":{:.2},"fps_avg":{:.1},"fps_1pct_low":{:.1},"ft_samples":{},"drm_busy_pct":{},"thermal_ttl_s":{},"canary_jitter_ms":{:.2},"phase":"{}","pred_psi":{:.2},"refault_halt":{},"thermal_tier":{},"bg_cpuset":"{}"}}"#,
         score.risk_0_100,
         score.dominant_signal,
         ft.source,
-        ft.median_ms,
-        ft.p95_ms,
-        ft.p99_ms,
-        ft.fps_avg,
-        ft.fps_1pct_low,
+        ft_median,
+        ft_p95,
+        ft_p99,
+        ft_fps_avg,
+        ft_fps_low,
         ft.samples,
         drm_s,
         ttl_s,
-        canary_jitter_ms,
+        canary,
         p2.phase,
-        p2.pred_psi,
+        pred_psi,
         p2.refault_halt,
         p2.thermal_tier,
         p2.bg_cpuset
@@ -466,6 +485,90 @@ mod tests {
         });
         assert!(hot.risk_0_100 >= 70);
         assert_eq!(hot.dominant_signal, "scheduler_wait");
+    }
+
+    #[test]
+    fn percentile_and_column_helpers_are_bounded() {
+        assert_eq!(percentile_f64(&[], 95.0), 0.0);
+        assert_eq!(percentile_f64(&[1.0], 99.0), 1.0);
+        let sorted = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(percentile_f64(&sorted, 0.0), 1.0);
+        assert_eq!(percentile_f64(&sorted, 50.0), 2.0);
+        assert_eq!(percentile_f64(&sorted, 100.0), 4.0);
+        // A percentile above 100 must not index out of bounds.
+        assert_eq!(percentile_f64(&sorted, 250.0), 4.0);
+
+        let cols = ["os", " CPU ", "FPS", "frametime"];
+        assert_eq!(find_col(&cols, &["fps"]), Some(2));
+        assert_eq!(find_col(&cols, &["cpu"]), Some(1));
+        assert_eq!(find_col(&cols, &["missing"]), None);
+        assert_eq!(find_col(&[], &["fps"]), None);
+    }
+
+    #[test]
+    fn risk_is_zero_below_the_noise_floor_and_capped() {
+        let negligible = compute_responsiveness_risk(&ResponsivenessInput {
+            cpu_wait_ratio: 0.001,
+            ..Default::default()
+        });
+        assert_eq!(negligible.risk_0_100, 0);
+        assert_eq!(negligible.dominant_signal, "clean");
+
+        // Every signal pinned to a non-finite value must not panic or produce
+        // a risk above 100.
+        let pathological = compute_responsiveness_risk(&ResponsivenessInput {
+            cpu_wait_ratio: f64::NAN,
+            mem_psi_some10: f64::INFINITY,
+            cpu_psi_some10: f64::NEG_INFINITY,
+            io_psi_some10: f64::NAN,
+            io_psi_corroborated: true,
+            majflt_per_sec: f64::INFINITY,
+            gpu_busy_ratio: f64::NAN,
+            canary_p95_ms: f64::INFINITY,
+        });
+        assert!(pathological.risk_0_100 <= 100);
+    }
+
+    #[test]
+    fn live_json_stays_valid_with_non_finite_samples() {
+        let score = ResponsivenessScore {
+            risk_0_100: 42,
+            dominant_signal: "cpu_psi",
+        };
+        let ft = FrameTimeMetrics {
+            source: "mangohud",
+            log_file: None,
+            median_ms: f64::NAN,
+            p95_ms: f64::INFINITY,
+            p99_ms: f64::NEG_INFINITY,
+            fps_avg: f64::NAN,
+            fps_1pct_low: f64::INFINITY,
+            samples: 3,
+        };
+        let json = telemetry_live_json(
+            &score,
+            &ft,
+            Some(f64::NAN),
+            None,
+            f64::NAN,
+            &Phase2Telemetry {
+                phase: "gaming",
+                pred_psi: f64::NAN,
+                refault_halt: false,
+                thermal_tier: 1,
+                bg_cpuset: "0-3",
+            },
+        );
+        // The three literals Rust prints for non-finite floats are the only
+        // tokens that would break a JSON consumer.
+        assert!(!json.contains("NaN"), "NaN leaked into {json}");
+        assert!(!json.contains("inf"), "inf leaked into {json}");
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        assert!(json.contains("\"drm_busy_pct\":null"));
+        assert!(json.contains("\"thermal_ttl_s\":null"));
+        assert!(json.contains("\"ft_median_ms\":0.00"));
+        assert!(json.contains("\"pred_psi\":0.00"));
+        assert!(json.contains("\"risk\":42"));
     }
 
     #[test]
