@@ -2865,4 +2865,170 @@ mod tests {
         let old = parse_incident_line(r#"{"ts":2,"zram_mem_used_bytes":2048}"#).unwrap();
         assert_eq!(old.zram_used_kb, 2);
     }
+
+    fn sample_net() -> NetInfo {
+        NetInfo {
+            present: true,
+            interface: "enp9s0".to_string(),
+            ifindex: 2,
+            driver: "r8169".to_string(),
+            operstate: "up".to_string(),
+            carrier: true,
+            speed_mbps: 1000,
+            mtu: 1500,
+            duplex: "full".to_string(),
+            wireless: false,
+            gateway: "192.168.0.1".to_string(),
+            dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            rx_bytes: 10,
+            tx_bytes: 20,
+            rx_packets: 1,
+            tx_packets: 2,
+            rx_errors: 0,
+            tx_errors: 0,
+            rx_dropped: 0,
+            tx_dropped: 0,
+            carrier_changes: 1,
+            rx_queues: 1,
+            tx_queues: 1,
+            rps_cpus: "00".to_string(),
+            xps_cpus: "00".to_string(),
+            irq: 96,
+            irq_affinity: "0-15".to_string(),
+            softnet_processed: 5,
+            softnet_dropped: 0,
+            softnet_time_squeezed: 0,
+            tcp_out_segs: 1_000_000,
+            tcp_retrans_segs: 2_500,
+            tcp_timeouts: 3,
+            tcp_lost_retransmit: 4,
+            udp_in_errors: 0,
+            udp_rcvbuf_errors: 0,
+            congestion_control: "bbr".to_string(),
+            default_qdisc: "fq".to_string(),
+            ecn: Some(2),
+        }
+    }
+
+    fn sample_guard() -> NetSnapshot {
+        NetSnapshot {
+            enabled: true,
+            connected: true,
+            applied: true,
+            degraded: false,
+            interface: "enp9s0".to_string(),
+            priority: true,
+            wifi_latency: false,
+            rps_mask: "00ff".to_string(),
+            bufferbloat_guard: false,
+            scopes: 2,
+            calls_ok: 7,
+            calls_err: 1,
+            last_error: "none".to_string(),
+        }
+    }
+
+    #[test]
+    fn net_json_is_a_flat_object_with_null_ecn_and_no_guard() {
+        let cfg = Config::default();
+        let mut info = sample_net();
+        info.ecn = None;
+        let json = net_json(&info, &cfg, None, true);
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        // No guard snapshot must not invent applied/connected state.
+        assert!(json.contains("\"connected\":false"));
+        assert!(json.contains("\"applied\":false"));
+        assert!(json.contains("\"degraded\":false"));
+        assert!(json.contains("\"guard_interface\":\"\""));
+        assert!(json.contains("\"rps_mask\":\"0\""));
+        assert!(json.contains("\"bulk_scopes\":0"));
+        assert!(json.contains("\"calls_ok\":0"));
+        // Absent ECN stays null instead of a fake zero.
+        assert!(json.contains("\"ecn\":null"));
+        assert!(json.contains("\"dns_servers\":[\"1.1.1.1\",\"8.8.8.8\"]"));
+        // No NaN/inf can leak into a document parsed by the cockpit.
+        assert!(!json.contains("NaN") && !json.contains("inf"));
+    }
+
+    #[test]
+    fn net_json_reports_the_live_guard_and_escapes_hostile_strings() {
+        let cfg = Config {
+            enable_network_guard: true,
+            net_priority: true,
+            net_wifi_latency: true,
+            net_rps_steering: true,
+            net_bufferbloat_guard: true,
+            net_up_mbps: 100,
+            net_down_mbps: 200,
+            ..Config::default()
+        };
+        let mut info = sample_net();
+        info.interface = "enp9s0\"injected".to_string();
+        let guard = sample_guard();
+        let json = net_json(&info, &cfg, Some(&guard), false);
+        assert!(json.contains("\"connected\":true"));
+        assert!(json.contains("\"applied\":true"));
+        assert!(json.contains("\"guard_interface\":\"enp9s0\""));
+        assert!(json.contains("\"applied_priority\":true"));
+        assert!(json.contains("\"rps_mask\":\"00ff\""));
+        assert!(json.contains("\"bulk_scopes\":2"));
+        assert!(json.contains("\"calls_ok\":7"));
+        assert!(json.contains("\"calls_err\":1"));
+        assert!(json.contains("\"snapshot_fresh\":false"));
+        assert!(json.contains("\"enabled\":true"));
+        assert!(json.contains("\"bufferbloat_guard\":true"));
+        // A quote inside a kernel-supplied name must be escaped, never break the object.
+        assert!(json.contains("enp9s0\\\"injected"));
+    }
+
+    #[test]
+    fn net_line_is_readable_and_says_unavailable_without_an_interface() {
+        let mut info = sample_net();
+        let line = net_line(&info);
+        assert!(line.starts_with("Net: enp9s0 up 1000Mbps mtu=1500 driver=r8169"));
+        assert!(line.contains("queues=rx1/tx1"));
+        assert!(line.contains("rps=00"));
+        assert!(line.contains("cc=bbr"));
+        assert!(line.contains("qdisc=fq"));
+        assert!(line.contains("diagnoses=single_rx_queue_without_rps"));
+        // An emptied RPS mask must not produce a false single-queue diagnosis.
+        info.rps_cpus = String::new();
+        let empty_rps = net_line(&info);
+        // An absent mask degrades to a dash, never an empty slot, and must
+        // not be mistaken for a single-queue host without RPS.
+        assert!(empty_rps.contains("rps=-"));
+        assert!(!empty_rps.contains("single_rx_queue_without_rps"));
+        info.present = false;
+        assert_eq!(
+            net_line(&info),
+            "Net: unavailable (no default interface)".to_string()
+        );
+    }
+
+    #[test]
+    fn byte_and_float_formatters_stay_honest_about_absence() {
+        assert_eq!(opt_f(None), "-");
+        assert_eq!(opt_f(Some(1.25)), "1.2");
+        assert_eq!(gib_kb(1_048_576), 1.0);
+        assert_eq!(gib_kb(0), 0.0);
+        assert_eq!(gib_kb(524_288), 0.5);
+    }
+
+    #[test]
+    fn cgroup_byte_reader_accepts_max_and_rejects_garbage() {
+        let dir = std::env::temp_dir().join(format!("syszen-cli-cgroup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let max = dir.join("max");
+        fs::write(&max, "max\n").unwrap();
+        assert_eq!(read_cgroup_bytes(&max), Some(u64::MAX));
+        let sized = dir.join("sized");
+        fs::write(&sized, " 4096 \n").unwrap();
+        assert_eq!(read_cgroup_bytes(&sized), Some(4096));
+        let junk = dir.join("junk");
+        fs::write(&junk, "not a number").unwrap();
+        assert_eq!(read_cgroup_bytes(&junk), None);
+        assert_eq!(read_cgroup_bytes(&dir.join("missing")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
