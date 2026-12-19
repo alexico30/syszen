@@ -3654,6 +3654,94 @@ mod tests {
     }
 
     #[test]
+    fn nft_ownership_survives_exited_scopes_and_rejects_foreign_tables() {
+        // The kernel prints an anonymous numeric cgroup id once a scope exits,
+        // so ownership cannot be a path match.
+        let numeric = concat!(
+            "table inet syszen_net {\n",
+            "\tchain output {\n",
+            "\t\ttype filter hook output priority mangle; policy accept;\n",
+            "\t\tsocket cgroupv2 level 5 26941 ip dscp set cs1 comment \"syszen-net-v1\"\n",
+            "\t\tsocket cgroupv2 level 5 26941 ip6 dscp set cs1 comment \"syszen-net-v1\"\n",
+            "\t}\n",
+            "}\n"
+        );
+        assert!(nft_output_matches(numeric), "numeric id keeps ownership");
+
+        let path_form = numeric.replace(
+            "26941",
+            "\"user.slice/user-1000.slice/user@1000.service/app.slice/app-a.scope\"",
+        );
+        assert!(nft_output_matches(&path_form), "path form keeps ownership");
+
+        // Mixed: one rule without our marker must break the whole table.
+        assert!(!nft_output_matches(
+            &numeric.replace("dscp set cs1", "dscp set ef")
+        ));
+        // A different hook is not our output chain.
+        assert!(!nft_output_matches(
+            &numeric.replace("hook output", "hook input")
+        ));
+        // Someone else's table name.
+        assert!(!nft_output_matches(
+            &numeric.replace("table inet syszen_net", "table inet other")
+        ));
+        // Two chains is ambiguous.
+        assert!(!nft_output_matches(&numeric.replace(
+            "\tchain output {",
+            "\tchain output {\n\tchain output {"
+        )));
+        // Header only, no rules: nothing to own.
+        assert!(!nft_output_matches(concat!(
+            "table inet syszen_net {\n",
+            "\tchain output {\n",
+            "\t\ttype filter hook output priority mangle; policy accept;\n",
+            "\t}\n",
+            "}\n"
+        )));
+        assert!(!nft_output_matches(""));
+    }
+
+    #[test]
+    fn root_qdisc_identity_requires_kind_and_handle_together() {
+        let cake = concat!(
+            "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv4 flows nonat wash ack-filter",
+            "\nqdisc ingress ffff: parent ffff:fff1"
+        );
+        assert!(root_qdisc_is(cake, "cake", "5a5a:"));
+        assert!(!root_qdisc_is(cake, "cake", "5a5b:"), "wrong handle");
+        assert!(!root_qdisc_is(cake, "fq", "5a5a:"), "wrong kind");
+        assert_eq!(
+            parse_qdisc_root(cake),
+            Some(("cake".to_string(), "5a5a:".to_string()))
+        );
+        // No root line at all must not be mistaken for the default qdisc.
+        assert!(!root_qdisc_is(
+            "qdisc ingress ffff: parent ffff:fff1",
+            "noqueue",
+            "0:"
+        ));
+        assert_eq!(parse_qdisc_root(""), None);
+    }
+
+    #[test]
+    fn scope_ownership_accepts_root_and_matching_user_slice_only() {
+        let mine = "user.slice/user-1000.slice/user@1000.service/app.slice/app-a.scope";
+        assert!(scope_allowed_for_uid(mine, 1000));
+        assert!(scope_allowed_for_uid(mine, 0), "root may steer any scope");
+        assert!(!scope_allowed_for_uid(mine, 1001), "another user's slice");
+        assert!(
+            !scope_allowed_for_uid("system.slice/foreign.service", 1000),
+            "system scopes are never ours"
+        );
+        assert!(
+            !scope_allowed_for_uid("user.slice/user-1000.slice/../../etc", 1000),
+            "traversal is not a scope"
+        );
+        assert!(!scope_allowed_for_uid("", 1000));
+    }
+
+    #[test]
     fn parsers_are_exact() {
         let output = concat!(
             "qdisc fq 0: root refcnt 2 limit 10000p",
