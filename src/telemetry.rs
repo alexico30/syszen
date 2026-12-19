@@ -488,6 +488,146 @@ mod tests {
     }
 
     #[test]
+    fn mangohud_parser_bounds_samples_and_falls_back_to_fps() {
+        let mut tailer = MangoHudTailer::default();
+        // Header in a different case/spelling still gets recognised.
+        tailer.parse_chunk("OS,CPU,Frame_Time\n");
+        assert_eq!(tailer.frametime_col, Some(2));
+        // Comments, blank lines and the os, metadata row are skipped.
+        tailer.parse_chunk("# comment\n\nos,linux\n");
+        assert!(tailer.ring_ft_ms.is_empty());
+        // Out-of-range frametimes are rejected: too small, too large, garbage.
+        tailer.parse_chunk("linux,50,0.05\nlinux,50,5000\nlinux,50,nan\nlinux,50,abc\n");
+        assert!(
+            tailer.ring_ft_ms.is_empty(),
+            "no bogus sample may enter the ring"
+        );
+        // A valid frametime is kept.
+        tailer.parse_chunk("linux,50,8.0\n");
+        assert_eq!(tailer.ring_ft_ms.len(), 1);
+        // The ring never grows past its 240-sample budget.
+        for i in 0..300 {
+            tailer.parse_chunk(&format!("linux,50,{}.0\n", 5 + i % 40));
+        }
+        assert_eq!(
+            tailer.ring_ft_ms.len(),
+            240,
+            "ring keeps only the newest samples"
+        );
+
+        // A CSV that only exposes fps is converted through 1000/fps.
+        let mut fps_only = MangoHudTailer::default();
+        fps_only.parse_chunk("os,cpu,fps\n");
+        assert_eq!(fps_only.fps_col, Some(2));
+        assert_eq!(fps_only.frametime_col, None);
+        fps_only.parse_chunk("linux,50,100.0\n");
+        assert_eq!(fps_only.ring_ft_ms.len(), 1);
+        assert!((fps_only.ring_ft_ms[0] - 10.0).abs() < 0.001);
+        // A non-positive fps would divide by zero, so it is dropped.
+        fps_only.parse_chunk("linux,50,0.0\n");
+        assert_eq!(fps_only.ring_ft_ms.len(), 1);
+    }
+
+    #[test]
+    fn drm_engine_reader_rejects_invalid_pids_and_absent_devices() {
+        assert_eq!(read_drm_fdinfo_engine_ns(0), None);
+        assert_eq!(read_drm_fdinfo_engine_ns(-5), None);
+        assert_eq!(read_drm_fdinfo_engine_ns(i32::MAX - 1), None);
+        // A live process without DRM fds must report absence, not a fake zero.
+        if std::path::Path::new("/dev/dri/renderD128").exists() {
+            // We cannot assert None here: the process may legitimately hold a DRM fd.
+            let _ = read_drm_fdinfo_engine_ns(std::process::id() as i32);
+        } else {
+            assert_eq!(read_drm_fdinfo_engine_ns(std::process::id() as i32), None);
+        }
+    }
+
+    #[test]
+    fn responsiveness_dominant_signal_tracks_the_heaviest_component() {
+        // Scheduler wait alone, far above its 0.15 saturation point.
+        let cpu = compute_responsiveness_risk(&ResponsivenessInput {
+            cpu_wait_ratio: 0.5,
+            ..Default::default()
+        });
+        assert_eq!(cpu.dominant_signal, "scheduler_wait");
+        assert!(cpu.risk_0_100 > 0);
+
+        // Memory PSI with no scheduler wait wins over cpu_psi and major faults.
+        let mem = compute_responsiveness_risk(&ResponsivenessInput {
+            mem_psi_some10: 10.0,
+            io_psi_some10: 1.0,
+            io_psi_corroborated: false,
+            ..Default::default()
+        });
+        assert_eq!(mem.dominant_signal, "memory_psi");
+
+        // Corroborated IO pressure only counts when the caller corroborates it.
+        // A dominant signal below the 10-point risk floor is reported as
+        // "clean"; push the pressure high enough to clear it.
+        let uncorroborated = compute_responsiveness_risk(&ResponsivenessInput {
+            io_psi_some10: 24.0,
+            io_psi_corroborated: false,
+            ..Default::default()
+        });
+        let corroborated = compute_responsiveness_risk(&ResponsivenessInput {
+            io_psi_some10: 24.0,
+            io_psi_corroborated: true,
+            ..Default::default()
+        });
+        assert!(uncorroborated.risk_0_100 < corroborated.risk_0_100);
+        assert_eq!(corroborated.dominant_signal, "io_psi");
+    }
+
+    #[test]
+    fn live_json_keeps_the_finite_phase2_and_null_optional_fields() {
+        let score = ResponsivenessScore {
+            risk_0_100: 42,
+            dominant_signal: "memory_psi",
+        };
+        let ft = FrameTimeMetrics {
+            source: "mangohud",
+            log_file: Some("/tmp/x.csv".to_string()),
+            median_ms: 8.0,
+            p95_ms: 12.5,
+            p99_ms: 20.0,
+            fps_avg: 120.0,
+            fps_1pct_low: 50.0,
+            samples: 240,
+        };
+        let p2 = Phase2Telemetry {
+            phase: "gameplay",
+            pred_psi: 3.5,
+            refault_halt: true,
+            thermal_tier: 2,
+            bg_cpuset: "0-7",
+        };
+        let json = telemetry_live_json(&score, &ft, None, None, 0.75, &p2);
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        assert!(json.contains(r#""risk":42"#));
+        assert!(json.contains(r#""dominant":"memory_psi""#));
+        assert!(json.contains(r#""frame_source":"mangohud""#));
+        assert!(json.contains(r#""ft_samples":240"#));
+        assert!(json.contains(r#""drm_busy_pct":null"#));
+        assert!(json.contains(r#""thermal_ttl_s":null"#));
+        assert!(json.contains(r#""phase":"gameplay""#));
+        assert!(json.contains(r#""refault_halt":true"#));
+        assert!(json.contains(r#""thermal_tier":2"#));
+        assert!(json.contains(r#""bg_cpuset":"0-7""#));
+        assert!(!json.contains("NaN") && !json.contains("inf"));
+
+        // A present but non-finite DRM value must still serialize as null.
+        let with_nan = telemetry_live_json(&score, &ft, Some(f64::NAN), Some(7), 0.0, &p2);
+        assert!(with_nan.contains(r#""drm_busy_pct":null"#));
+        assert!(with_nan.contains(r#""thermal_ttl_s":7"#));
+
+        // The default Phase2 mirrors a quiet desktop.
+        let d = Phase2Telemetry::default();
+        assert_eq!(d.phase, "desktop");
+        assert_eq!(d.bg_cpuset, "auto");
+        assert!(!d.refault_halt);
+    }
+
+    #[test]
     fn percentile_and_column_helpers_are_bounded() {
         assert_eq!(percentile_f64(&[], 95.0), 0.0);
         assert_eq!(percentile_f64(&[1.0], 99.0), 1.0);
