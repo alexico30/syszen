@@ -319,6 +319,19 @@ struct TopoScopeState {
     release_pending: bool,
 }
 
+// RULE failure-class-ipc: a transport failure that happened before any
+// mutation was sent must never be reported as applied or unknown. Only a
+// failure after a mutation may leave the guard in a possibly-applied state.
+fn net_guard_error_never_started(kind: std::io::ErrorKind, needs_restore: bool) -> bool {
+    !needs_restore
+        && matches!(
+            kind,
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::ConnectionRefused
+        )
+}
+
 fn retry_delay_ms(attempts: u8) -> u64 {
     match attempts {
         0 | 1 => 5_000,
@@ -2664,12 +2677,8 @@ impl PolicyEngine {
                 // A mutation was never started when the socket is absent,
                 // permission is missing, or nothing is listening, so the
                 // previous state must not be reported as applied or unknown.
-                let never_started = matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::ConnectionRefused
-                ) && !self.net_guard_needs_restore();
+                let never_started =
+                    net_guard_error_never_started(error.kind(), self.net_guard_needs_restore());
                 if never_started {
                     self.net_guard_applied = false;
                     self.net_guard_unknown = false;
@@ -5860,6 +5869,206 @@ mod tests {
             enable_notify: false,
             dry_run: true,
             ..Config::default()
+        }
+    }
+
+    // Network Guard desired-state machine. These cover the fail-closed
+    // rules the audit demanded: no guard outside Gaming, no guard in
+    // dry-run, no guard without carrier, only deferrable background
+    // scopes are marked, and the reported priority flag mirrors config
+    // instead of silently implying bufferbloat shaping.
+    fn net_cfg() -> Config {
+        Config {
+            enable_network_guard: true,
+            dry_run: false,
+            net_priority: true,
+            net_wifi_latency: true,
+            net_rps_steering: true,
+            net_bufferbloat_guard: false,
+            net_up_mbps: 0,
+            net_down_mbps: 0,
+            ..test_cfg()
+        }
+    }
+
+    fn net_metrics() -> SystemMetrics {
+        let mut metrics = SystemMetrics::default();
+        metrics.net.present = true;
+        metrics.net.carrier = true;
+        metrics.net.interface = "enp9s0".to_string();
+        metrics.net.ifindex = 2;
+        metrics.net.rx_queues = 1;
+        metrics.net.wireless = false;
+        metrics
+    }
+
+    fn gaming_engine() -> PolicyEngine {
+        let mut engine = PolicyEngine::new(net_cfg());
+        engine.mode = Mode::Gaming;
+        engine
+    }
+
+    #[test]
+    fn net_guard_desired_is_fail_closed_outside_gaming_and_without_link() {
+        let uid = current_uid();
+        let scope =
+            format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-bulk.scope");
+
+        let mut engine = gaming_engine();
+        engine.active_roles.push((scope.clone(), Role::Background));
+        engine.deferrable_scopes.insert(scope.clone());
+        let metrics = net_metrics();
+        assert!(engine.net_guard_desired(&metrics, &[], &[]).is_some());
+
+        // Desktop mode: nothing to guard.
+        let mut desktop = gaming_engine();
+        desktop.mode = Mode::Desktop;
+        desktop.active_roles.push((scope.clone(), Role::Background));
+        desktop.deferrable_scopes.insert(scope.clone());
+        assert!(desktop.net_guard_desired(&metrics, &[], &[]).is_none());
+
+        // Dry run must never build a desired state.
+        let mut dry = gaming_engine();
+        dry.cfg.dry_run = true;
+        dry.active_roles.push((scope.clone(), Role::Background));
+        dry.deferrable_scopes.insert(scope.clone());
+        assert!(dry.net_guard_desired(&metrics, &[], &[]).is_none());
+
+        // No interface or no carrier: no guard.
+        let mut no_link = gaming_engine();
+        no_link.active_roles.push((scope.clone(), Role::Background));
+        no_link.deferrable_scopes.insert(scope.clone());
+        let mut absent = net_metrics();
+        absent.net.present = false;
+        assert!(no_link.net_guard_desired(&absent, &[], &[]).is_none());
+        let mut down = net_metrics();
+        down.net.carrier = false;
+        assert!(no_link.net_guard_desired(&down, &[], &[]).is_none());
+
+        // Feature disabled in config: no guard at all.
+        let mut disabled = gaming_engine();
+        disabled.cfg.enable_network_guard = false;
+        disabled
+            .active_roles
+            .push((scope.clone(), Role::Background));
+        disabled.deferrable_scopes.insert(scope.clone());
+        assert!(disabled.net_guard_desired(&metrics, &[], &[]).is_none());
+    }
+
+    #[test]
+    fn net_guard_marks_only_unanimously_deferrable_background_scopes() {
+        let uid = current_uid();
+        let prefix = format!("user.slice/user-{uid}.slice/user@{uid}.service/");
+        let deferrable = format!("{prefix}app.slice/app-bulk.scope");
+        let interactive = format!("{prefix}app.slice/app-browser.scope");
+        let game = format!("{prefix}app.slice/app-game.scope");
+
+        let mut engine = gaming_engine();
+        engine
+            .active_roles
+            .push((deferrable.clone(), Role::Background));
+        engine
+            .active_roles
+            .push((interactive.clone(), Role::Background));
+        engine.active_roles.push((game.clone(), Role::Game));
+        // Only the bulk scope is unanimously deferrable.
+        engine.deferrable_scopes.insert(deferrable.clone());
+
+        let metrics = net_metrics();
+        let desired = engine
+            .net_guard_desired(&metrics, &[], &[])
+            .expect("desired");
+        assert_eq!(desired.scopes, vec![deferrable.clone()]);
+        assert_eq!(desired.interface, "enp9s0");
+        assert_eq!(desired.ifindex, 2);
+        assert_eq!(engine.net_guard_scopes_skipped, 0);
+
+        // A Game scope is never marked even if it somehow appears in the
+        // deferrable set: suppression must never touch the foreground.
+        engine.deferrable_scopes.insert(game.clone());
+        let desired = engine
+            .net_guard_desired(&metrics, &[], &[])
+            .expect("desired");
+        assert!(!desired.scopes.contains(&game));
+    }
+
+    #[test]
+    fn net_guard_reports_priority_honestly_and_needs_a_mechanism() {
+        let uid = current_uid();
+        let scope =
+            format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-bulk.scope");
+
+        // priority=false with bufferbloat shaping on: CAKE still applies, but
+        // the reported flag must stay false rather than claim priority.
+        let mut engine = gaming_engine();
+        engine.cfg.net_priority = false;
+        engine.cfg.net_bufferbloat_guard = true;
+        engine.cfg.net_up_mbps = 100;
+        engine.cfg.net_down_mbps = 200;
+        engine.cfg.net_rps_steering = false;
+        engine.cfg.net_wifi_latency = false;
+        engine.active_roles.push((scope.clone(), Role::Background));
+        engine.deferrable_scopes.insert(scope.clone());
+        let desired = engine
+            .net_guard_desired(&net_metrics(), &[], &[])
+            .expect("desired");
+        assert!(!desired.priority);
+        assert!(desired.bufferbloat_guard);
+        assert!(desired.scopes.is_empty());
+
+        // Every mechanism off: no desired state to send at all.
+        let mut idle = gaming_engine();
+        idle.cfg.net_priority = false;
+        idle.cfg.net_bufferbloat_guard = false;
+        idle.cfg.net_rps_steering = false;
+        idle.cfg.net_wifi_latency = false;
+        idle.active_roles.push((scope, Role::Background));
+        assert!(idle.net_guard_desired(&net_metrics(), &[], &[]).is_none());
+    }
+
+    #[test]
+    fn net_guard_skips_and_reports_scopes_it_cannot_normalise() {
+        let mut engine = gaming_engine();
+        // A bare relative scope under app.slice is normalisable; a fabricated
+        // one outside the user slice is not and must be counted, not silently
+        // applied.
+        engine
+            .active_roles
+            .push(("system.slice/foreign.scope".to_string(), Role::Background));
+        engine
+            .deferrable_scopes
+            .insert("system.slice/foreign.scope".to_string());
+        let desired = engine
+            .net_guard_desired(&net_metrics(), &[], &[])
+            .expect("desired");
+        assert!(desired.scopes.is_empty());
+        assert_eq!(engine.net_guard_scopes_skipped, 1);
+    }
+
+    #[test]
+    fn net_guard_error_classes_split_before_and_after_mutation() {
+        use std::io::ErrorKind;
+        // Nothing was sent yet: the guard must not claim applied/unknown.
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ConnectionRefused,
+        ] {
+            assert!(net_guard_error_never_started(kind, false), "{kind:?}");
+            // Same error while a previous mutation is still held must stay
+            // unknown, because the helper may still own the objects.
+            assert!(!net_guard_error_never_started(kind, true), "{kind:?}");
+        }
+        // Timeouts, resets and broken pipes after sending always count as
+        // possibly applied.
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::WouldBlock,
+            ErrorKind::Other,
+        ] {
+            assert!(!net_guard_error_never_started(kind, false), "{kind:?}");
         }
     }
 

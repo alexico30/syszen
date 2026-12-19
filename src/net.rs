@@ -1042,6 +1042,68 @@ mod net_proto_tests {
     }
 
     #[test]
+    fn scope_only_change_is_detected_without_a_full_reapply() {
+        let base = sample();
+
+        // Same everything, reordered and duplicated scope list: this is the
+        // one change the helper may apply by rewriting only the nft table.
+        let mut reordered = base.clone();
+        reordered.scopes = vec![
+            "b.slice/b.scope".to_string(),
+            "app.slice/app-steam.scope".to_string(),
+        ];
+        assert!(base.same_except_scopes(&reordered));
+
+        // Identical scope lists are not a scope-only change: nothing to do.
+        assert!(!base.same_except_scopes(&base.clone()));
+
+        // Duplicate entries collapse, so they are not a change either.
+        let mut duplicated = base.clone();
+        duplicated.scopes = vec![
+            "app.slice/app-steam.scope".to_string(),
+            "app.slice/app-steam.scope".to_string(),
+        ];
+        assert!(!base.same_except_scopes(&duplicated));
+
+        // Any other field must force the full path (restore + re-apply).
+        for mutate in [
+            |d: &mut NetGuardDesired| d.interface = "enp10s0".to_string(),
+            |d: &mut NetGuardDesired| d.ifindex = 3,
+            |d: &mut NetGuardDesired| d.priority = false,
+            |d: &mut NetGuardDesired| d.wifi_latency = true,
+            |d: &mut NetGuardDesired| d.rps_mask = 0xff,
+            |d: &mut NetGuardDesired| d.bufferbloat_guard = true,
+            |d: &mut NetGuardDesired| d.up_mbps = 100,
+            |d: &mut NetGuardDesired| d.down_mbps = 200,
+        ] {
+            let mut changed = reordered.clone();
+            mutate(&mut changed);
+            assert!(!base.same_except_scopes(&changed));
+        }
+
+        // canonical_key must change too, otherwise the helper would treat the
+        // request as a no-op heartbeat and never update the nft table.
+        assert_ne!(base.canonical_key(), reordered.canonical_key());
+    }
+
+    #[test]
+    fn canonical_key_ignores_rates_when_shaping_is_off() {
+        let base = sample();
+        let mut rates = base.clone();
+        rates.up_mbps = 500;
+        rates.down_mbps = 500;
+        assert_eq!(base.canonical_key(), rates.canonical_key());
+
+        let mut shaped = base.clone();
+        shaped.bufferbloat_guard = true;
+        shaped.up_mbps = 500;
+        shaped.down_mbps = 500;
+        let mut shaped_other = shaped.clone();
+        shaped_other.up_mbps = 900;
+        assert_ne!(shaped.canonical_key(), shaped_other.canonical_key());
+    }
+
+    #[test]
     fn net_guard_response_roundtrip() {
         let response = NetGuardResponse::err(11, true, true, "rate_limited")
             .with_key_id("0123456789abcdef".to_string());
