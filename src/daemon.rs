@@ -255,6 +255,33 @@ fn reap(children: &mut Vec<Child>) {
     children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
 }
 
+const NOTIFY_MIN_INTERVAL_SECS: u64 = 3_600;
+
+/// Decides which issues deserve a desktop notification and records the
+/// decision, without touching the desktop. Notifications are muted inside
+/// Gaming and when the user disabled them, and each key is rate limited so
+/// a chronic condition cannot spam the shell.
+fn notify_due(
+    issues: &[(&'static str, String)],
+    mode: Mode,
+    enable_notify: bool,
+    last: &mut HashMap<&'static str, u64>,
+    now: u64,
+) -> Vec<(&'static str, String)> {
+    if !enable_notify || matches!(mode, Mode::Gaming) {
+        return Vec::new();
+    }
+    let mut due = Vec::new();
+    for (key, msg) in issues {
+        if now.saturating_sub(*last.get(key).unwrap_or(&0)) < NOTIFY_MIN_INTERVAL_SECS {
+            continue;
+        }
+        last.insert(key, now);
+        due.push((*key, msg.clone()));
+    }
+    due
+}
+
 fn notify_issues(
     issues: &[(&'static str, String)],
     mode: Mode,
@@ -263,17 +290,10 @@ fn notify_issues(
     children: &mut Vec<Child>,
 ) {
     reap(children);
-    if !enable_notify || matches!(mode, Mode::Gaming) {
-        return;
-    }
     let now = now_unix_secs();
-    for (key, msg) in issues {
-        if now.saturating_sub(*last.get(key).unwrap_or(&0)) < 3600 {
-            continue;
-        }
-        last.insert(key, now);
+    for (_, msg) in notify_due(issues, mode, enable_notify, last, now) {
         match Command::new("notify-send")
-            .args(["-u", "normal", "--", "syszen", msg])
+            .args(["-u", "normal", "--", "syszen", msg.as_str()])
             .spawn()
         {
             Ok(child) => children.push(child),
@@ -1310,6 +1330,108 @@ mod tests {
         m.psi_irq.present = true;
         m.psi_irq.some10 = 5.0;
         assert!(doctor_issues(&m).iter().any(|(k, _)| *k == "irq_psi"));
+    }
+
+    #[test]
+    fn notify_due_mutes_gaming_and_rate_limits_each_key() {
+        let issues = vec![
+            ("net_retrans", "retransmissions are high".to_string()),
+            ("irq", "single queue without rps".to_string()),
+        ];
+        let mut last: HashMap<&'static str, u64> = HashMap::new();
+
+        // A brand-new key is rate limited for the first hour after epoch
+        // zero, so nothing fires until the window has passed.
+        assert!(notify_due(&issues, Mode::Desktop, true, &mut last, 1_000).is_empty());
+
+        // Disabled notifications and Gaming produce nothing and record nothing.
+        assert!(notify_due(&issues, Mode::Desktop, false, &mut last, 10_000).is_empty());
+        assert!(notify_due(&issues, Mode::Gaming, true, &mut last, 10_000).is_empty());
+        assert!(last.is_empty(), "muted calls must not consume the budget");
+
+        // The first eligible Desktop pass reports both and stamps them.
+        let first = notify_due(&issues, Mode::Desktop, true, &mut last, 10_000);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].0, "net_retrans");
+        assert_eq!(last.get("net_retrans"), Some(&10_000));
+
+        // Inside the hour it stays silent, one second past it is due again.
+        assert!(notify_due(&issues, Mode::Desktop, true, &mut last, 11_000).is_empty());
+        let later = notify_due(&issues, Mode::Desktop, true, &mut last, 10_000 + 3_601);
+        assert_eq!(later.len(), 2, "rate limit expires after an hour");
+    }
+
+    #[test]
+    fn incident_and_io_event_windows_are_bounded() {
+        assert!(incident_due(true, 0, 0), "a mode change always records");
+        assert!(!incident_due(false, 59_999, 0));
+        assert!(incident_due(false, 60_000, 0));
+        assert!(
+            !incident_due(false, 30_000, 90_000),
+            "a clock jump back saturates to no elapsed time"
+        );
+        assert_eq!(io_event_min_interval_ms(0), 2_000);
+        assert_eq!(io_event_min_interval_ms(4_000), 2_000);
+        assert_eq!(io_event_min_interval_ms(8_000), 4_000);
+        assert_eq!(io_event_min_interval_ms(60_000), 10_000);
+    }
+
+    #[test]
+    fn cpu_percentage_handles_zero_denominators() {
+        assert_eq!(cpu_pct_from_ticks(100, 0, 1_000), 0.0);
+        assert_eq!(cpu_pct_from_ticks(100, 100, 0), 0.0);
+        // 50 ticks of 100 Hz over one second is half of one core.
+        assert!((cpu_pct_from_ticks(50, 100, 1_000) - 50.0).abs() < 0.001);
+        // A full second of one core at 100 Hz is 100 percent, not 100_000.
+        assert!((cpu_pct_from_ticks(100, 100, 1_000) - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn reap_drops_finished_children_only() {
+        let mut children: Vec<Child> = Vec::new();
+        children.push(
+            Command::new("/bin/true")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn /bin/true"),
+        );
+        let mut long = Command::new("/bin/sleep");
+        long.arg("30");
+        children.push(long.spawn().expect("spawn /bin/sleep"));
+        // Give the short child time to exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            reap(&mut children);
+            if children.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(children.len(), 1, "only the sleeping child survives");
+        for child in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn runtime_json_is_written_atomically_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("syszen-runtime-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        write_runtime_json(&path, "{\"ok\":true}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"ok\":true}");
+        write_runtime_json(&path, "{\"ok\":false}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"ok\":false}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary files are left behind"
+        );
+        // A missing parent directory fails without panicking.
+        write_runtime_json(&dir.join("missing").join("state.json"), "{}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
