@@ -7830,6 +7830,157 @@ mod tests {
             .reclaim_backoff_active(&("app.slice/absent".to_string(), "file".to_string()), 1,));
     }
 
+    // Workload-phase detection, refault latch and predictive PSI are the
+    // three state machines that turn raw metrics into doses. They are pure
+    // bookkeeping over `SystemMetrics`, so they can be driven directly.
+    fn phase_metrics(read_bytes: u64, majflt: u64, gpu_busy: i32) -> SystemMetrics {
+        let mut metrics = SystemMetrics::default();
+        metrics.mem.total_kb = 16 * 1024 * 1024;
+        metrics.mem.avail_kb = 8 * 1024 * 1024;
+        metrics.nvmes = vec![crate::metrics::NvmeInfo {
+            name: "nvme0n1".to_string(),
+            read_bytes,
+            ..Default::default()
+        }];
+        metrics.vmstat.pgmajfault = majflt;
+        metrics.gpus = vec![crate::metrics::GpuInfo {
+            gpu_busy_pct: gpu_busy,
+            vram_total_b: 8 * 1024 * 1024 * 1024,
+            vram_used_b: 2 * 1024 * 1024 * 1024,
+            ..Default::default()
+        }];
+        metrics
+    }
+
+    #[test]
+    fn workload_phase_needs_a_sustained_signal_and_resets_in_desktop() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        // Desktop short-circuits before it looks at any process.
+        engine.mode = Mode::Desktop;
+        engine.update_workload_phase(1_000, &phase_metrics(0, 0, 0), &[], &[]);
+        assert_eq!(engine.workload_phase, WorkloadPhase::Desktop);
+        assert!(engine.phase_cand.is_none());
+
+        // Gaming seeds the first sample as Gameplay instead of guessing.
+        engine.mode = Mode::Gaming;
+        let idle = phase_metrics(0, 0, 0);
+        engine.update_workload_phase(1_000, &idle, &[], &[]);
+        assert_eq!(engine.workload_phase, WorkloadPhase::Gameplay);
+        assert!(engine.phase_prev.is_some());
+
+        // A one-shot read burst only becomes the candidate; the phase needs
+        // its dwell window before it flips.
+        let heavy = phase_metrics(4 * 1024 * 1024 * 1024, 5_000, 10);
+        engine.update_workload_phase(3_000, &heavy, &[], &[]);
+        assert_eq!(
+            engine.workload_phase,
+            WorkloadPhase::Gameplay,
+            "the phase must not flip on the first busy sample"
+        );
+        assert_eq!(
+            engine.phase_cand.map(|(p, _)| p),
+            Some(WorkloadPhase::Loading)
+        );
+
+        // Sustained loading past the persist window flips the phase; the
+        // dwell of the previous phase is already satisfied by then.
+        engine.update_workload_phase(4_000, &heavy, &[], &[]);
+        engine.update_workload_phase(6_000, &heavy, &[], &[]);
+        assert_eq!(
+            engine.workload_phase,
+            WorkloadPhase::Loading,
+            "a sustained read burst becomes Loading"
+        );
+        assert!(engine.phase_cand.is_none());
+    }
+
+    #[test]
+    fn refault_halt_latches_for_a_while_and_needs_a_cool_down() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine.current_now_ms = 10_000;
+        let mut metrics = SystemMetrics::default();
+        metrics.vmstat.workingset_refault_anon = 0;
+        assert!(!engine.refault_halt_active());
+        engine.update_refault_halt(10_000, &metrics);
+        assert!(engine.refault_prev_rate.is_some());
+
+        // Only a sustained refault storm (>100 pages/s) latches the halt.
+        metrics.vmstat.workingset_refault_anon = 1_000;
+        engine.update_refault_halt(11_000, &metrics);
+        assert_eq!(
+            engine.predictive_gain_x1000, 1_000,
+            "a single burst must not halve the gain yet"
+        );
+        metrics.vmstat.workingset_refault_anon = 3_000;
+        engine.current_now_ms = 13_500;
+        engine.update_refault_halt(13_500, &metrics);
+        assert_eq!(
+            engine.predictive_gain_x1000, 500,
+            "two seconds of storm halve the predictive gain"
+        );
+        assert!(
+            engine.refault_halt_active(),
+            "the halt stays latched after a storm"
+        );
+
+        // It clears only after the halt window and a cool-down.
+        engine.current_now_ms = 70_000;
+        metrics.vmstat.workingset_refault_anon = 3_100;
+        engine.update_refault_halt(70_000, &metrics);
+        assert!(!engine.refault_halt_active());
+    }
+
+    #[test]
+    fn predictive_psi_is_gated_off_in_dry_run_and_under_pressure_holds() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        // dry_run gates the whole controller off, so nothing is reclaimed.
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        let mut metrics = SystemMetrics::default();
+        metrics.psi_mem.full_total_us = 0;
+        engine.update_predictive_psi(1_000, &metrics, &[], &[]);
+        assert!(engine.pred_prev_psi.is_some());
+        metrics.psi_mem.full_total_us = 5_000_000;
+        engine.update_predictive_psi(3_000, &metrics, &[], &[]);
+        assert_eq!(engine.pred_last_trim_ms, 0, "dry-run must not reclaim");
+
+        // With the controller armed the forecast still needs a real error.
+        let mut cfg = test_cfg();
+        cfg.dry_run = false;
+        let mut engine = PolicyEngine::new(cfg);
+        engine.mode = Mode::Gaming;
+        engine.workload_phase = WorkloadPhase::Gameplay;
+        engine.update_predictive_psi(1_000, &metrics, &[], &[]);
+        metrics.psi_mem.full_total_us = 0;
+        engine.update_predictive_psi(3_000, &metrics, &[], &[]);
+        assert_eq!(
+            engine.pred_last_trim_ms, 0,
+            "no reclamation without a rising PSI forecast"
+        );
+
+        // A latched refault halt overrides everything else.
+        engine.refault_halt_until_ms = 100_000;
+        engine.current_now_ms = 5_000;
+        assert!(engine.refault_halt_active());
+    }
+
+    #[test]
+    fn memory_high_reset_waits_for_headroom_and_skips_in_dry_run() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        // Nothing clamped: no timer accumulates.
+        engine.maybe_reset_memory_high(1_000, &metrics(8_000), 8_000);
+        assert!(engine.unclamp_good_since_ms.is_none());
+        // Dry-run never resets a clamp it never installed.
+        engine
+            .clamped_cgroups
+            .insert("app.slice/demo.scope".to_string());
+        engine.maybe_reset_memory_high(2_000, &metrics(8_000), 8_000);
+        assert!(engine.unclamp_good_since_ms.is_none());
+        assert_eq!(engine.clamped_cgroups.len(), 1);
+        // try_reclaim is a no-op while dry-run is on.
+        assert!(!engine.try_reclaim("app.slice/demo.scope", 8 * 1024 * 1024));
+    }
+
     #[test]
     fn ordinary_background_profile_is_capped_at_balanced() {
         let active = ScopeDelta {
