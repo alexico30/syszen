@@ -3460,6 +3460,230 @@ mod tests {
     }
 
     #[test]
+    fn journal_value_codecs_roundtrip_and_reject_hostile_input() {
+        // Basic escaping survives a full round trip.
+        for raw in [
+            "plain",
+            "user.slice/user-1000.slice",
+            "percent%25encoded",
+            "",
+        ] {
+            assert_eq!(
+                decode_journal_value(&escape_journal_value(raw)).as_deref(),
+                Some(raw),
+                "round trip of {raw:?}"
+            );
+        }
+        // Invalid escapes and hostile payloads are refused.
+        assert_eq!(decode_journal_value("%zz"), None);
+        assert_eq!(decode_journal_value("%2"), None);
+        assert_eq!(decode_journal_value("%"), None);
+        assert_eq!(decode_journal_value("bad\u{0}nul"), None);
+        // Control characters are escaped on write but refused on read, so a
+        // newline never round trips: the decoder keeps a strict ASCII-only
+        // namespace for journal fields.
+        assert_eq!(
+            decode_journal_value(&escape_journal_value("tab\there")),
+            None
+        );
+        let long = "x".repeat(600);
+        assert_eq!(decode_journal_value(&long), None, "over the size cap");
+        // Inner (option) layer: "-" is None, "+"-prefixed is a value.
+        assert_eq!(decode_opt_str("-"), Some(None));
+        assert_eq!(decode_opt_str(""), None);
+        assert_eq!(
+            decode_opt_str(&encode_opt_str(Some("v"))),
+            Some(Some("v".to_string()))
+        );
+        // Outer layer distinguishes an unknown field ("?").
+        assert_eq!(decode_outer_str("?"), Some(None));
+        assert_eq!(
+            decode_outer_str(&encode_outer_str(Some(&Some("v".to_string())))),
+            Some(Some(Some("v".to_string())))
+        );
+        assert_eq!(
+            decode_outer_str(&encode_outer_str(Some(&None))),
+            Some(Some(None))
+        );
+    }
+
+    #[test]
+    fn journal_numeric_and_bool_codecs_reject_leading_zeroes_and_garbage() {
+        // Numeric tokens: no leading zeroes, no signs, no garbage.
+        assert_eq!(decode_u64_token("0"), Some(0));
+        assert_eq!(decode_u64_token("12345"), Some(12345));
+        assert_eq!(decode_u64_token("007"), None);
+        assert_eq!(decode_u64_token(""), None);
+        assert_eq!(decode_u64_token("-1"), None);
+        assert_eq!(decode_u64_token("12x"), None);
+        assert_eq!(decode_opt_u64(&encode_opt_u64(None)), Some(None));
+        assert_eq!(decode_opt_u64(&encode_opt_u64(Some(9))), Some(Some(9)));
+        assert_eq!(decode_outer_u64("?"), Some(None));
+        assert_eq!(
+            decode_outer_u64(&encode_outer_u64(Some(None))),
+            Some(Some(None))
+        );
+        assert_eq!(
+            decode_outer_u64(&encode_outer_u64(Some(Some(4)))),
+            Some(Some(Some(4)))
+        );
+        // Limits round trip in the fixed four-field order.
+        let limits = IoLimits {
+            rbps: Some(1000),
+            wbps: None,
+            riops: Some(5),
+            wiops: None,
+        };
+        assert_eq!(encode_limits(limits), "1000,-,5,-");
+        assert_eq!(decode_limits(&encode_limits(limits)), Some(limits));
+        assert_eq!(decode_limits("1000,-"), None, "wrong field count");
+        assert_eq!(decode_outer_limits("?"), Some(None));
+        assert_eq!(decode_outer_limits(&encode_outer_limits(None)), Some(None));
+        assert_eq!(
+            decode_outer_limits(&encode_outer_limits(Some(limits))),
+            Some(Some(limits))
+        );
+        assert_eq!(decode_bool("1"), Some(true));
+        assert_eq!(decode_bool("0"), Some(false));
+        assert_eq!(decode_bool("true"), None);
+    }
+
+    #[test]
+    fn boot_id_stem_and_rel_cgroup_validators_are_strict() {
+        let boot = "0123456789abcdef0123456789abcdef";
+        let dash = "-";
+        let good = format!(
+            "{}{dash}{}{dash}{}{dash}{}{dash}{}",
+            &boot[..8],
+            &boot[8..12],
+            &boot[12..16],
+            &boot[16..20],
+            &boot[20..]
+        );
+        assert!(valid_boot_id(&good));
+        assert!(!valid_boot_id(&good.replace('-', "0")), "dashes are fixed");
+        assert!(!valid_boot_id(&good[..35]));
+        // FNV-1a stem is deterministic and separates scopes.
+        let a = journal_file_stem("user.slice/app-a.scope");
+        let b = journal_file_stem("user.slice/app-b.scope");
+        assert_eq!(a, journal_file_stem("user.slice/app-a.scope"));
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 16);
+        // Relative cgroup paths: only normal ASCII components survive.
+        assert!(valid_rel_cgroup(
+            "user.slice/user-1000.slice/app@1000.service"
+        ));
+        assert!(valid_rel_cgroup(
+            "user.slice/user-1000.slice/app\x2dweird.scope"
+        ));
+        assert!(!valid_rel_cgroup(""));
+        assert!(!valid_rel_cgroup("/absolute"));
+        assert!(!valid_rel_cgroup("../escape"));
+        assert!(!valid_rel_cgroup("./dot"));
+        assert!(!valid_rel_cgroup("sp ace"));
+        // A trailing slash is normalised away by Path::components, so it
+        // names the same valid relative cgroup.
+        assert!(valid_rel_cgroup("trailing/"));
+    }
+
+    #[test]
+    fn io_parsers_rebuild_kernel_lines_and_drop_garbage() {
+        let latency =
+            parse_io_latency("254:1 target=8000\n254:2 target=0\ngarbage target=5\n254:3");
+        assert_eq!(latency.get("254:1"), Some(&Some(8000)));
+        assert_eq!(latency.get("254:2"), Some(&None), "0 clears the target");
+        assert_eq!(latency.get("garbage"), None, "invalid device dropped");
+        assert_eq!(latency.get("254:3"), None, "no target token");
+
+        let text = "8:16 rbps=1000 wbps=max riops=50 wiops=max\n1:2 riops=9\nnoise";
+        let max = parse_io_max(text);
+        assert_eq!(
+            max.get("8:16"),
+            Some(&IoLimits {
+                rbps: Some(1000),
+                wbps: None,
+                riops: Some(50),
+                wiops: None
+            })
+        );
+        assert_eq!(
+            max.get("1:2"),
+            Some(&IoLimits {
+                rbps: None,
+                wbps: None,
+                riops: Some(9),
+                wiops: None
+            })
+        );
+        assert_eq!(max.get("noise"), None);
+        assert_eq!(max.get("8"), None);
+        // The writer reproduces the kernel "max" spelling for None fields.
+        assert_eq!(
+            io_max_line(
+                "8:16",
+                IoLimits {
+                    rbps: Some(1000),
+                    wbps: None,
+                    riops: Some(50),
+                    wiops: None
+                }
+            ),
+            "8:16 rbps=1000 wbps=max riops=50 wiops=max\n"
+        );
+        // Device names must be numeric major:minor pairs.
+        assert!(valid_io_device("254:1"));
+        assert!(valid_io_device("8:16"));
+        assert!(!valid_io_device("8:"));
+        assert!(!valid_io_device(":1"));
+        assert!(!valid_io_device("a:1"));
+        assert!(!valid_io_device("8:1x"));
+        assert!(!valid_io_device("8"));
+    }
+
+    #[test]
+    fn value_comparison_accounts_for_kernel_quantization_and_caps() {
+        // io.weight compares only the numeric tail after "default".
+        assert!(!values_equal("io.weight", "default 100", "default 200"));
+        assert!(values_equal("io.weight", "default 100", "100"));
+        // cpu.uclamp is quantized into ~1024 buckets by the kernel.
+        assert!(values_equal("cpu.uclamp.min", "50.00", "50.05"));
+        assert!(!values_equal("cpu.uclamp.min", "50.00", "50.20"));
+        // memory.high/low are rounded down to page boundaries.
+        assert!(values_equal("memory.high", "4096", "7000"));
+        assert!(!values_equal("memory.high", "4096", "20000"));
+        // Everything else is an exact string match.
+        assert!(values_equal("cpu.idle", "0", "0"));
+        assert!(!values_equal("cpu.idle", "0", "1"));
+        assert!(option_values_equal("cpu.idle", None, None));
+        assert!(!option_values_equal("cpu.idle", Some("0"), None));
+        assert_eq!(field_index("cpu.weight"), Some(0));
+        assert_eq!(field_index("cgroup.freeze"), Some(7));
+        assert_eq!(field_index("memory.swap.high"), None);
+        // Protective fields take the max, restrictive the min, "max" is
+        // infinity for the numeric comparisons.
+        assert!(overlay_wins(7, "1", "0"));
+        assert!(!overlay_wins(7, "0", "1"));
+        assert!(overlay_wins(6, "4096", "8192"));
+        assert!(!overlay_wins(6, "8192", "4096"));
+        assert_eq!(saved_or(&None, "fallback"), "fallback");
+        assert_eq!(saved_or(&Some("v".to_string()), "fallback"), "v");
+        // Unsupported/absent controller errors are the only ones treated
+        // as "no dose possible"; permissions keep the overlay installed.
+        assert!(io_unsupported_error(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(io_unsupported_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(io_unsupported_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        assert!(!io_unsupported_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
     fn cgroup_dir_validation() {
         let manager = CgroupManager::with_root_and_ram(PathBuf::from("/sys/fs/cgroup"), 0);
         assert!(manager
