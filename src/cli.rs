@@ -398,26 +398,45 @@ pub fn cmd_net(cfg: &Config, action: &str, json: bool) -> i32 {
             let loaded_p95 = pct(&loaded, 95.0);
             let loaded_p99 = pct(&loaded, 99.0);
             if json {
+                // Unavailable runs must not look like a measured 0.0 ms delta:
+                // percentiles become null so a consumer cannot mistake "we
+                // failed to probe" for "the network is perfect".
+                let available = !idle.is_empty() && !loaded.is_empty();
+                let num = |value: f64| {
+                    if available {
+                        format!("{value:.3}")
+                    } else {
+                        "null".to_string()
+                    }
+                };
                 println!(
-                    "{{\"schema_version\":1,\"available\":{},\"target\":\"{}\",\"mechanism\":\"tcp_connect_abba_contention\",\"proves_bufferbloat\":false,\"idle_samples\":{},\"loaded_samples\":{},\"failures\":{},\"idle_p50_ms\":{:.3},\"idle_p95_ms\":{:.3},\"idle_p99_ms\":{:.3},\"loaded_p50_ms\":{:.3},\"loaded_p95_ms\":{:.3},\"loaded_p99_ms\":{:.3},\"loaded_p95_delta_ms\":{:.3}}}",
-                    !idle.is_empty() && !loaded.is_empty(),
+                    "{{\"schema_version\":1,\"available\":{},\"target\":\"{}\",\"mechanism\":\"tcp_connect_abba_contention\",\"proves_bufferbloat\":false,\"idle_samples\":{},\"loaded_samples\":{},\"failures\":{},\"idle_p50_ms\":{},\"idle_p95_ms\":{},\"idle_p99_ms\":{},\"loaded_p50_ms\":{},\"loaded_p95_ms\":{},\"loaded_p99_ms\":{},\"loaded_p95_delta_ms\":{}}}",
+                    available,
                     esc(&cfg.net_probe_target),
                     idle.len(),
                     loaded.len(),
                     failures,
-                    idle_p50,
-                    idle_p95,
-                    idle_p99,
-                    loaded_p50,
-                    loaded_p95,
-                    loaded_p99,
-                    loaded_p95 - idle_p95
+                    num(idle_p50),
+                    num(idle_p95),
+                    num(idle_p99),
+                    num(loaded_p50),
+                    num(loaded_p95),
+                    num(loaded_p99),
+                    num(loaded_p95 - idle_p95)
                 );
             } else {
                 println!(
                     "syszen net bench: TCP connect ABBA to {}",
                     cfg.net_probe_target
                 );
+                if idle.is_empty() || loaded.is_empty() {
+                    println!(
+                        "unavailable: probe returned no samples (idle={} loaded={} failures={failures}); the target is not reachable or the port is filtered",
+                        idle.len(),
+                        loaded.len()
+                    );
+                    return 1;
+                }
                 println!(
                     "idle   p50={idle_p50:.2}ms p95={idle_p95:.2}ms p99={idle_p99:.2}ms samples={}",
                     idle.len()
