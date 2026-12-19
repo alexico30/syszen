@@ -1944,6 +1944,119 @@ mod tests {
     }
 
     #[test]
+    fn parse_mm_stat_reads_the_two_counters_only() {
+        // Fields: orig_data_size compr_data_size mem_used_total mem_used_max ...
+        assert_eq!(
+            parse_mm_stat("1024 512 384 400 0 0 0 0 0\n"),
+            Some((512, 384))
+        );
+        assert_eq!(parse_mm_stat("1024 512"), None);
+        assert_eq!(parse_mm_stat("1024 notanumber 384"), None);
+        assert_eq!(parse_mm_stat(""), None);
+        assert_eq!(parse_mm_stat("   "), None);
+    }
+
+    #[test]
+    fn recomp_algorithms_must_have_a_selected_name() {
+        assert!(has_active_recomp_algorithm("[lz4] lzo-rle zstd"));
+        assert!(has_active_recomp_algorithm("lzo lz4 [zstd]"));
+        assert!(!has_active_recomp_algorithm("lz4 lzo-rle"));
+        assert!(!has_active_recomp_algorithm("lz4 [] zstd"));
+        assert!(!has_active_recomp_algorithm("[unterminated"));
+        assert!(!has_active_recomp_algorithm(""));
+    }
+
+    #[test]
+    fn token_boot_id_and_bdf_validators_are_strict() {
+        assert!(valid_token("abc_123.4+5-6"));
+        assert!(!valid_token(""));
+        assert!(!valid_token("has space"));
+        assert!(!valid_token(&"x".repeat(33)));
+        assert!(!valid_token("semi;colon"));
+
+        assert!(valid_boot_id("12345678-1234-1234-1234-1234567890ab"));
+        assert!(!valid_boot_id("123456781234123412341234567890ab"));
+        assert!(!valid_boot_id("12345678-1234-1234-1234-1234567890a"));
+        assert!(!valid_boot_id("zzzzzzzz-1234-1234-1234-1234567890ab"));
+        assert!(!valid_boot_id(""));
+
+        assert!(valid_bdf("0000:03:00.0"));
+        assert!(!valid_bdf("0000-03-00.0"));
+        assert!(!valid_bdf("0000:03:00"));
+        assert!(!valid_bdf("0000:03:00.zz"));
+    }
+
+    #[test]
+    fn journal_paths_must_stay_under_the_prefix() {
+        let prefix = Path::new("/sys/devices");
+        assert!(valid_journal_path(
+            Path::new("/sys/devices/system/cpu/cpu0/x"),
+            prefix
+        ));
+        assert!(!valid_journal_path(
+            Path::new("/sys/class/net/eth0/x"),
+            prefix
+        ));
+        assert!(!valid_journal_path(
+            Path::new("/sys/devices/../etc/passwd"),
+            prefix
+        ));
+        assert!(!valid_journal_path(
+            Path::new("sys/devices/relative"),
+            prefix
+        ));
+        assert!(!valid_journal_path(Path::new("/sys/devices/a b"), prefix));
+    }
+
+    #[test]
+    fn written_lists_roundtrip_and_reject_duplicates() {
+        assert_eq!(parse_written_list("-", |_| true), Some(Vec::new()));
+        assert_eq!(
+            parse_written_list("a,b,c", |_| true),
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+        // Duplicates are rejected instead of silently collapsing.
+        assert_eq!(parse_written_list("a,a", |_| true), None);
+        // A rejected value rejects the whole line.
+        assert_eq!(parse_written_list("a,bad", |v| v != "bad"), None);
+        // Empty component is not a token.
+        assert_eq!(parse_written_list("a,,b", |_| true), None);
+        // Overflow past MAX_WRITTEN_VALUES is rejected.
+        let too_many = (0..=MAX_WRITTEN_VALUES)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_written_list(&too_many, |_| true), None);
+
+        assert_eq!(format_written_list(&[]), "-");
+        assert_eq!(
+            format_written_list(&["x".to_string(), "y".to_string()]),
+            "x,y"
+        );
+
+        let mut values = Vec::new();
+        add_written(&mut values, "x");
+        add_written(&mut values, "x");
+        assert_eq!(values, vec!["x".to_string()]);
+        for i in 0..MAX_WRITTEN_VALUES {
+            add_written(&mut values, &format!("n{i}"));
+        }
+        // The oldest entries are dropped, never the newest: "x" is evicted
+        // once the list would exceed the bound.
+        assert_eq!(values.len(), MAX_WRITTEN_VALUES);
+        assert!(!values.iter().any(|v| v == "x"));
+        assert_eq!(values[0], "n0");
+        assert_eq!(
+            values.last().unwrap(),
+            &format!("n{}", MAX_WRITTEN_VALUES - 1)
+        );
+        remove_written(&mut values, "n0");
+        assert!(!values.iter().any(|v| v == "n0"));
+        remove_written(&mut values, "absent");
+        assert_eq!(values.len(), MAX_WRITTEN_VALUES - 1);
+    }
+
+    #[test]
     fn parse_pp_active_index_finds_starred_profile() {
         let text = "0 BOOTUP_DEFAULT:\n1 3D_FULL_SCREEN*:\n4 VR:\n";
         assert_eq!(parse_pp_active_index(text), Some("1".to_owned()));
