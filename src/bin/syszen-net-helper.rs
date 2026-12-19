@@ -3790,6 +3790,117 @@ mod linux_impl {
         }
 
         #[test]
+        fn cake_args_shape_only_when_the_guard_asks_for_it() {
+            let mut desired = sample_desired();
+            let shaped = cake_args(&desired);
+            assert_eq!(
+                &shaped[..8],
+                &["qdisc", "replace", "dev", "enp9s0", "root", "handle", "5a5a:", "cake"]
+            );
+            // 95% of the 100 Mbit upload, never a bare "bandwidth" token.
+            assert!(shaped
+                .windows(2)
+                .any(|pair| pair == ["bandwidth", "95mbit"]));
+            assert_eq!(
+                &shaped[shaped.len() - 4..],
+                &["diffserv4", "flows", "wash", "ack-filter"]
+            );
+            // A one-megabit floor keeps the shaping argument legal on tiny links.
+            desired.up_mbps = 1;
+            assert!(cake_args(&desired)
+                .windows(2)
+                .any(|pair| pair == ["bandwidth", "1mbit"]));
+            // Without shaping the bandwidth argument must be absent entirely:
+            // the tc CLI rejects "bandwidth unlimited" and `replace` would
+            // otherwise inherit the previous rate.
+            desired.bufferbloat_guard = false;
+            desired.up_mbps = 0;
+            desired.down_mbps = 0;
+            let unshaped = cake_args(&desired);
+            assert!(!unshaped.iter().any(|arg| arg == "bandwidth"));
+            assert_eq!(
+                &unshaped[unshaped.len() - 4..],
+                &["diffserv4", "flows", "wash", "ack-filter"]
+            );
+        }
+
+        #[test]
+        fn nft_script_counts_levels_and_sorts_scopes() {
+            let mut desired = sample_desired();
+            desired.scopes = vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-b.scope".to_string(),
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-a.scope".to_string(),
+            ];
+            let script = nft_script(&desired);
+            assert!(script.starts_with("create table inet syszen_net {"));
+            assert!(script.trim_end().ends_with('}'));
+            assert!(script.contains("type filter hook output priority mangle; policy accept;"));
+            // Two scopes, one IPv4 and one IPv6 rule each. The level is the
+            // component count of the scope path (five segments here), which is
+            // what `socket cgroupv2 level` expects.
+            assert_eq!(script.matches("socket cgroupv2 level 5 ").count(), 4);
+            assert_eq!(script.matches("ip dscp set cs1").count(), 2);
+            assert_eq!(script.matches("ip6 dscp set cs1").count(), 2);
+            assert_eq!(script.matches(r#"comment "syszen-net-v1""#).count(), 4);
+            // app-a is emitted before app-b and only CS1 is ever used.
+            let a = script.find("app-a.scope").expect("app-a present");
+            let b = script.find("app-b.scope").expect("app-b present");
+            assert!(a < b, "scopes are sorted: {script}");
+            assert!(!script.contains("set ef"));
+            // No scopes means a valid but empty table.
+            desired.scopes.clear();
+            let empty = nft_script(&desired);
+            assert!(empty.contains("create table inet syszen_net {"));
+            assert!(!empty.contains("socket cgroupv2"));
+        }
+
+        #[test]
+        fn validate_live_rejects_bad_desired_before_touching_sysfs() {
+            // Structural rejections happen before any filesystem probe, so
+            // they are provable on a machine whose NIC we do not own.
+            let mut desired = sample_desired();
+            desired.ifindex = 0;
+            assert_eq!(
+                validate_live(&desired, 1000).unwrap_err(),
+                (EINVAL, "invalid_desired")
+            );
+
+            // Scopes without the priority mechanism are meaningless.
+            let mut scopes_only = sample_desired();
+            scopes_only.priority = false;
+            assert_eq!(
+                validate_live(&scopes_only, 1000).unwrap_err(),
+                (EINVAL, "invalid_desired")
+            );
+
+            // Shaping needs both rates.
+            let mut half_shaped = sample_desired();
+            half_shaped.down_mbps = 0;
+            assert_eq!(
+                validate_live(&half_shaped, 1000).unwrap_err(),
+                (EINVAL, "invalid_desired")
+            );
+
+            // A repeated scope is refused. `NetGuardDesired::validate` already
+            // rejects duplicates, so the earlier structural guard fires before
+            // the dedicated duplicate check ever runs; the outcome the caller
+            // sees is still a refusal, never a silent deduplication.
+            let mut duplicated = sample_desired();
+            let scope = duplicated.scopes[0].clone();
+            duplicated.scopes.push(scope);
+            assert_eq!(
+                validate_live(&duplicated, 1000).unwrap_err(),
+                (EINVAL, "invalid_desired")
+            );
+
+            // Another user's scope is never accepted.
+            assert_eq!(
+                validate_live(&sample_desired(), 1001).unwrap_err(),
+                (EPERM, "scope_not_owned")
+            );
+        }
+
+        #[test]
         fn scope_prefix_is_owner_bound() {
             let scope = "user.slice/user-1000.slice/user@1000.service/app.slice/app.scope";
             assert!(scope_allowed_for_uid(scope, 1000));
