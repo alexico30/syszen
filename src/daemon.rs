@@ -505,6 +505,70 @@ fn write_runtime_json(path: &PathBuf, body: &str) {
     }
 }
 
+/// PSI full totals grew past the 100 ms stall budget on either resource.
+fn psi_full_grew(cur: (u64, u64), prev: Option<(u64, u64)>) -> bool {
+    match prev {
+        Some((pm, pi)) => cur.0.saturating_sub(pm) > 100_000 || cur.1.saturating_sub(pi) > 100_000,
+        None => false,
+    }
+}
+
+fn incident_reason(mem_full_trigger: bool, mode_changed: bool, mode: Mode) -> &'static str {
+    if mem_full_trigger {
+        "memory_full_psi_trigger"
+    } else if mode_changed {
+        match mode {
+            Mode::Gaming => "mode_enter_gaming",
+            Mode::Build => "mode_enter_build",
+            Mode::Desktop => "mode_restore_desktop",
+        }
+    } else {
+        "psi_full_growth"
+    }
+}
+
+/// DRM engine busy percentage over the sampling window, or `None` when the
+/// foreground process changed or the window is too short to trust.
+fn drm_busy_pct(
+    prev: Option<(i32, u64, u64, u64)>,
+    fg_pid: i32,
+    engine_ns: u64,
+    engines: u64,
+    now_ms: u64,
+) -> Option<f64> {
+    let (ppid, pns, _peng, pms) = prev?;
+    let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
+    if ppid != fg_pid || dt_ns < 100_000_000 {
+        return None;
+    }
+    let busy =
+        engine_ns.saturating_sub(pns) as f64 / (dt_ns as f64 * engines.max(1) as f64) * 100.0;
+    Some(busy.clamp(0.0, 100.0))
+}
+
+/// Major-fault rate per second; a window shorter than 200 ms reports zero
+/// instead of an unstable spike, and a counter reset saturates at zero.
+fn majflt_rate(prev: Option<(u64, u64)>, current: u64, now_ms: u64) -> f64 {
+    let Some((pm, pms)) = prev else {
+        return 0.0;
+    };
+    let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
+    if dt >= 0.2 {
+        current.saturating_sub(pm) as f64 / dt
+    } else {
+        0.0
+    }
+}
+
+fn doctor_due(
+    now_ms: u64,
+    last_doctor_ms: u64,
+    defer_maintenance: bool,
+    force_doctor: bool,
+) -> bool {
+    !defer_maintenance && (force_doctor || now_ms.saturating_sub(last_doctor_ms) >= 30 * 60 * 1000)
+}
+
 const INCIDENT_MIN_INTERVAL_MS: u64 = 60_000;
 
 fn incident_due(mode_changed: bool, now_ms: u64, last_incident_ms: u64) -> bool {
@@ -547,24 +611,11 @@ fn tick_once(
     *prev_mode = Some(mode);
 
     let cur = (m.psi_mem.full_total_us, m.psi_io.full_total_us);
-    let grew = match *prev_full {
-        Some((pm, pi)) => cur.0.saturating_sub(pm) > 100_000 || cur.1.saturating_sub(pi) > 100_000,
-        None => false,
-    };
+    let grew = psi_full_grew(cur, *prev_full);
     let write_incident_now = (grew || mem_full_trigger || mode_changed)
         && incident_due(mode_changed, now_ms, *last_incident_ms);
     if write_incident_now {
-        let reason = if mem_full_trigger {
-            "memory_full_psi_trigger"
-        } else if mode_changed {
-            match mode {
-                Mode::Gaming => "mode_enter_gaming",
-                Mode::Build => "mode_enter_build",
-                Mode::Desktop => "mode_restore_desktop",
-            }
-        } else {
-            "psi_full_growth"
-        };
+        let reason = incident_reason(mem_full_trigger, mode_changed, mode);
         write_incident(&m, &mut procs, mode, reason);
         *last_incident_ms = now_ms;
     }
@@ -642,19 +693,7 @@ fn tick_once(
             let fg_pid = procs.iter().max_by_key(|p| p.rss_kb).map_or(0, |p| p.pid);
             let drm_busy_pct = read_drm_fdinfo_engine_ns(fg_pid)
                 .and_then(|(ns, eng)| {
-                    let res = if let Some((ppid, pns, _peng, pms)) = telemetry.prev_drm {
-                        let dt_ns = now_ms.saturating_sub(pms).saturating_mul(1_000_000);
-                        if ppid == fg_pid && dt_ns >= 100_000_000 {
-                            let busy = ns.saturating_sub(pns) as f64
-                                / (dt_ns as f64 * eng.max(1) as f64)
-                                * 100.0;
-                            Some(busy.clamp(0.0, 100.0))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let res = drm_busy_pct(telemetry.prev_drm, fg_pid, ns, eng, now_ms);
                     telemetry.prev_drm = Some((fg_pid, ns, eng, now_ms));
                     res
                 })
@@ -666,14 +705,7 @@ fn tick_once(
                         .reduce(f64::max)
                 });
 
-            let majflt_s = telemetry.prev_majflt.map_or(0.0, |(pm, pms)| {
-                let dt = now_ms.saturating_sub(pms) as f64 / 1000.0;
-                if dt >= 0.2 {
-                    m.vmstat.pgmajfault.saturating_sub(pm) as f64 / dt
-                } else {
-                    0.0
-                }
-            });
+            let majflt_s = majflt_rate(telemetry.prev_majflt, m.vmstat.pgmajfault, now_ms);
             telemetry.prev_majflt = Some((m.vmstat.pgmajfault, now_ms));
 
             let ft = telemetry.mangohud.poll(now_ms, None);
@@ -722,9 +754,7 @@ fn tick_once(
     }
 
     let defer_maintenance = telemetry.overhead.level >= 2 && !force_doctor;
-    if !defer_maintenance
-        && (force_doctor || now_ms.saturating_sub(*last_doctor_ms) >= 30 * 60 * 1000)
-    {
+    if doctor_due(now_ms, *last_doctor_ms, defer_maintenance, force_doctor) {
         *last_doctor_ms = now_ms;
         let issues = doctor_issues(&m);
         for (_, msg) in &issues {
@@ -1201,6 +1231,87 @@ mod tests {
             "appends accumulate without rewriting history"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incident_reason_prefers_memory_then_mode_then_psi() {
+        assert_eq!(
+            incident_reason(true, true, Mode::Gaming),
+            "memory_full_psi_trigger"
+        );
+        assert_eq!(
+            incident_reason(false, true, Mode::Gaming),
+            "mode_enter_gaming"
+        );
+        assert_eq!(
+            incident_reason(false, true, Mode::Build),
+            "mode_enter_build"
+        );
+        assert_eq!(
+            incident_reason(false, true, Mode::Desktop),
+            "mode_restore_desktop"
+        );
+        assert_eq!(
+            incident_reason(false, false, Mode::Gaming),
+            "psi_full_growth"
+        );
+    }
+
+    #[test]
+    fn psi_full_growth_needs_a_baseline_and_a_real_stall() {
+        assert!(!psi_full_grew((1_000, 1_000), None));
+        assert!(!psi_full_grew((1_100_000, 500), Some((1_000_000, 500))));
+        assert!(psi_full_grew((1_100_001, 500), Some((1_000_000, 500))));
+        assert!(psi_full_grew((500, 1_100_001), Some((500, 1_000_000))));
+        // A clock jump backwards saturates to a zero delta.
+        assert!(!psi_full_grew((500, 500), Some((2_000_000, 2_000_000))));
+    }
+
+    #[test]
+    fn drm_busy_needs_the_same_pid_and_a_long_enough_window() {
+        // No baseline yet.
+        assert_eq!(drm_busy_pct(None, 7, 50_000_000, 1, 1_000), None);
+        // Foreground changed between samples.
+        let prev = Some((7i32, 0u64, 1u64, 0u64));
+        assert_eq!(drm_busy_pct(prev, 9, 50_000_000, 1, 1_000), None);
+        // Window shorter than 100 ms.
+        assert_eq!(drm_busy_pct(prev, 7, 50_000_000, 1, 50), None);
+        // Half-busy single engine over exactly one second.
+        let busy = drm_busy_pct(prev, 7, 500_000_000, 1, 1_000).unwrap();
+        assert!((busy - 50.0).abs() < 1e-9, "{busy}");
+        // Two engines, one fully busy: same 50%.
+        let busy = drm_busy_pct(prev, 7, 1_000_000_000, 2, 1_000).unwrap();
+        assert!((busy - 50.0).abs() < 1e-9, "{busy}");
+        // Overflowing engine time clamps at 100%.
+        assert_eq!(drm_busy_pct(prev, 7, 9_000_000_000, 1, 1_000), Some(100.0));
+    }
+
+    #[test]
+    fn majflt_rate_reports_zero_for_short_windows_and_resets() {
+        assert_eq!(majflt_rate(None, 100, 1_000), 0.0);
+        // 150 ms window is below the 200 ms floor.
+        assert_eq!(majflt_rate(Some((0, 850)), 40, 1_000), 0.0);
+        // 40 faults over half a second = 80 per second.
+        let rate = majflt_rate(Some((0, 500)), 40, 1_000);
+        assert!((rate - 80.0).abs() < 1e-9, "{rate}");
+        // Counter went down (reboot/restart) saturates at zero.
+        let rate = majflt_rate(Some((100, 500)), 10, 1_000);
+        assert_eq!(rate, 0.0);
+    }
+
+    #[test]
+    fn doctor_gate_defers_under_overhead_but_yields_to_force() {
+        // 30 minutes elapsed and nothing deferred.
+        assert!(doctor_due(1_900_000, 0, false, false));
+        // Doctor ran recently.
+        assert!(!doctor_due(1_000, 1_000_000, false, false));
+        // Overhead level >= 2 defers maintenance even when the window elapsed.
+        assert!(!doctor_due(1_900_000, 0, true, false));
+        // Deferral outranks an explicit request: the daemon must not trade
+        // its own overhead for diagnostics while it is already saturated.
+        assert!(!doctor_due(1_900_000, 0, true, true));
+        // A forced doctor run outside deferral fires immediately.
+        assert!(doctor_due(1_000, 1_000_000, false, true));
     }
 
     #[test]
