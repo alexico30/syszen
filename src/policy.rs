@@ -7762,4 +7762,269 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn janitor_due_and_continuation_respect_schedule_and_progress() {
+        // A live pending deadline wins over the six-hour cadence.
+        assert!(janitor_run_due(Some(5_000), Some(0), 5_000));
+        assert!(!janitor_run_due(Some(5_000), Some(0), 4_999));
+        // Without a pending deadline the cadence applies.
+        assert!(!janitor_run_due(None, None, 1_000_000));
+        assert!(!janitor_run_due(None, Some(1_000), 1_000 + CLEAN_MS - 1));
+        assert!(janitor_run_due(None, Some(1_000), 1_000 + CLEAN_MS));
+        // Only a pass that both truncated and did real work continues soon.
+        let progressed = CleanStats {
+            truncated: true,
+            files_removed: 3,
+            dirs_removed: 0,
+            ..Default::default()
+        };
+        assert_eq!(janitor_continuation_at(progressed, 10_000), Some(70_000));
+        let no_progress = CleanStats {
+            truncated: true,
+            ..Default::default()
+        };
+        assert_eq!(janitor_continuation_at(no_progress, 10_000), None);
+        let complete = CleanStats {
+            files_removed: 9,
+            ..Default::default()
+        };
+        assert_eq!(janitor_continuation_at(complete, 10_000), None);
+    }
+
+    #[test]
+    fn disk_io_totals_sum_every_nvme_and_saturate() {
+        let mut metrics = SystemMetrics::default();
+        assert_eq!(disk_io_totals(&metrics), (0, 0));
+        metrics.nvmes = vec![
+            crate::metrics::NvmeInfo {
+                name: "nvme0n1".to_string(),
+                io_ticks_ms: 40,
+                read_bytes: 1_000,
+                write_bytes: 2_000,
+                ..Default::default()
+            },
+            crate::metrics::NvmeInfo {
+                name: "nvme1n1".to_string(),
+                io_ticks_ms: 2,
+                read_bytes: 7,
+                write_bytes: 3,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(disk_io_totals(&metrics), (3_010, 42));
+        // Saturation, not overflow, on absurd hardware counters.
+        metrics.nvmes[0].read_bytes = u64::MAX;
+        assert_eq!(disk_io_totals(&metrics).0, u64::MAX);
+    }
+
+    #[test]
+    fn anon_attribution_prefers_smaps_over_total_pss() {
+        // smaps_rollup reports Pss_Anon: it is already resident-anon only,
+        // so SwapPss must never be subtracted again.
+        let with_smaps = ProcEntry {
+            pss_kb: 500,
+            pss_anon_kb: 300,
+            pss_file_kb: 150,
+            pss_shmem_kb: 50,
+            swap_pss_kb: 999,
+            ..Default::default()
+        };
+        assert_eq!(attributed_anon_kb(&with_smaps), 300);
+        // Without smaps data fall back to resident Pss, not Pss minus swap.
+        let without_smaps = ProcEntry {
+            pss_kb: 500,
+            swap_pss_kb: 400,
+            ..Default::default()
+        };
+        assert_eq!(attributed_anon_kb(&without_smaps), 500);
+    }
+
+    #[test]
+    fn madv_dose_is_bounded_by_budget_and_anon_residency() {
+        // Requested below both caps is honoured.
+        assert_eq!(madv_bytes(1_024, 500, 10_000, 1), 500);
+        // The budget caps a larger request.
+        assert_eq!(madv_bytes(1_024, 50_000, 4_096, 1), 4_096);
+        // Anon residency (in KiB) caps an over-large request in bytes.
+        assert_eq!(madv_bytes(2, 50_000, 1 << 20, 1), 2_048);
+        // A dose below the minimum becomes zero instead of a token shave.
+        assert_eq!(madv_bytes(1_024, 100, 10_000, 4_096), 0);
+        assert_eq!(madv_bytes(0, 4_096, 4_096, 1), 0);
+    }
+
+    #[test]
+    fn helper_backoff_blocks_until_deadline_but_never_blocks_restore() {
+        let mut apply = HelperRequest::new(HelperCmd::MadvCold);
+        apply.max_bytes = 4_096;
+        assert!(helper_backoff_blocks(&apply, 1_000, 5_000));
+        assert!(!helper_backoff_blocks(&apply, 5_000, 5_000));
+        // A hardware restore (boost off) must always get through: it is the
+        // path that undoes damage, so backoff can never starve it.
+        let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        assert!(restore.is_hw_restore());
+        assert!(!helper_backoff_blocks(&restore, 1_000, 5_000));
+        // The boost-on variant is a fresh mutation, so backoff does apply.
+        let mut boost = HelperRequest::new(HelperCmd::SetGamingHw);
+        boost.flags = HW_FLAG_ACTIVE;
+        boost.arg0 = 1;
+        boost.dma_latency_us = 500;
+        boost.watermark_scale = 100;
+        assert!(!boost.is_hw_restore());
+        assert!(helper_backoff_blocks(&boost, 1_000, 5_000));
+    }
+
+    #[test]
+    fn pss_refresh_policy_trades_freshness_for_cost_when_calm() {
+        assert_eq!(
+            pss_refresh_policy(true),
+            (PSS_TTL_CALM_MS, PSS_REFRESH_CALM)
+        );
+        assert_eq!(
+            pss_refresh_policy(false),
+            (PSS_TTL_ACTIVE_MS, PSS_REFRESH_ACTIVE)
+        );
+        // The calm cycle must be cheaper: longer TTL and a larger batch.
+        // Evaluated at compile time so it stays a hard invariant.
+        const { assert!(PSS_TTL_CALM_MS > PSS_TTL_ACTIVE_MS) };
+        const { assert!(PSS_REFRESH_CALM > PSS_REFRESH_ACTIVE) };
+    }
+
+    #[test]
+    fn pss_identity_keeps_cache_on_empty_read_and_drops_it_on_exec() {
+        // A failed readlink proves nothing, so the cached identity stands.
+        assert!(cached_pss_matches_exe("/usr/bin/old", ""));
+        assert!(cached_pss_matches_exe("/usr/bin/same", "/usr/bin/same"));
+        // A different successful exec means the PID was reused.
+        assert!(!cached_pss_matches_exe("/usr/bin/old", "/usr/bin/new"));
+    }
+
+    #[test]
+    fn pss_refresh_selection_takes_the_oldest_then_the_largest() {
+        // (index, attempted_at_ms, pss_kb)
+        let stale = vec![(7, 100, 900), (3, 50, 10), (9, 50, 500), (1, 400, 1_000)];
+        // Oldest first; ties broken by larger PSS.
+        assert_eq!(select_pss_refreshes(stale.clone(), 2), vec![9, 3]);
+        assert_eq!(select_pss_refreshes(stale.clone(), 4), vec![9, 3, 7, 1]);
+        assert!(select_pss_refreshes(stale, 0).is_empty());
+    }
+
+    #[test]
+    fn candidate_score_favours_idle_anonymous_residency() {
+        let anon = Candidate {
+            pid: 1,
+            starttime: 0,
+            comm: "anon",
+            cgroup: "a",
+            role: Role::Background,
+            resident_pss_kb: 100,
+            anon_pss_kb: 100,
+            file_pss_kb: 0,
+            idle_ms: 1_000,
+        };
+        // Candidate borrows its strings, so rebuild rather than clone.
+        let file_backed = Candidate {
+            pid: 1,
+            starttime: 0,
+            comm: "anon",
+            cgroup: "a",
+            role: Role::Background,
+            resident_pss_kb: 100,
+            anon_pss_kb: 0,
+            file_pss_kb: 100,
+            idle_ms: 1_000,
+        };
+        // Anonymous pages are the real MADV_COLD/PAGEOUT target, so the
+        // same residency weighs four times more than purely file PSS.
+        assert!(anon.score() > file_backed.score());
+        assert_eq!(anon.score(), 1_000 * 100);
+        assert_eq!(file_backed.score(), 1_000 * 25);
+        let idle = Candidate {
+            pid: 1,
+            starttime: 0,
+            comm: "anon",
+            cgroup: "a",
+            role: Role::Background,
+            resident_pss_kb: 100,
+            anon_pss_kb: 100,
+            file_pss_kb: 0,
+            idle_ms: 4_000,
+        };
+        assert!(idle.score() > anon.score());
+    }
+
+    #[test]
+    fn ready_room_budget_never_warms_cache_under_scarcity() {
+        // Below the pageout floor: paging the cache back in would fight reclaim.
+        assert_eq!(ready_room_budget_bytes(1_000, 2_048, 8_192), 0);
+        // Between the floors: a small, bounded top-up only.
+        assert_eq!(ready_room_budget_bytes(4_096, 2_048, 8_192), 16 * MIB);
+        // Comfortable headroom: the full budget.
+        assert_eq!(ready_room_budget_bytes(16_384, 2_048, 8_192), 64 * MIB);
+    }
+
+    #[test]
+    fn due_and_topology_eligibility_follow_their_contracts() {
+        assert!(due(None, 0, 1_000));
+        assert!(!due(Some(0), 999, 1_000));
+        assert!(due(Some(0), 1_000, 1_000));
+        // Saturation: a clock that went backwards reads as "not due" and
+        // must never panic or spin.
+        assert!(!due(Some(5_000), 10, 1_000));
+        // Only Indexers and unanimously deferrable Background scopes may be
+        // squeezed by topology steering; games, protected and plain
+        // background scopes must never be.
+        assert!(PolicyEngine::topology_steer_eligible(Role::Indexer, false));
+        assert!(PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            true
+        ));
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Background,
+            false
+        ));
+        assert!(!PolicyEngine::topology_steer_eligible(Role::Game, true));
+        assert!(!PolicyEngine::topology_steer_eligible(
+            Role::Protected,
+            true
+        ));
+    }
+
+    #[test]
+    fn topology_target_count_shrinks_with_aggressiveness_and_guards_small_machines() {
+        use crate::config::Aggressiveness;
+        // Tiny partitions are never steered: they have no slack.
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(2, Aggressiveness::Aggressive),
+            0
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(3, Aggressiveness::Balanced),
+            0
+        );
+        // Balanced keeps half, aggressive three eighths, extreme a quarter.
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Balanced),
+            8
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Aggressive),
+            6
+        );
+        assert_eq!(
+            PolicyEngine::topology_bg_target_count(16, Aggressiveness::Extreme),
+            4
+        );
+        // Never zero once the machine is big enough, and never above the total.
+        for cpus in 4..=64usize {
+            for level in [
+                Aggressiveness::Balanced,
+                Aggressiveness::Aggressive,
+                Aggressiveness::Extreme,
+            ] {
+                let count = PolicyEngine::topology_bg_target_count(cpus, level);
+                assert!(count >= 1, "{cpus} cpus at {level:?} gave 0");
+                assert!(count <= cpus, "{cpus} cpus at {level:?} exceeded the total");
+            }
+        }
+    }
 }
