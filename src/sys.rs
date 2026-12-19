@@ -1471,6 +1471,118 @@ pub fn notify_desktop(urgency: &str, title: &str, body: &str) {
 mod tests {
     use super::*;
 
+    use std::fs;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn disk_free_bytes_reports_capacity_and_free_space() {
+        let (total, free) = disk_free_bytes("/tmp").expect("statvfs on /tmp works");
+        assert!(total > 0 && free > 0 && free <= total, "{total} {free}");
+        assert!(
+            disk_free_bytes("/no/such/path").is_err(),
+            "a missing path must fail rather than invent capacity"
+        );
+        assert!(
+            disk_free_bytes("").is_err(),
+            "an empty path must fail rather than resolve to the cwd"
+        );
+    }
+
+    #[test]
+    fn fadvise_willneed_only_touches_regular_files_within_the_cap() {
+        let dir = std::env::temp_dir().join(format!("syszen-fadvise-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![0u8; 4096]).unwrap();
+        assert_eq!(fadvise_willneed_path(&file, 0), 0, "zero cap is a no-op");
+        assert_eq!(
+            fadvise_willneed_path(&file, 1024),
+            1024,
+            "returns the clamped length actually advised"
+        );
+        assert_eq!(fadvise_willneed_path(&file, 1 << 20), 4096);
+        assert_eq!(fadvise_willneed_path(&dir.join("missing"), 100), 0);
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(fadvise_willneed_path(&link, 100), 0, "symlinks are refused");
+        assert_eq!(
+            fadvise_willneed_path(&dir, 100),
+            0,
+            "directories are refused"
+        );
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            fadvise_willneed_path(&empty, 100),
+            0,
+            "empty files are refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_time_sources_move_forward_and_agree() {
+        let before = now_monotonic_ms();
+        assert!(now_monotonic_ns() >= before.saturating_mul(1_000_000) - 1_000_000);
+        let now = now_unix_secs();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            now_monotonic_ms() >= before,
+            "monotonic clock does not go backwards"
+        );
+        assert!(now > 1_700_000_000, "wall clock looks sane: {now}");
+        assert!(clock_ticks_per_second() >= 50);
+        assert!(page_size_bytes() >= 4096);
+        assert_eq!(current_pid(), std::process::id() as i32);
+        let uid = current_uid();
+        let euid = current_euid();
+        assert!(
+            uid == euid || euid == 0,
+            "setuid binaries aside, uid and euid agree in tests"
+        );
+    }
+
+    #[test]
+    fn openat2_beneath_and_unlinkat_stay_inside_the_directory() {
+        let dir = std::env::temp_dir().join(format!("syszen-openat2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("inside.txt");
+        fs::write(&file, b"hi").unwrap();
+        let dirfd = open_raw_fd(dir.to_str().unwrap(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+            .expect("directory opens");
+        let opened = openat2_beneath(dirfd.as_raw_fd(), "inside.txt", O_RDONLY | O_CLOEXEC)
+            .expect("plain name resolves beneath the dir");
+        let mut buf = Vec::new();
+        let mut f = std::fs::File::from(opened);
+        f.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hi");
+        assert!(
+            openat2_beneath(dirfd.as_raw_fd(), "../escape.txt", O_RDONLY | O_CLOEXEC).is_err(),
+            "parent traversal is rejected by RESOLVE_BENEATH"
+        );
+        assert!(
+            openat2_beneath(dirfd.as_raw_fd(), "/etc/passwd", O_RDONLY | O_CLOEXEC).is_err(),
+            "absolute names are rejected by RESOLVE_BENEATH"
+        );
+        let st = fstatat_nofollow(dirfd.as_raw_fd(), "inside.txt").expect("fstatat works");
+        assert!(st.is_reg());
+        assert_eq!(st.size(), 2);
+        unlinkat_name(dirfd.as_raw_fd(), "inside.txt", 0).expect("unlinkat works");
+        assert!(!file.exists());
+        assert!(unlinkat_name(dirfd.as_raw_fd(), "inside.txt", 0).is_err());
+        drop(dirfd);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pidfd_open_rejects_dead_pids_and_accepts_self() {
+        assert!(pidfd_open(std::process::id() as i32).is_ok());
+        assert!(pidfd_open(-1).is_err() || pidfd_open(4_000_000).is_err());
+    }
+
     fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
         extern "C" {
             fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;

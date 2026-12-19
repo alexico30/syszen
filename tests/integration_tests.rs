@@ -542,3 +542,58 @@ fn cli_status_renders_a_report_and_json_is_stable() {
     assert!(stdout.contains('}'), "json is closed");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_doctor_and_report_keep_their_documented_shape() {
+    let dir = temp_dir("cli-doctor");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["doctor", "--json"]);
+    assert_eq!(rc, 0, "doctor --json succeeds: {stderr}");
+    for needle in [
+        r#""schema_version":3"#,
+        r#""ok":"#,
+        r#""checks":["#,
+        r#""name":"#,
+        r#""status":"#,
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "doctor json has {needle}: {stdout}"
+        );
+    }
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["doctor"]);
+    assert_eq!(rc, 0, "doctor text succeeds: {stderr}");
+    assert!(
+        stdout.contains("[OK]") || stdout.contains("[WARN]") || stdout.contains("[FAIL]"),
+        "doctor text tags each check: {stdout}"
+    );
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["report"]);
+    assert_eq!(rc, 0, "report succeeds: {stderr}");
+    assert!(
+        stdout.contains("## syszen Diagnostic Report"),
+        "report has its header: {stdout}"
+    );
+    assert!(stdout.contains("syszen"), "report names the product");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_net_commands_stay_honest_when_the_helper_is_absent() {
+    let dir = temp_dir("cli-net");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["net", "status"]);
+    assert_eq!(rc, 0, "net status is passive and always succeeds: {stderr}");
+    assert!(
+        stdout.contains("Net:") || stdout.contains("Network Guard"),
+        "net status explains the link or the guard: {stdout}"
+    );
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["net", "status", "--json"]);
+    assert_eq!(rc, 0, "net status json succeeds: {stderr}");
+    assert!(
+        stdout.trim_start().starts_with('{'),
+        "json object: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#""guard""#),
+        "guard block is present: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
