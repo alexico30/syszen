@@ -6038,6 +6038,61 @@ mod tests {
     }
 
     #[test]
+    fn retry_table_backs_off_and_is_shared_by_all_retry_loops() {
+        assert_eq!(retry_delay_ms(0), 5_000);
+        assert_eq!(retry_delay_ms(1), 5_000);
+        assert_eq!(retry_delay_ms(2), 10_000);
+        assert_eq!(retry_delay_ms(3), 20_000);
+        assert_eq!(retry_delay_ms(4), 40_000);
+        // Everything beyond the table saturates at one minute instead of
+        // growing forever or panicking on large inputs.
+        assert_eq!(retry_delay_ms(5), 60_000);
+        assert_eq!(retry_delay_ms(255), 60_000);
+    }
+
+    #[test]
+    fn net_guard_retry_backoff_doubles_with_a_hard_ceiling() {
+        let mut engine = gaming_engine();
+        engine.net_guard_retry_attempts = 0;
+        assert_eq!(engine.net_guard_schedule_retry(1_000), 5_000);
+        assert_eq!(engine.net_guard_backoff_until_ms, 6_000);
+        assert_eq!(engine.net_guard_retry_attempts, 1);
+
+        assert_eq!(engine.net_guard_schedule_retry(6_000), 10_000);
+        assert_eq!(engine.net_guard_retry_attempts, 2);
+        assert_eq!(engine.net_guard_schedule_retry(16_000), 20_000);
+        assert_eq!(engine.net_guard_schedule_retry(36_000), 40_000);
+        // The ceiling: repeated failures never block the guard for longer
+        // than a minute past the last attempt.
+        assert_eq!(engine.net_guard_retry_attempts, 4);
+        assert_eq!(engine.net_guard_schedule_retry(76_000), 60_000);
+        assert_eq!(engine.net_guard_backoff_until_ms, 136_000);
+        assert_eq!(engine.net_guard_schedule_retry(136_000), 60_000);
+    }
+
+    #[test]
+    fn role_priority_orders_protection_over_game_over_background() {
+        assert!(Role::Protected.priority() > Role::Game.priority());
+        assert!(Role::Game.priority() > Role::Indexer.priority());
+        assert!(Role::Indexer.priority() > Role::Background.priority());
+        // The cgroup scope role must mirror the internal role exactly;
+        // scope labels are what the rest of the daemon sees.
+        assert_eq!(Role::Protected.scope(), ScopeRole::Protected);
+        assert_eq!(Role::Game.scope(), ScopeRole::Game);
+        assert_eq!(Role::Background.scope(), ScopeRole::Background);
+        assert_eq!(Role::Indexer.scope(), ScopeRole::Indexer);
+    }
+
+    #[test]
+    fn workload_phase_labels_cover_every_phase() {
+        assert_eq!(WorkloadPhase::Desktop.as_str(), "desktop");
+        assert_eq!(WorkloadPhase::Gameplay.as_str(), "gameplay");
+        assert_eq!(WorkloadPhase::Loading.as_str(), "loading");
+        assert_eq!(WorkloadPhase::ShaderCompile.as_str(), "shader_compile");
+        assert_eq!(WorkloadPhase::MenuIdle.as_str(), "menu_idle");
+    }
+
+    #[test]
     fn net_guard_error_classes_split_before_and_after_mutation() {
         use std::io::ErrorKind;
         // Nothing was sent yet: the guard must not claim applied/unknown.
