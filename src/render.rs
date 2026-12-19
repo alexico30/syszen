@@ -501,13 +501,20 @@ pub fn panel(
     } else {
         ("+", "+", "+", "+", "-", "|")
     };
+    // A title longer than the box would push the top border past `width`,
+    // breaking the alignment every other row keeps. Truncate it first.
     let clean_title = format!(" {title} ");
-    let title_vis = visible_width(&clean_title).min(inner);
-    let right_dash = w.saturating_sub(3 + title_vis);
-    let top_title = if color {
-        paint(true, "1;36", &clean_title)
+    let fitted_title = if visible_width(&clean_title) > inner {
+        strip_ansi_truncate(&clean_title, inner)
     } else {
         clean_title
+    };
+    let title_vis = visible_width(&fitted_title).min(inner);
+    let right_dash = w.saturating_sub(3 + title_vis);
+    let top_title = if color {
+        paint(true, "1;36", &fitted_title)
+    } else {
+        fitted_title
     };
     let mut out = Vec::with_capacity(lines.len() + 2);
     out.push(format!("{tl}{hz}{top_title}{}{tr}", hz.repeat(right_dash)));
@@ -621,6 +628,108 @@ mod tests {
         let coloured = strip_ansi_truncate("\x1b[32mabcdef\x1b[0m", 2);
         assert_eq!(visible_width(&coloured), 2);
         assert!(coloured.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn dna_bar_distributes_width_and_marks_unknown() {
+        use crate::stutter::StutterShares;
+        let sh = StutterShares {
+            shares: [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            unknown: 0.25,
+            confidence: 1.0,
+            ..Default::default()
+        };
+        // Without colour every cause shares one glyph, so the 75% attributed
+        // share is eight filled cells and the unknown quarter is two dots.
+        let ascii = dna_bar(&sh, 10, false, false);
+        assert_eq!(ascii, "########..");
+        assert_eq!(dna_bar(&sh, 0, false, false), "");
+        // An all-unknown profile is all unknown glyphs.
+        let all_unk = StutterShares {
+            shares: [0.0; 7],
+            unknown: 1.0,
+            confidence: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(dna_bar(&all_unk, 4, false, true), "░░░░");
+        // Colour output still has the exact visible width.
+        assert_eq!(visible_width(&dna_bar(&sh, 6, true, false)), 6);
+    }
+
+    #[test]
+    fn panel_frames_stay_aligned_with_wide_and_narrow_titles() {
+        for width in [24usize, 68, 96, 120] {
+            for unicode in [false, true] {
+                let rows = panel(
+                    "A deliberately long panel title that exceeds",
+                    &[
+                        "short".to_string(),
+                        "x".repeat(width * 2),
+                        "\x1b[31mred line\x1b[0m".to_string(),
+                    ],
+                    width,
+                    false,
+                    unicode,
+                );
+                assert_eq!(rows.len(), 5);
+                let expected = visible_width(&rows[0]);
+                for row in &rows {
+                    assert_eq!(
+                        visible_width(row),
+                        expected,
+                        "width {width} unicode {unicode}: {row:?}"
+                    );
+                }
+            }
+        }
+        // width below the 24-column floor is raised to 24.
+        let tiny = panel("t", &[], 4, false, false);
+        assert_eq!(visible_width(&tiny[0]), visible_width(&tiny[1]));
+    }
+
+    #[test]
+    fn stutter_breakdown_lists_only_significant_causes() {
+        let lines = stutter_breakdown_lines(
+            &[0.9, 0.0, 0.05, 0.05, 0.0, 0.0, 0.0],
+            0.0,
+            0.8,
+            100,
+            false,
+            false,
+        );
+        // header + 3 non-trivial causes
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("DNA Bar"));
+        assert!(lines[0].contains("conf=80%"));
+        // the dominant cause is labelled with its real name
+        assert!(lines.iter().any(|l| l.contains(crate::stutter::CAUSES[0])));
+        // a tiny unknown share still produces an unattributed row
+        let with_unk = stutter_breakdown_lines(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.5,
+            0.9,
+            100,
+            false,
+            false,
+        );
+        assert!(with_unk.iter().any(|l| l.contains("unattributed")));
+        // bar width is clamped into the documented 16..48 range
+        let narrow = stutter_breakdown_lines(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+            0.5,
+            0,
+            false,
+            false,
+        );
+        assert!(narrow[0].contains('['));
+    }
+
+    #[test]
+    fn paint_is_plain_without_colour_and_wrapped_with_it() {
+        assert_eq!(paint(false, "31", "x"), "x");
+        assert_eq!(paint(true, "31", "x"), "\x1b[31mx\x1b[0m");
+        assert_eq!(visible_width(&paint(true, "1;36", "abc")), 3);
     }
 
     #[test]
