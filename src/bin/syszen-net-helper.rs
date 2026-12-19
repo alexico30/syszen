@@ -1695,6 +1695,12 @@ mod linux_impl {
 
     fn default_route_interface() -> Option<String> {
         let text = fs::read_to_string("/proc/net/route").ok()?;
+        parse_default_route(&text)
+    }
+
+    /// Picks the default route with the lowest metric. Both the destination and
+    /// the netmask must be zero, otherwise a host or subnet route would win.
+    fn parse_default_route(text: &str) -> Option<String> {
         let mut best: Option<(u32, String)> = None;
         for line in text.lines().skip(1) {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -3693,6 +3699,94 @@ mod linux_impl {
             assert_eq!(parse_power_save("Power save: off"), Some(false));
             assert_eq!(parse_cpulist("0-3,8"), Some(0x10f));
             assert_eq!(parse_mask_hex("0000,00f0"), Some(0xf0));
+        }
+
+        #[test]
+        fn cake_readback_accepts_only_our_shaped_and_unshaped_roots() {
+            let mut desired = sample_desired();
+            desired.bufferbloat_guard = true;
+            desired.up_mbps = 100;
+            desired.down_mbps = 200;
+            // 95% of 100 Mbit and 90% of 200 Mbit, rounded down, never zero.
+            let root_ok = "qdisc cake 5a5a: root refcnt 2 bandwidth 95Mbit diffserv4 flows nonat wash ack-filter split-gso rtt 100ms raw overhead 0";
+            assert!(cake_output_matches(root_ok, &desired, false));
+            let ifb_ok = "qdisc cake 5a5b: root refcnt 2 bandwidth 180Mbit diffserv4 flows nonat wash ingress no-ack-filter split-gso rtt 100ms raw overhead 0";
+            assert!(cake_output_matches(ifb_ok, &desired, true));
+            // Same line read as the root device is not ours: the handle differs.
+            assert!(!cake_output_matches(ifb_ok, &desired, false));
+            assert!(!cake_output_matches(root_ok, &desired, true));
+            // Shaping off: the kernel reports unlimited; a concrete shaped rate
+            // is NOT accepted because the guard is off and only absent or
+            // unlimited bandwidth proves the qdisc is unshaped.
+            desired.bufferbloat_guard = false;
+            let unshaped = "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv4 flows nonat wash ack-filter split-gso rtt 100ms raw overhead 0";
+            assert!(cake_output_matches(unshaped, &desired, false));
+            assert!(!cake_output_matches(root_ok, &desired, false));
+            assert!(!cake_output_matches(
+                "qdisc cake 8001: root refcnt 2 bandwidth unlimited diffserv4 flows nonat wash ack-filter",
+                &desired,
+                false
+            ));
+            assert!(!cake_output_matches(
+                "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv3 flows nonat wash ack-filter",
+                &desired,
+                false
+            ));
+            assert!(!cake_output_matches(
+                "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv4 flows nonat ack-filter",
+                &desired,
+                false
+            ));
+            assert!(!cake_output_matches(
+                "qdisc cake 5a5a: root refcnt 2 bandwidth unlimited diffserv4 flows nonat wash",
+                &desired,
+                false
+            ));
+            assert!(!cake_output_matches(
+                "qdisc fq 0: root refcnt 2",
+                &desired,
+                false
+            ));
+            assert!(!cake_output_matches("", &desired, false));
+            // Guarded readback rejects an unlimited root: shaping was requested.
+            desired.bufferbloat_guard = true;
+            assert!(!cake_output_matches(unshaped, &desired, false));
+            assert!(!cake_output_matches(
+                "qdisc cake 5a5a: root refcnt 2 bandwidth 94Mbit diffserv4 flows nonat wash ack-filter",
+                &desired,
+                false
+            ));
+        }
+
+        #[test]
+        fn default_route_parser_requires_both_zero_destination_and_mask() {
+            let header = "Iface\tDestination\tGateway\t\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+            // A host route (non-zero mask) and a subnet route must lose to the
+            // real default route even when their metric is smaller.
+            let text = format!(
+                "{header}enp9s0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                 enp9s0\t00000000\t00000000\t0001\t0\t0\t600\t00000000\t0\t0\t0\n\
+                 wlp8s0\t00000000\t00000000\t0003\t0\t0\t50\t00000000\t0\t0\t0\n\
+                 enp9s0\t0000A8C0\t00000000\t0001\t0\t0\t1\t0000FFFF\t0\t0\t0\n"
+            );
+            assert_eq!(parse_default_route(&text).as_deref(), Some("wlp8s0"));
+            // The only route link is down (flag bit 0 clear) or has no mask.
+            let down =
+                format!("{header}enp9s0\t00000000\t00000000\t0002\t0\t0\t100\t00000000\t0\t0\t0\n");
+            assert_eq!(parse_default_route(&down), None);
+            let no_mask =
+                format!("{header}enp9s0\t00000000\t00000000\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0\n");
+            assert_eq!(parse_default_route(&no_mask), None);
+            assert_eq!(parse_default_route(header), None);
+            assert_eq!(parse_default_route(""), None);
+            // Malformed rows are skipped, not fatal.
+            let mixed = format!(
+                "{header}garbage\n\
+                 enp9s0\t00000000\t00000000\tZZZZ\t0\t0\t10\t00000000\t0\t0\t0\n\
+                 enp9s0\t00000000\t00000000\t0003\t0\t0\tnotanumber\t00000000\t0\t0\t0\n\
+                 enp9s0\t00000000\t00000000\t0003\t0\t0\t70\t00000000\t0\t0\t0\n"
+            );
+            assert_eq!(parse_default_route(&mixed).as_deref(), Some("enp9s0"));
         }
 
         #[test]
