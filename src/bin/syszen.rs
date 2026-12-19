@@ -45,6 +45,7 @@ fn print_help() {
     println!("  explain [target]    diagnose incident/live/policy (last|live|policy|<ts>|<match>)");
     println!("  why                 explain the latest freeze from the in-memory black box");
     println!("  bench               reproducible ABBA scheduler contention benchmark");
+    #[cfg(target_os = "linux")]
     println!("  net <action>        network status | bench (TCP connect ABBA contention)");
     println!("  report              anonymized Markdown system report for GitHub Issues");
     println!();
@@ -160,7 +161,23 @@ fn run() -> i32 {
         "ui" => cli::cmd_ui(port),
         "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
         "bench" => cli::cmd_bench(json),
-        "net" => cli::cmd_net(&cfg, extra_arg.as_deref().unwrap_or("status"), json),
+        "net" => {
+            // Network Guard is Linux-only. On another platform `net` must
+            // fail with a visible explanation instead of a silent exit 2
+            // that looks like a crash to a user or a script.
+            #[cfg(target_os = "linux")]
+            {
+                cli::cmd_net(&cfg, extra_arg.as_deref().unwrap_or("status"), json)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = json;
+                eprintln!(
+                    "syszen: 'net' is Linux-only; Network Guard and its helper are not available on this platform"
+                );
+                2
+            }
+        }
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
         "daemon" => daemon::run_daemon(cfg, foreground),
         _ => 2,
