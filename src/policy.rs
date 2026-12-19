@@ -7662,6 +7662,183 @@ mod tests {
     }
 
     #[test]
+    fn accessors_report_the_recorded_engine_state() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        assert_eq!(engine.mode(), Mode::Desktop);
+        engine.mode = Mode::Gaming;
+        engine.mode_since_ms = 4_242;
+        engine.refault_factor_permille = 617;
+        engine.hardware_applied = true;
+        engine.thermal_throttled = true;
+        assert_eq!(engine.mode(), Mode::Gaming);
+        assert_eq!(engine.mode_since_ms(), 4_242);
+        assert_eq!(engine.refault_factor_permille(), 617);
+        assert!(engine.hardware_applied());
+        assert!(engine.thermal_throttled());
+    }
+
+    #[test]
+    fn stutter_expiry_tracks_cpu_and_io_fields_independently() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let scope = "app.slice/bg.scope";
+
+        engine.set_stutter_expiry(scope, true, 5_000);
+        assert_eq!(engine.stutter_clamp_expiry.len(), 1);
+        let fields = engine.stutter_clamp_expiry.get(scope).unwrap();
+        assert_eq!(fields[0].map(|e| e.deadline_ms), Some(5_000));
+        assert_eq!(fields[0].map(|e| e.attempts), Some(0));
+        assert!(fields[1].is_none());
+
+        engine.set_stutter_expiry(scope, false, 7_000);
+        let fields = engine.stutter_clamp_expiry.get(scope).unwrap();
+        assert_eq!(fields[0].map(|e| e.deadline_ms), Some(5_000));
+        assert_eq!(fields[1].map(|e| e.deadline_ms), Some(7_000));
+
+        // Removing one field keeps the other and keeps the scope entry.
+        engine.remove_stutter_expiry_field(scope, true);
+        let fields = engine.stutter_clamp_expiry.get(scope).unwrap();
+        assert!(fields[0].is_none());
+        assert!(fields[1].is_some());
+
+        // Removing the last field drops the scope entirely, so a stale
+        // retry cannot outlive the clamp it belongs to.
+        engine.remove_stutter_expiry_field(scope, false);
+        assert!(engine.stutter_clamp_expiry.is_empty());
+
+        // Removing an unknown scope is a no-op, not a panic.
+        engine.remove_stutter_expiry_field("app.slice/unseen.scope", true);
+        assert!(engine.stutter_clamp_expiry.is_empty());
+    }
+
+    #[test]
+    fn release_stutter_cpuset_is_a_noop_without_an_installed_clamp() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        // Nothing was ever clamped for this scope: the release must be a
+        // success without touching the cgroup manager or the topology map.
+        assert!(engine.release_stutter_cpuset("app.slice/bg.scope"));
+        assert!(engine.stutter_cpuset_scopes.is_empty());
+        assert!(engine.topo_steered_scopes.is_empty());
+    }
+
+    #[test]
+    fn clamp_eligibility_separates_indexer_deferrable_and_plain_background() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        engine
+            .active_roles
+            .push(("app.slice/indexer.scope".into(), Role::Indexer));
+        engine
+            .active_roles
+            .push(("app.slice/defer.scope".into(), Role::Background));
+        engine
+            .deferrable_scopes
+            .insert("app.slice/defer.scope".into());
+        engine
+            .active_roles
+            .push(("app.slice/visible.scope".into(), Role::Background));
+        engine
+            .active_roles
+            .push(("app.slice/game.scope".into(), Role::Game));
+        engine
+            .active_roles
+            .push(("app.slice/prot.scope".into(), Role::Protected));
+
+        // Hard clamps: Indexer and unanimously deferrable Background only.
+        assert!(engine.hard_clamp_eligible("app.slice/indexer.scope"));
+        assert!(engine.hard_clamp_eligible("app.slice/defer.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/visible.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/game.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/prot.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/absent.scope"));
+
+        // ordinary_background is exactly the visible-window case: a plain
+        // Background scope that is not unanimously deferrable.
+        assert!(engine.ordinary_background("app.slice/visible.scope"));
+        assert!(!engine.ordinary_background("app.slice/defer.scope"));
+        assert!(!engine.ordinary_background("app.slice/indexer.scope"));
+        assert!(!engine.ordinary_background("app.slice/absent.scope"));
+    }
+
+    #[test]
+    fn scope_sustained_active_needs_a_recent_not_stale_delta() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let scope = "app.slice/bg.scope";
+        let counters = crate::cgroup::ScopeCounters::default();
+
+        engine.scope_counters.insert(
+            scope.to_string(),
+            ScopeCounterState {
+                prev: counters,
+                prev_ms: 0,
+                last_delta: Some(ScopeDelta::default()),
+                last_delta_ms: 9_000,
+                sustained_active: true,
+            },
+        );
+        // Recent delta and sustained flag: active.
+        assert!(engine.scope_sustained_active(scope, 20_000));
+        // A gap wider than 15 s makes the old delta irrelevant so a scope
+        // that went quiet stops counting as sustained.
+        assert!(!engine.scope_sustained_active(scope, 24_001));
+        // Clocks that go backwards saturate to zero instead of panicking.
+        assert!(engine.scope_sustained_active(scope, 1_000));
+        // Unknown scope: never active.
+        assert!(!engine.scope_sustained_active("app.slice/absent.scope", 20_000));
+    }
+
+    #[test]
+    fn action_and_reclaim_backoff_tables_expire_and_cap() {
+        let mut engine = PolicyEngine::new(test_cfg());
+        let action_key = (
+            "sober".to_string(),
+            "cpu_runqueue_contention".to_string(),
+            "cpu_weight_clamp".to_string(),
+        );
+
+        // A non-suppressed outcome never arms a backoff.
+        engine.record_suppressed_backoff(action_key.clone(), 1_000, "applied");
+        assert!(!engine.action_backoff_active(&action_key, 1_000));
+        assert!(engine.action_backoff.is_empty());
+
+        engine.record_suppressed_backoff(action_key.clone(), 1_000, "suppressed");
+        let first = engine.action_backoff.get(&action_key).unwrap();
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.next_ms, 61_000);
+        assert!(engine.action_backoff_active(&action_key, 60_999));
+        assert!(!engine.action_backoff_active(&action_key, 61_000));
+
+        // Repeated suppression doubles the delay up to a 15 minute cap.
+        let mut now = 1_000;
+        for expected in [120_000u64, 240_000, 480_000, 900_000, 900_000] {
+            now += 1;
+            engine.record_suppressed_backoff(action_key.clone(), now, "suppressed");
+            let state = engine.action_backoff.get(&action_key).unwrap();
+            assert_eq!(state.next_ms, now + expected);
+        }
+
+        let reclaim_key = ("app.slice/bg.scope".to_string(), "anon".to_string());
+        engine.record_reclaim_failure(reclaim_key.clone(), 5_000);
+        let state = engine.reclaim_backoff.get(&reclaim_key).unwrap();
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.next_ms, 15_000);
+        assert!(engine.reclaim_backoff_active(&reclaim_key, 14_999));
+        assert!(!engine.reclaim_backoff_active(&reclaim_key, 15_000));
+
+        // Six failures make the target permanently unsuitable.
+        let mut now = 5_000;
+        for _ in 0..5 {
+            now += 1;
+            engine.record_reclaim_failure(reclaim_key.clone(), now);
+        }
+        let state = engine.reclaim_backoff.get(&reclaim_key).unwrap();
+        assert_eq!(state.attempts, 6);
+        assert_eq!(state.next_ms, u64::MAX);
+        assert!(engine.reclaim_backoff_active(&reclaim_key, u64::MAX - 1));
+        // Unknown keys are never backed off.
+        assert!(!engine
+            .reclaim_backoff_active(&("app.slice/absent".to_string(), "file".to_string()), 1,));
+    }
+
+    #[test]
     fn ordinary_background_profile_is_capped_at_balanced() {
         let active = ScopeDelta {
             dt_ms: 10_000,
