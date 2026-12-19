@@ -4056,6 +4056,183 @@ mod linux_impl {
                 true
             ));
         }
+
+        #[test]
+        fn cpulist_and_handle_parsers_reject_hostile_input() {
+            assert_eq!(parse_cpulist("0"), Some(0x1));
+            assert_eq!(parse_cpulist("0-2,5,7"), Some(0b1010_0111));
+            assert_eq!(parse_cpulist(" 3 "), Some(0x8));
+            // Empty entries, reversed ranges and CPU ids past the u128 width
+            // are rejected instead of silently widening the mask.
+            assert_eq!(parse_cpulist(""), None);
+            assert_eq!(parse_cpulist("1,,2"), None);
+            assert_eq!(parse_cpulist("5-3"), None);
+            assert_eq!(parse_cpulist("0,128"), None);
+            assert_eq!(parse_cpulist("0-127"), Some(u128::MAX));
+            assert_eq!(parse_cpulist("x"), None);
+            assert_eq!(parse_cpulist("1-"), None);
+
+            assert!(valid_qdisc_handle("5a5a:"));
+            assert!(valid_qdisc_handle("0:"));
+            assert!(valid_qdisc_handle("ffff:"));
+            // Leading zeros, missing colon, too many digits and stray
+            // characters are all rejected so a journal cannot smuggle argv.
+            assert!(!valid_qdisc_handle("05a5:"));
+            assert!(!valid_qdisc_handle("5a5a"));
+            assert!(!valid_qdisc_handle(":"));
+            assert!(!valid_qdisc_handle("12345:"));
+            assert!(!valid_qdisc_handle("5A5A:"));
+            assert!(!valid_qdisc_handle("5a5a:0"));
+            assert!(!valid_qdisc_handle("-1:"));
+        }
+
+        #[test]
+        fn restore_args_reproduce_the_snapshot_exactly() {
+            let fq = QdiscSnapshot::Fq {
+                handle: "1234:".to_string(),
+                params: Box::new(FqParams::kernel_default(1500)),
+            };
+            assert_eq!(fq.kind(), "fq");
+            assert_eq!(fq.handle(), "1234:");
+            let argv = fq.restore_args("enp9s0");
+            assert_eq!(argv[0], "qdisc");
+            assert_eq!(argv[1], "replace");
+            assert_eq!(argv[5], "handle");
+            assert_eq!(argv[6], "1234:");
+            assert!(argv.contains(&"fq".to_string()));
+            // Kernel defaults carry bit-valued rates and ns/us units.
+            assert!(argv.contains(&"limit".to_string()) && argv.contains(&"10000".to_string()));
+            assert!(argv.contains(&"low_rate_threshold".to_string()));
+            assert!(argv.contains(&"550000bit".to_string()));
+            assert!(argv.contains(&"horizon_drop".to_string()));
+            assert!(argv.contains(&"pacing".to_string()));
+            assert!(!argv.iter().any(|arg| arg == "maxrate"));
+            assert!(!argv.iter().any(|arg| arg == "ce_threshold"));
+
+            // Handle 0: is the kernel default and may only be restored by
+            // deleting the root qdisc.
+            let noqueue = QdiscSnapshot::Noqueue {
+                handle: "0:".to_string(),
+            };
+            assert_eq!(noqueue.kind(), "noqueue");
+            assert_eq!(
+                noqueue.restore_args("enp9s0"),
+                args(&["qdisc", "del", "dev", "enp9s0", "root"])
+            );
+            assert!(noqueue.is_restorable(None, None));
+            assert_eq!(
+                QdiscSnapshot::PfifoFast {
+                    handle: "0:".to_string()
+                }
+                .restore_args("eth0"),
+                args(&["qdisc", "del", "dev", "eth0", "root"])
+            );
+
+            // A non-default handle is always exactly restorable.
+            assert!(fq.is_restorable(None, None));
+            // Kernel-default fq is restorable only when the live values and MTU
+            // still match; a different default qdisc or MTU is foreign.
+            let default_fq = QdiscSnapshot::Fq {
+                handle: "0:".to_string(),
+                params: Box::new(FqParams::kernel_default(1500)),
+            };
+            assert!(default_fq.is_restorable(Some("fq"), Some(1500)));
+            assert!(!default_fq.is_restorable(Some("fq"), Some(9000)));
+            assert!(!default_fq.is_restorable(Some("pfifo_fast"), Some(1500)));
+            assert!(!default_fq.is_restorable(None, Some(1500)));
+            assert!(!default_fq.is_restorable(Some("fq"), Some(0)));
+            assert!(QdiscSnapshot::PfifoFast {
+                handle: "0:".to_string()
+            }
+            .is_restorable(Some("pfifo_fast"), None));
+        }
+
+        #[test]
+        fn fq_params_roundtrip_and_reject_out_of_range_values() {
+            let params = FqParams::kernel_default(1500);
+            assert!(params.is_valid());
+            assert_eq!(FqParams::decode(&params.encode()).as_ref(), Some(&params));
+
+            // Optional fields survive the roundtrip and print as "none" when
+            // absent.
+            let mut custom = params.clone();
+            custom.maxrate_bytes_per_sec = Some(12_500_001);
+            custom.ce_threshold_us = Some(4_001);
+            custom.pacing = false;
+            custom.horizon_drop = false;
+            assert!(custom.is_valid());
+            let encoded = custom.encode();
+            assert!(encoded.contains("maxrate=12500001"));
+            assert!(encoded.contains("horizon_mode=cap"));
+            assert_eq!(FqParams::decode(&encoded).as_ref(), Some(&custom));
+
+            // Every bound that matters is enforced on decode, not just on the
+            // wire, so a hand-edited journal cannot push wild values to tc.
+            assert_eq!(FqParams::decode("limit=0"), None);
+            let mut too_many = params.encode();
+            too_many = too_many.replacen("buckets=1024", "buckets=1000", 1);
+            assert_eq!(FqParams::decode(&too_many), None);
+            let bad_mask = params
+                .encode()
+                .replacen("orphan_mask=1023", "orphan_mask=1024", 1);
+            assert_eq!(FqParams::decode(&bad_mask), None);
+            let bad_priomap = params.encode().replacen(
+                "priomap=1.2.2.2.1.2.0.0.1.1.1.1.1.1.1.1",
+                "priomap=3.2.2.2.1.2.0.0.1.1.1.1.1.1.1.1",
+                1,
+            );
+            assert_eq!(FqParams::decode(&bad_priomap), None);
+            let short_priomap = params.encode().replacen(
+                "priomap=1.2.2.2.1.2.0.0.1.1.1.1.1.1.1.1",
+                "priomap=1.2.2",
+                1,
+            );
+            assert_eq!(FqParams::decode(&short_priomap), None);
+            let offload = params
+                .encode()
+                .replacen("offload_horizon=0", "offload_horizon=123", 1);
+            assert_eq!(FqParams::decode(&offload), None);
+            let bad_mode = params
+                .encode()
+                .replacen("horizon_mode=drop", "horizon_mode=other", 1);
+            assert_eq!(FqParams::decode(&bad_mode), None);
+            let bad_pacing = params.encode().replacen("pacing=1", "pacing=2", 1);
+            assert_eq!(FqParams::decode(&bad_pacing), None);
+        }
+
+        #[test]
+        fn progress_consistency_matches_each_journal_phase() {
+            let desired = sample_desired();
+            let before = sample_applied_state().before;
+
+            let mut prepared = MechanismProgress::pending_for(&desired, &before);
+            assert!(prepared.is_consistent_with(&desired, &before, "prepared"));
+            assert!(!prepared.is_consistent_with(&desired, &before, "applied"));
+            assert!(!prepared.is_consistent_with(&desired, &before, "unknown_phase"));
+
+            prepared.mark_owned(MechanismState::Applied);
+            assert!(prepared.is_consistent_with(&desired, &before, "applied"));
+            assert!(prepared.is_consistent_with(&desired, &before, "applying"));
+            assert!(prepared.is_consistent_with(&desired, &before, "recovering"));
+            assert!(!prepared.is_consistent_with(&desired, &before, "rolled_back"));
+
+            // Wi-Fi was not owned here, so it must stay Skipped in every phase
+            // and any claim of ownership is rejected.
+            assert_eq!(prepared.wifi, MechanismState::Skipped);
+            let mut lying = prepared;
+            lying.wifi = MechanismState::Applied;
+            assert!(!lying.is_consistent_with(&desired, &before, "applied"));
+            let mut rps_dropped = prepared;
+            rps_dropped.rps = MechanismState::Skipped;
+            assert!(!rps_dropped.is_consistent_with(&desired, &before, "applied"));
+
+            let mut rolled_back = prepared;
+            rolled_back.mark_owned(MechanismState::Restored);
+            assert!(rolled_back.is_consistent_with(&desired, &before, "rolled_back"));
+            assert!(!rolled_back.any_degraded());
+            rolled_back.qdisc = MechanismState::Degraded;
+            assert!(rolled_back.any_degraded());
+        }
     }
 }
 
