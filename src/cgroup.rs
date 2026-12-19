@@ -321,8 +321,14 @@ impl CgroupManager {
             }
             let parsed = read_journal_file(&path).and_then(|text| parse_journal(&text));
             let Some(parsed) = parsed else {
-                let _ = fs::remove_file(&path);
-                continue;
+                // An unparsable file may be a truncated write from a crash
+                // mid-transaction: removing it silently would hide a scope
+                // whose clamps were never rolled back. Refuse instead of
+                // guessing what the missing fields contained.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cgroup journal file is not parsable: {}", path.display()),
+                ));
             };
             if parsed.boot_id != boot_id
                 || parsed.uid != config.uid
@@ -4637,5 +4643,43 @@ mod tests {
         assert!(parse_journal(&text.replace("app.slice", "../etc")).is_none());
         assert!(parse_journal(&text.replace(TEST_BOOT_ID, "not-a-boot-id")).is_none());
         assert!(parse_journal(&format!("{text}L\t259:0\t-\t?\t75000\t0\t0\n")).is_none());
+    }
+
+    #[test]
+    fn unparsable_journal_file_blocks_recovery_instead_of_silence() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let journal_dir = root.join("journal");
+        {
+            let mut manager = manager_with_journal(&root, &journal_dir, TEST_BOOT_ID, true);
+            apply_background_aggressive(&mut manager, "app.slice");
+            std::mem::forget(manager);
+        }
+        let files = journal_files(&journal_dir);
+        assert_eq!(files.len(), 1);
+        fs::write(&files[0], "corrupted\n").unwrap();
+
+        // configure_journal (active=true) already runs recovery, so the
+        // corrupted file must surface here, not be silently dropped.
+        let mut recovery = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        let error = recovery
+            .configure_journal(
+                journal_dir.clone(),
+                Some(TEST_BOOT_ID.to_string()),
+                crate::sys::current_uid(),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("not parsable"));
+        // The undecodable file must survive: recovery may not guess which
+        // clamps it was about to roll back.
+        assert_eq!(journal_files(&journal_dir).len(), 1);
+        // The clamp from the crashed session stays in place until the file
+        // is resolved by a human.
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        drop(recovery);
+        let _ = fs::remove_dir_all(root);
     }
 }
