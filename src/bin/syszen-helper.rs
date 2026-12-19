@@ -2398,4 +2398,166 @@ mod tests {
         assert!(limiter.allow(&madv, 1001, None, base));
         assert!(limiter.allow(&madv, 1000, None, base + Duration::from_secs(10)));
     }
+
+    #[test]
+    fn epp_discovery_keeps_only_numbered_policies_under_the_prefix() {
+        let root = temp_root("epp-discovery");
+        let prefix = root.join("sys/devices/system/cpu");
+        // The real tree keeps the policies directly under the cpufreq root.
+        let cpufreq = prefix.join("cpufreq");
+        write_file(
+            &cpufreq.join("policy0/energy_performance_preference"),
+            "balance_power\n",
+        );
+        write_file(
+            &cpufreq.join("policy1/energy_performance_preference"),
+            "performance\n",
+        );
+        // A non-numeric suffix and a policy without the preference file must
+        // both be ignored.
+        write_file(
+            &cpufreq.join("policyX/energy_performance_preference"),
+            "performance\n",
+        );
+        write_file(&cpufreq.join("policy9/other"), "x\n");
+
+        let found = epp_paths_in(&cpufreq, &prefix);
+        assert_eq!(
+            found.len(),
+            2,
+            "both numbered policies are found: {found:?}"
+        );
+        assert!(found[0].ends_with("policy0/energy_performance_preference"));
+        assert!(found[1].ends_with("policy1/energy_performance_preference"));
+        assert!(found.iter().all(|path| path.starts_with(&prefix)));
+        assert_eq!(found, epp_paths_in(&cpufreq, &prefix));
+
+        assert!(
+            epp_paths_in(&root.join("missing"), &prefix).is_empty(),
+            "an unreadable root yields no paths"
+        );
+        assert!(
+            epp_paths_in(&cpufreq, &root.join("outside-prefix")).is_empty(),
+            "paths outside the prefix are rejected"
+        );
+    }
+
+    #[test]
+    fn amd_gpu_discovery_requires_vendor_and_control_files() {
+        let root = temp_root("gpu-discovery");
+        let prefix = root.join("sys/devices");
+        let amd = prefix.join("pci0000:00/0000:03:00.0");
+        write_file(&amd.join("vendor"), "0x1002\n");
+        write_file(&amd.join("power_dpm_force_performance_level"), "auto\n");
+        write_file(&amd.join("pp_power_profile_mode"), "0 BOOTUP_DEFAULT:\n");
+        let drm = root.join("sys/class/drm");
+        // In real sysfs cardN/device is a symlink to the PCI device.
+        let card0 = drm.join("card0");
+        fs::create_dir_all(&card0).unwrap();
+        std::os::unix::fs::symlink(&amd, card0.join("device")).unwrap();
+        // A non-AMD card that has every control file is still rejected.
+        let intel = prefix.join("pci0000:00/0000:00:02.0");
+        write_file(&intel.join("vendor"), "0x8086\n");
+        write_file(&intel.join("power_dpm_force_performance_level"), "auto\n");
+        write_file(&intel.join("pp_power_profile_mode"), "0 A:\n");
+        let card1 = drm.join("card1");
+        fs::create_dir_all(&card1).unwrap();
+        std::os::unix::fs::symlink(&intel, card1.join("device")).unwrap();
+        // An AMD card without the profile file is rejected as well.
+        let partial = prefix.join("pci0000:00/0000:04:00.0");
+        write_file(&partial.join("vendor"), "0x1002\n");
+        write_file(&partial.join("power_dpm_force_performance_level"), "auto\n");
+        let card2 = drm.join("card2");
+        fs::create_dir_all(&card2).unwrap();
+        std::os::unix::fs::symlink(&partial, card2.join("device")).unwrap();
+
+        let devices = amd_gpu_devices_in(&drm, &prefix);
+        assert_eq!(devices, vec![amd.clone()], "only the complete AMD card");
+        assert!(devices[0].ends_with("0000:03:00.0"));
+        assert!(
+            amd_gpu_devices_in(&root.join("missing"), &prefix).is_empty(),
+            "an unreadable root yields no devices"
+        );
+        assert!(
+            amd_gpu_devices_in(&drm, &root.join("elsewhere")).is_empty(),
+            "devices outside the prefix are rejected"
+        );
+    }
+
+    #[test]
+    fn journal_parser_rejects_malformed_sections() {
+        let epp_prefix = Path::new("/sys/devices/system/cpu");
+        let gpu_prefix = Path::new("/sys/devices");
+        let good = "syszen-hw 1\nboot 0f0e0d0c-0b0a-4908-8706-050403020100\nowner 1000\n\
+                    epp balance_power performance /sys/devices/system/cpu/cpu0/cpufreq/policy0/energy_performance_preference\n\
+                    gpu auto manual 0 1 /sys/devices/pci0000:00/0000:03:00.0\n\
+                    wm 10 50\nthp always defer+madvise\n";
+        assert!(parse_journal(good, epp_prefix, gpu_prefix).is_some());
+
+        let cases = [
+            // Wrong header version.
+            good.replace("syszen-hw 1", "syszen-hw 2"),
+            // Missing owner line.
+            good.replace("owner 1000\n", "owner\n"),
+            // Watermark written value outside 10..=200.
+            good.replace("wm 10 50", "wm 10 9"),
+            // Watermark original that would be re-formatted.
+            good.replace("wm 10 50", "wm 0010 50"),
+            // THP written value that is not defer+madvise.
+            good.replace("thp always defer+madvise", "thp always madvise"),
+            // GPU profile value outside the allow-list.
+            good.replace("gpu auto manual 0 1", "gpu auto manual 0 2"),
+            // GPU level that would be re-formatted.
+            good.replace("gpu auto manual 0 1", "gpu auto manual 00 1"),
+            // EPP path outside its prefix.
+            good.replace("cpu/cpu0/cpufreq", "cpu/../cpu0/cpufreq"),
+            // EPP written value that is not performance.
+            good.replace(
+                "epp balance_power performance",
+                "epp balance_power balance_power",
+            ),
+            // Out-of-order sections.
+            good.replace(
+                "wm 10 50\nthp always defer+madvise",
+                "thp always defer+madvise\nwm 10 50",
+            ),
+            // Unknown section keyword.
+            good.replace("wm 10 50", "xx 10 50"),
+            // Empty line inside the record.
+            good.replace("owner 1000\n", "owner 1000\n\n"),
+            // Carriage returns and NUL bytes are refused outright.
+            good.replace("\n", "\r\n"),
+            good.replace("owner", "ow\0ner"),
+        ];
+        for case in cases {
+            assert!(
+                parse_journal(&case, epp_prefix, gpu_prefix).is_none(),
+                "journal must be refused: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_helpers_distinguish_missing_files_from_io() {
+        let root = temp_root("value-helpers");
+        let file = root.join("knob");
+        assert_eq!(
+            read_trim_state(&file).unwrap(),
+            None,
+            "a missing override reads as absent, not as an error"
+        );
+        write_value(&file, "balance_power").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "balance_power\n");
+        assert_eq!(
+            read_trim_state(&file).unwrap(),
+            Some("balance_power".to_owned())
+        );
+        write_value(&file, "performance").unwrap();
+        assert_eq!(read_trim(&file).as_deref(), Some("performance"));
+        let nested_missing = root.join("no-such-parent/knob");
+        assert!(
+            write_value(&nested_missing, "x").is_err(),
+            "writing into a missing parent reports the io error"
+        );
+    }
 }
