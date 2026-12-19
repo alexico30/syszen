@@ -575,6 +575,100 @@ fn cli_doctor_and_report_keep_their_documented_shape() {
 }
 
 #[test]
+fn cli_export_html_writes_a_self_contained_bundle() {
+    let dir = temp_dir("cli-export");
+    let out = dir.join("flight.html");
+
+    let (rc, stdout, stderr) = run_cli_state(&dir, &dir, &["export-html", out.to_str().unwrap()]);
+    assert_eq!(rc, 0, "export-html must succeed: {stdout}{stderr}");
+    assert!(stdout.contains("exported Flight Recorder HTML"), "{stdout}");
+
+    let html = fs::read_to_string(&out).expect("exported file exists");
+    assert!(html.starts_with("<!DOCTYPE html>"), "real HTML document");
+    assert!(
+        html.contains("Telemetry & Stutter DNA Cockpit"),
+        "cockpit shell"
+    );
+    assert!(
+        !html.contains("/*__SYSZEN_EXPORT_JSON__*/null"),
+        "the JSON placeholder must be replaced with a real bundle"
+    );
+    assert!(html.contains("\"version\""), "bundle carries the version");
+
+    // A second run must overwrite rather than append.
+    fs::write(&out, "stale").unwrap();
+    let (rc, _, _) = run_cli_state(&dir, &dir, &["export-html", out.to_str().unwrap()]);
+    assert_eq!(rc, 0);
+    let html = fs::read_to_string(&out).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+
+    // An unwritable destination must fail loudly instead of pretending.
+    let bad = dir.join("missing-dir/flight.html");
+    let (rc, _, stderr) = run_cli_state(&dir, &dir, &["export-html", bad.to_str().unwrap()]);
+    assert_ne!(rc, 0, "an unwritable path must fail");
+    assert!(stderr.contains("export-html"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_net_bench_reports_unavailable_for_a_dead_target() {
+    let dir = temp_dir("cli-bench");
+    let syszen_dir = dir.join("syszen");
+    fs::create_dir_all(&syszen_dir).unwrap();
+    // A closed local port: the probe must fail to sample without lying.
+    fs::write(
+        syszen_dir.join("config"),
+        "net_probe_target = 127.0.0.1:1\n",
+    )
+    .unwrap();
+
+    let (rc, stdout, stderr) = run_cli_state(&dir, &dir, &["net", "bench", "--json"]);
+    assert_eq!(
+        rc, 1,
+        "unavailable bench is an error exit: {stdout}{stderr}"
+    );
+    assert!(stdout.contains("\"available\":false"), "{stdout}");
+    assert!(
+        stdout.contains("\"idle_p50_ms\":null"),
+        "failed probes must not look like a 0.0 ms measurement: {stdout}"
+    );
+    assert!(stdout.contains("\"proves_bufferbloat\":false"), "{stdout}");
+
+    let (rc, stdout, stderr) = run_cli_state(&dir, &dir, &["net", "bench"]);
+    assert_eq!(rc, 1);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("unavailable: probe returned no samples"),
+        "text mode explains the absence: {combined}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_latency_reports_overshoot_percentiles() {
+    let dir = temp_dir("cli-latency");
+    let (rc, stdout, stderr) = run_cli_state(&dir, &dir, &["latency", "--json"]);
+    assert_eq!(rc, 0, "latency must run: {stdout}{stderr}");
+    for needle in [
+        "\"schema_version\":2",
+        "\"iters\":5000",
+        "\"p50_us\":",
+        "\"p99_us\":",
+        "\"p99_9_us\":",
+        "\"over_1000us\":",
+        "\"sched_ext_state\":\"",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "latency json needs {needle:?}: {stdout}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_net_commands_stay_honest_when_the_helper_is_absent() {
     let dir = temp_dir("cli-net");
     let (rc, stdout, stderr) = run_cli_in(&dir, &["net", "status"]);
