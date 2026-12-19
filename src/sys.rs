@@ -1483,6 +1483,49 @@ mod tests {
         unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) }
     }
 
+    // RULE explicit-file-mode: the privileged net helper must never
+    // create a world-accessible socket, whatever launch path is used.
+    #[test]
+    fn manual_listen_applies_requested_mode() {
+        let dir = std::env::temp_dir().join(format!("syszen-listen-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.sock");
+        {
+            let fd = seqpacket_listen(path.to_str().unwrap(), 0o660).unwrap();
+            drop(fd);
+        }
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(meta.permissions().mode() & 0o007, 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // RULE child-lifecycle: a killed group must not take out the test
+    // process itself, and the direct kill(-pgid) must reap-orphan-clean.
+    #[test]
+    fn kill_process_group_raw_spares_caller() {
+        use std::os::unix::process::CommandExt;
+        let mut probe = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = probe.id();
+        let fd = std::fs::File::open(format!("/proc/{pid}")).ok();
+        assert!(fd.is_some(), "victim should be alive before kill");
+        kill_process_group_raw(pid).unwrap();
+        let _ = probe.wait();
+        assert!(
+            std::fs::metadata(format!("/proc/{pid}")).is_err(),
+            "victim should be gone after group kill"
+        );
+    }
+
     #[test]
     fn seqpacket_recv_rejects_truncated_packet() {
         let (sender, receiver) = seqpacket_pair();

@@ -2592,8 +2592,7 @@ impl PolicyEngine {
         // One apply/restore runs up to five external commands, each with a
         // 2 s timeout plus a 250 ms grace, so a short ping timeout would
         // lose the answer after the mutation already happened.
-        let timeout =
-            Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000).max(8_000));
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(8_000));
         let desired_key_id = desired.key_id();
         match send_net_guard(&NetGuardCommand::Apply(desired.clone()), timeout) {
             Ok(response) => {
@@ -2688,8 +2687,7 @@ impl PolicyEngine {
         // One apply/restore runs up to five external commands, each with a
         // 2 s timeout plus a 250 ms grace, so a short ping timeout would
         // lose the answer after the mutation already happened.
-        let timeout =
-            Duration::from_millis(self.cfg.helper_timeout_ms.clamp(100, 5_000).max(8_000));
+        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(8_000));
         match send_net_guard(&NetGuardCommand::Restore, timeout) {
             Ok(response)
                 if response.ok
