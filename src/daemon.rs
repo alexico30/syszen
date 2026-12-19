@@ -1048,6 +1048,86 @@ mod tests {
     }
 
     #[test]
+    fn esc_keeps_json_lines_on_one_line() {
+        assert_eq!(esc("plain"), "plain");
+        assert_eq!(esc("a\"b\\c"), "a\\\"b\\\\c");
+        assert_eq!(esc("a\nb\rc\td"), "a b c d");
+        // C0 controls vanish, but DEL and non-ASCII survive unchanged.
+        assert_eq!(esc("a\u{1}b\u{7f}c"), "ab\u{7f}c");
+        assert_eq!(esc("привет"), "привет");
+    }
+
+    #[test]
+    fn body_hash_is_stable_and_detects_a_single_byte_change() {
+        assert_eq!(body_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(body_hash("syszen"), body_hash("syszen"));
+        assert_ne!(body_hash("syszen"), body_hash("syszen "));
+    }
+
+    #[test]
+    fn doctor_issues_name_each_health_class() {
+        // sched_ext not enabled is always reported.
+        let mut m = SystemMetrics::default();
+        m.sched.sched_ext_state = "disabled".to_string();
+        m.sched.sched_ext_ops = "none".to_string();
+        let issues = doctor_issues(&m);
+        assert!(issues.iter().any(|(k, _)| *k == "sched_ext"));
+        assert!(!issues.iter().any(|(k, _)| *k == "gpu_temp"));
+
+        m.sched.sched_ext_state = "enabled".to_string();
+        assert!(!doctor_issues(&m).iter().any(|(k, _)| *k == "sched_ext"));
+
+        // GPU temperature uses the hotter of edge/junction and only above 88 C.
+        m.gpus = vec![crate::metrics::GpuInfo {
+            model: "test".to_string(),
+            temp_edge_c: 70.0,
+            temp_junc_c: 89.5,
+            ..Default::default()
+        }];
+        assert!(doctor_issues(&m).iter().any(|(k, _)| *k == "gpu_temp"));
+
+        // NVMe only reports when a temperature was actually read.
+        m.gpus.clear();
+        m.nvmes = vec![crate::metrics::NvmeInfo {
+            name: "nvme0".to_string(),
+            temp_c: None,
+            ..Default::default()
+        }];
+        assert!(!doctor_issues(&m).iter().any(|(k, _)| *k == "nvme_temp"));
+        m.nvmes[0].temp_c = Some(73.0);
+        assert!(doctor_issues(&m).iter().any(|(k, _)| *k == "nvme_temp"));
+
+        // Non-zram swap spill is counted separately from zram.
+        m.nvmes.clear();
+        m.swaps = vec![
+            crate::metrics::SwapTier {
+                kind: "zram".to_string(),
+                path: "/dev/zram0".to_string(),
+                used_bytes: 8 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            crate::metrics::SwapTier {
+                kind: "file".to_string(),
+                path: "/swapfile".to_string(),
+                used_bytes: 0,
+                ..Default::default()
+            },
+        ];
+        assert!(!doctor_issues(&m).iter().any(|(k, _)| *k == "swap_spill"));
+        m.swaps[1].used_bytes = 257 * 1024 * 1024;
+        assert!(doctor_issues(&m).iter().any(|(k, _)| *k == "swap_spill"));
+
+        // IRQ PSI only fires above the floor and only when present.
+        m.swaps.clear();
+        m.psi_irq.present = false;
+        m.psi_irq.some10 = 50.0;
+        assert!(!doctor_issues(&m).iter().any(|(k, _)| *k == "irq_psi"));
+        m.psi_irq.present = true;
+        m.psi_irq.some10 = 5.0;
+        assert!(doctor_issues(&m).iter().any(|(k, _)| *k == "irq_psi"));
+    }
+
+    #[test]
     fn overhead_budget_intervals_match_levels() {
         let mut budget = OverheadBudget::default();
         assert_eq!(budget.aux_interval_ms(), 200);
