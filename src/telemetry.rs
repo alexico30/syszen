@@ -528,6 +528,9 @@ mod tests {
         assert_eq!(fps_only.ring_ft_ms.len(), 1);
     }
 
+    // The reader itself is Linux-only, so the test must be too; otherwise the
+    // Windows test build fails to resolve the symbol.
+    #[cfg(target_os = "linux")]
     #[test]
     fn drm_engine_reader_rejects_invalid_pids_and_absent_devices() {
         assert_eq!(read_drm_fdinfo_engine_ns(0), None);
