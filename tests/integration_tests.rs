@@ -560,9 +560,15 @@ fn cli_doctor_and_report_keep_their_documented_shape() {
     }
     let (rc, stdout, stderr) = run_cli_in(&dir, &["doctor"]);
     assert_eq!(rc, 0, "doctor text succeeds: {stderr}");
+    // The live host decides whether any check warns, and the tag is padded
+    // ("[OK  ]" vs "[OK]"), so match the tag prefix only.
     assert!(
-        stdout.contains("[OK]") || stdout.contains("[WARN]") || stdout.contains("[FAIL]"),
+        stdout.contains("[OK") || stdout.contains("[WARN") || stdout.contains("[FAIL"),
         "doctor text tags each check: {stdout}"
+    );
+    assert!(
+        stdout.contains("config_valid") && stdout.contains("daemon"),
+        "doctor text names its checks: {stdout}"
     );
     let (rc, stdout, stderr) = run_cli_in(&dir, &["report"]);
     assert_eq!(rc, 0, "report succeeds: {stderr}");
