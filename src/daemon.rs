@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 pub fn lock_path() -> PathBuf {
@@ -59,6 +59,13 @@ fn esc(s: &str) -> String {
 }
 
 fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason: &str) {
+    let line = incident_line(m, procs, mode, reason);
+    append_incident_line(&line);
+}
+
+/// Builds one incident record. Kept free of I/O so the JSON contract,
+/// the RSS ordering and the five-process cap can be tested directly.
+fn incident_line(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason: &str) -> String {
     procs.sort_by_key(|p| std::cmp::Reverse(p.rss_kb));
     let mode_str = match mode {
         Mode::Desktop => "desktop",
@@ -110,22 +117,25 @@ fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason
         ));
     }
     line.push_str("]}\n");
-    append_incident_line(&line);
+    line
 }
 
 fn append_incident_line(line: &str) {
-    let path = incidents_path();
+    append_incident_line_to(&incidents_path(), line);
+}
+
+fn append_incident_line_to(path: &Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(meta) = fs::metadata(&path) {
+    if let Ok(meta) = fs::metadata(path) {
         if meta.len() > 512 * 1024 {
-            let mut rotated = path.clone().into_os_string();
+            let mut rotated = path.as_os_str().to_os_string();
             rotated.push(".1");
-            let _ = fs::rename(&path, PathBuf::from(rotated));
+            let _ = fs::rename(path, PathBuf::from(rotated));
         }
     }
-    match OpenOptions::new().create(true).append(true).open(&path) {
+    match OpenOptions::new().create(true).append(true).open(path) {
         Ok(mut f) => {
             let _ = f.write_all(line.as_bytes());
         }
@@ -134,6 +144,10 @@ fn append_incident_line(line: &str) {
 }
 
 fn write_stutter_incident(mode: Mode, inc: &crate::stutter::StutterIncident) {
+    append_incident_line(&(stutter_incident_line(mode, inc) + "\n"));
+}
+
+fn stutter_incident_line(mode: Mode, inc: &crate::stutter::StutterIncident) -> String {
     let mode_str = match mode {
         Mode::Desktop => "desktop",
         Mode::Gaming => "gaming",
@@ -168,7 +182,7 @@ fn write_stutter_incident(mode: Mode, inc: &crate::stutter::StutterIncident) {
         action_json,
         outcome_json,
     );
-    append_incident_line(&(line + "\n"));
+    line
 }
 
 fn doctor_issues(m: &SystemMetrics) -> Vec<(&'static str, String)> {
@@ -997,6 +1011,177 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn incident_metrics() -> SystemMetrics {
+        let mut m = SystemMetrics::default();
+        m.psi_mem.full_total_us = 860;
+        m.psi_io.full_total_us = 5_791_967;
+        m.psi_mem.some10 = 0.86;
+        m.psi_io.some10 = 4.11;
+        m.mem.avail_kb = 10_230_224;
+        m.zram.mem_used_total = 69_001_216;
+        m.vmstat.workingset_refault_anon = 577;
+        m.gpus = vec![crate::metrics::GpuInfo {
+            card: "card0".to_string(),
+            model: "RX 6700".to_string(),
+            vram_total_b: 8_589_934_592,
+            vram_used_b: 1_250_000_000,
+            gpu_busy_pct: 51,
+            temp_edge_c: 46.0,
+            temp_junc_c: 52.0,
+            ..Default::default()
+        }];
+        m.swaps = vec![
+            crate::metrics::SwapTier {
+                kind: "zram".to_string(),
+                path: "/dev/zram0".to_string(),
+                size_bytes: 8 << 30,
+                used_bytes: 69_001_216,
+                priority: 100,
+            },
+            crate::metrics::SwapTier {
+                kind: "file".to_string(),
+                path: "/swapfile".to_string(),
+                size_bytes: 4 << 30,
+                used_bytes: 300 << 20,
+                priority: -2,
+            },
+        ];
+        m
+    }
+
+    fn stub_proc(pid: i32, comm: &str, rss_kb: u64) -> ProcEntry {
+        ProcEntry {
+            pid,
+            ppid: 1,
+            uid: 1000,
+            starttime: 7,
+            comm: comm.to_string(),
+            exe: String::new(),
+            cmdline: String::new(),
+            cgroup: String::new(),
+            state: 'S',
+            rss_kb,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn incident_line_records_the_most_expensive_processes_first() {
+        let m = incident_metrics();
+        let mut procs = vec![
+            stub_proc(1, "small", 10),
+            stub_proc(2, "huge", 900_000),
+            stub_proc(3, "medium", 4_000),
+            stub_proc(4, "p4", 100),
+            stub_proc(5, "p5", 200),
+            stub_proc(6, "p6", 300),
+            stub_proc(7, "dropped", 50),
+        ];
+        let line = incident_line(&m, &mut procs, Mode::Build, "mode_enter_build");
+        assert!(
+            line.ends_with("]}\n"),
+            "procs array and record are closed, newline kept"
+        );
+        assert!(line.contains(r#""mode":"build""#));
+        assert!(line.contains(r#""reason":"mode_enter_build""#));
+        assert!(line.contains(r#""psi_mem_full_total_us":860"#));
+        assert!(line.contains(r#""psi_io_some10":4.11"#));
+        assert!(line.contains(r#""gpu_busy":51"#));
+        assert!(line.contains(r#""gpu_vram_mb":1192"#));
+        assert!(
+            line.contains(r#""gpu_edge_c":46.0"#),
+            "edge temperature is recorded"
+        );
+        // Non-zram swap only: the 300 MiB swapfile, never the zram tier.
+        assert!(
+            line.contains(r#""swap_disk_kb":307200"#),
+            "swapfile counted: {line}"
+        );
+        assert!(
+            !line.contains(r#""swap_disk_kb":369408"#),
+            "zram not double counted"
+        );
+        // Only the five biggest processes survive, ordered by RSS descending:
+        // huge(900000) > medium(4000) > p6(300) > p5(200) > p4(100); the
+        // 50 KiB and 10 KiB entries fall off the end of the cap.
+        let huge = line.find("huge").expect("huge kept");
+        let medium = line.find("medium").expect("medium kept");
+        let p6 = line.find("p6").expect("p6 kept");
+        let p5 = line.find("p5").expect("p5 kept");
+        let p4 = line.find("p4").expect("p4 kept");
+        assert!(
+            huge < medium && medium < p6 && p6 < p5 && p5 < p4,
+            "sorted by rss desc: {line}"
+        );
+        assert!(!line.contains("dropped"), "the 50 KiB entry is capped out");
+        assert!(
+            !line.contains("\"small\""),
+            "the 10 KiB entry is capped out"
+        );
+        let entries = line.matches(r#"{"pid":"#).count();
+        assert_eq!(entries, 5, "exactly five process records: {line}");
+    }
+
+    #[test]
+    fn stutter_incident_line_keeps_numbers_finite_and_action_optional() {
+        let inc = crate::stutter::StutterIncident {
+            t_start_ms: 0,
+            dur_ms: 16_024,
+            peak_stall_ms: 14.52,
+            weighted_shares: [0.9486, 0.0, 0.0, 0.0, 0.0003, 0.0, 0.0],
+            weighted_unknown: 0.0511,
+            confidence: 0.791,
+            target_pid: 6773,
+            target_name: "helium".to_string(),
+            top_cause: "cpu_runqueue_contention".to_string(),
+            action_taken: None,
+            outcome_pct: None,
+        };
+        let line = stutter_incident_line(Mode::Gaming, &inc);
+        assert!(line.starts_with(r#"{"type":"stutter_dna""#));
+        assert!(line.contains(r#""action":null"#), "absent action is null");
+        assert!(line.contains(r#""outcome_pct":null"#));
+        assert!(!line.contains("NaN") && !line.contains("inf"), "{line}");
+
+        let with_action = crate::stutter::StutterIncident {
+            action_taken: Some("cpu_weight_clamp".to_string()),
+            outcome_pct: Some(f64::NAN),
+            ..inc
+        };
+        let line = stutter_incident_line(Mode::Desktop, &with_action);
+        assert!(line.contains(r#""action":"cpu_weight_clamp""#));
+        assert!(
+            line.contains(r#""outcome_pct":null"#),
+            "a non-finite outcome must not leak NaN into the log: {line}"
+        );
+    }
+
+    #[test]
+    fn append_incident_line_rotates_past_the_size_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("syszen-incident-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("incidents.jsonl");
+        fs::write(&path, "x".repeat(512 * 1024 + 1)).unwrap();
+        append_incident_line_to(&path, "{\"fresh\":true}\n");
+        let rotated = dir.join("incidents.jsonl.1");
+        assert!(rotated.exists(), "oversized log is rotated aside");
+        assert_eq!(
+            fs::metadata(&rotated).unwrap().len(),
+            512 * 1024 + 1,
+            "the previous log is preserved intact"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"fresh\":true}\n");
+        append_incident_line_to(&path, "{\"second\":true}\n");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"fresh\":true}\n{\"second\":true}\n",
+            "appends accumulate without rewriting history"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn incidents_are_rate_limited_except_mode_changes() {
