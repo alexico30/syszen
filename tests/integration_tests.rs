@@ -574,6 +574,90 @@ fn cli_doctor_and_report_keep_their_documented_shape() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// The daemon loop is the last big surface no unit test reaches: it opens
+// epoll/signalfd/timerfd, ticks once, writes the runtime JSON and only then
+// proves it shuts down cleanly. Run the real binary in a private runtime dir
+// so the lock, the state files and the exit path are exercised end to end.
+#[test]
+fn daemon_starts_writes_runtime_state_and_stops_on_sigterm() {
+    let dir = temp_dir("daemon-live");
+    let runtime = dir.join("run");
+    let state = dir.join("state");
+    let config = dir.join("cfg");
+    for d in [&runtime, &state, &config.join("syszen")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // Dry run keeps the daemon from mutating any real cgroup on the machine
+    // while still exercising the whole tick and shutdown path.
+    fs::write(
+        config.join("syszen/config"),
+        "dry_run = true\nenable_notify = false\n",
+    )
+    .unwrap();
+
+    let spawn = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
+            .arg("daemon")
+            .arg("--foreground")
+            .args(extra)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_CONFIG_HOME", &config)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn daemon")
+    };
+
+    let child = spawn(&[]);
+    let state_file = runtime.join("syszen-state.json");
+    let mut wrote_state = false;
+    for _ in 0..100 {
+        if state_file.exists() {
+            wrote_state = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        wrote_state,
+        "the first tick must publish the runtime state snapshot"
+    );
+    let snap = fs::read_to_string(&state_file).unwrap();
+    assert!(snap.starts_with('{'), "state snapshot is JSON: {snap}");
+
+    // A second daemon on the same runtime dir must refuse instead of racing.
+    let second = spawn(&[]);
+    let second_out = second.wait_with_output().unwrap();
+    assert_eq!(second_out.status.code(), Some(1), "lock contention exits 1");
+    let stderr = String::from_utf8_lossy(&second_out.stderr);
+    assert!(
+        stderr.contains("another daemon holds"),
+        "second daemon explains the lock: {stderr}"
+    );
+
+    // SIGTERM is the normal stop path: clean exit and no stale state files.
+    let pid = child.id().to_string();
+    let killed = std::process::Command::new("/usr/bin/kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "SIGTERM delivered");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "clean shutdown exit code");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("syszen daemon started"),
+        "startup banner: {log}"
+    );
+    assert!(
+        !state_file.exists(),
+        "a clean shutdown removes the runtime state file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cli_export_html_writes_a_self_contained_bundle() {
     let dir = temp_dir("cli-export");
