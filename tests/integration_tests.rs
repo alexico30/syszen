@@ -268,3 +268,98 @@ fn malformed_external_inputs_do_not_panic() {
     let _ = cfg.validate();
     let _ = StateSnapshot::from_json(&text);
 }
+
+// The CLI is the least-covered surface by unit tests: these cases run the real
+// binary the way a user does, so argument parsing, rendering and exit codes
+// are pinned end to end.
+fn run_cli_in(config_home: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", config_home)
+        .output()
+        .expect("run syszen binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_help_exposes_commands_and_refuses_unknown_ones() {
+    let dir = temp_dir("cli-help");
+    let (rc, stdout, _) = run_cli_in(&dir, &["help"]);
+    assert_eq!(rc, 0);
+    for needle in [
+        "Usage:",
+        "status",
+        "doctor",
+        "config <action>",
+        "completions <sh>",
+    ] {
+        assert!(stdout.contains(needle), "help must mention {needle:?}");
+    }
+    // Linux builds advertise the network subcommand; it is cfg-gated, so only
+    // assert it where the test binary itself is Linux.
+    #[cfg(target_os = "linux")]
+    assert!(stdout.contains("net <action>"), "linux help lists net");
+
+    let (rc, _stdout, stderr) = run_cli_in(&dir, &["definitely-not-a-command"]);
+    assert_eq!(rc, 2, "unknown command exits 2");
+    assert!(
+        stderr.contains("unknown argument") || stderr.contains("unknown command"),
+        "unknown command must be named: {stderr:?}"
+    );
+    assert!(!stderr.contains("panic"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_config_check_accepts_good_values_and_names_bad_ones() {
+    let dir = temp_dir("cli-cfg");
+    let syszen_dir = dir.join("syszen");
+    fs::create_dir_all(&syszen_dir).unwrap();
+    let cfg_path = syszen_dir.join("config");
+
+    fs::write(&cfg_path, "aggressiveness = balanced\n").unwrap();
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["config", "check"]);
+    assert_eq!(rc, 0, "valid config must pass: {stdout}{stderr}");
+    assert!(
+        stdout.contains("OK") || stdout.contains("ok"),
+        "reports OK: {stdout:?}"
+    );
+
+    fs::write(&cfg_path, "aggressiveness = turbo-mode\n").unwrap();
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["config", "check"]);
+    let combined = format!("{stdout}{stderr}").to_lowercase();
+    assert_ne!(rc, 0, "invalid value must be refused: {combined}");
+    assert!(
+        combined.contains("aggressiveness"),
+        "refusal must name the offending key: {combined}"
+    );
+    assert!(!combined.contains("panic"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_status_renders_a_report_and_json_is_stable() {
+    let dir = temp_dir("cli-status");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["status"]);
+    assert_eq!(rc, 0, "status is a one-shot read: {stderr}");
+    assert!(
+        stdout.contains("syszen"),
+        "status prints a banner: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("Mem:") || stdout.contains("Daemon:"),
+        "status prints live sections: {stdout:?}"
+    );
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["status", "--json"]);
+    assert_eq!(rc, 0, "json status succeeds: {stderr}");
+    assert!(
+        stdout.trim_start().starts_with('{'),
+        "json starts with an object"
+    );
+    assert!(stdout.contains('}'), "json is closed");
+    let _ = fs::remove_dir_all(&dir);
+}
