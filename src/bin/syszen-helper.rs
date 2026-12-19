@@ -2081,6 +2081,197 @@ mod tests {
         assert_eq!(parse_thp_defrag_mode("always defer"), None);
     }
 
+    /// Builds a root that matches the real sysfs layout HwPaths::test expects:
+    /// policies live directly under `cpufreq/policyN`, and `cardN/device` is a
+    /// symlink into the PCI device tree.
+    fn real_layout_root(root: &Path) -> (PathBuf, PathBuf) {
+        let epp = root.join("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference");
+        write_file(&epp, "performance\n");
+        let gpu = root.join("sys/devices/pci0000:00/0000:03:00.0");
+        write_file(&gpu.join("vendor"), "0x1002\n");
+        write_file(&gpu.join("power_dpm_force_performance_level"), "manual\n");
+        write_file(
+            &gpu.join("pp_power_profile_mode"),
+            "0 BOOTUP_DEFAULT:\n1 3D_FULL_SCREEN*:\n",
+        );
+        let card = root.join("sys/class/drm/card0");
+        fs::create_dir_all(&card).unwrap();
+        std::os::unix::fs::symlink(&gpu, card.join("device")).unwrap();
+        write_file(&root.join("proc/sys/vm/watermark_scale_factor"), "50\n");
+        write_file(
+            &root.join("sys/kernel/mm/transparent_hugepage/defrag"),
+            "always defer [defer+madvise] madvise never\n",
+        );
+        (epp, gpu)
+    }
+
+    #[test]
+    fn savers_capture_the_original_hardware_state_once() {
+        let root = temp_root("savers");
+        let (epp, gpu) = real_layout_root(&root);
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+
+        guard.ensure_epp_saved();
+        assert!(guard.epp_saved);
+        assert_eq!(guard.saved_epp.len(), 1);
+        assert_eq!(guard.saved_epp[0].0, epp);
+        assert_eq!(guard.saved_epp[0].1, "performance");
+        assert!(guard.saved_epp[0].2.is_empty(), "nothing written yet");
+
+        guard.ensure_gpu_saved();
+        assert!(guard.gpu_saved);
+        assert_eq!(guard.saved_gpu.len(), 1);
+        assert_eq!(guard.saved_gpu[0].0, gpu);
+        assert_eq!(guard.saved_gpu[0].1, "manual");
+        assert_eq!(guard.saved_gpu[0].2, "1", "starred profile index");
+
+        guard.ensure_watermark_saved();
+        assert!(guard.watermark_saved);
+        assert_eq!(guard.saved_watermark.as_deref(), Some("50"));
+
+        guard.ensure_thp_saved();
+        assert!(guard.thp_saved);
+        assert_eq!(guard.saved_thp_defrag.as_deref(), Some("defer+madvise"));
+
+        // A second pass must not duplicate entries or lose the originals.
+        guard.ensure_epp_saved();
+        guard.ensure_gpu_saved();
+        guard.ensure_watermark_saved();
+        guard.ensure_thp_saved();
+        assert_eq!(guard.saved_epp.len(), 1);
+        assert_eq!(guard.saved_gpu.len(), 1);
+        assert_eq!(guard.saved_watermark.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn savers_report_absence_when_hardware_is_unavailable() {
+        let root = temp_root("no-hw");
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.ensure_epp_saved();
+        guard.ensure_gpu_saved();
+        guard.ensure_watermark_saved();
+        guard.ensure_thp_saved();
+        // epp_saved/gpu_saved only record that the save pass ran; the
+        // watermark/thp flags mirror whether an original was captured.
+        assert!(guard.saved_epp.is_empty(), "no policy wrote a preference");
+        assert!(guard.saved_gpu.is_empty(), "no AMD card under the prefix");
+        assert!(guard.saved_watermark.is_none());
+        assert!(!guard.watermark_saved);
+        assert!(guard.saved_thp_defrag.is_none());
+        assert!(!guard.thp_saved);
+    }
+
+    #[test]
+    fn journal_snapshot_covers_only_what_we_wrote() {
+        let root = temp_root("snapshot");
+        let (epp, gpu) = real_layout_root(&root);
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        assert!(guard.journal_snapshot().is_none(), "nothing saved yet");
+
+        guard.ensure_epp_saved();
+        guard.ensure_watermark_saved();
+        assert!(
+            guard.journal_snapshot().is_none(),
+            "saved but unwritten must not be journaled"
+        );
+
+        guard.saved_epp[0].2 = vec!["powersave".to_owned()];
+        let snapshot = guard.journal_snapshot().expect("our write is journaled");
+        assert_eq!(snapshot.boot_id, TEST_BOOT_ID);
+        assert_eq!(
+            snapshot.epp,
+            vec![(epp, "performance".to_owned(), vec!["powersave".to_owned()])]
+        );
+        assert!(snapshot.gpu.is_empty());
+        assert!(
+            snapshot.watermark.is_none(),
+            "unwritten watermark is dropped"
+        );
+        assert!(snapshot.thp.is_none());
+
+        // A gpu write is journaled with both of its written knobs.
+        guard.saved_gpu.push((
+            gpu,
+            "manual".to_owned(),
+            "1".to_owned(),
+            vec!["auto".to_owned()],
+            Vec::new(),
+        ));
+        let snapshot = guard.journal_snapshot().expect("gpu write is journaled");
+        assert_eq!(snapshot.gpu.len(), 1);
+        assert_eq!(snapshot.gpu[0].3, vec!["auto".to_owned()]);
+        assert!(snapshot.gpu[0].4.is_empty());
+    }
+
+    #[test]
+    fn sync_journal_requires_a_boot_id_and_cleans_up_after_itself() {
+        let root = temp_root("sync");
+        let (_epp, _gpu) = real_layout_root(&root);
+        let journal = root.join("state/hw-state");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        guard.ensure_epp_saved();
+        guard.saved_epp[0].2 = vec!["powersave".to_owned()];
+        assert!(guard.sync_journal().is_ok());
+        let text = fs::read_to_string(&journal).expect("journal written");
+        assert!(text.starts_with("syszen-hw 1\n"), "{text}");
+        assert!(text.contains(TEST_BOOT_ID), "{text}");
+        assert!(
+            !journal.with_extension("tmp").exists(),
+            "tmp file is renamed away"
+        );
+
+        // Nothing new to record: the cached bytes mean no rewrite happens.
+        assert!(guard.sync_journal().is_ok());
+
+        // Dropping our ownership of the write removes the journal again.
+        guard.saved_epp.clear();
+        assert!(guard.journal_snapshot().is_none());
+        assert!(guard.sync_journal().is_ok());
+        assert!(!journal.exists(), "journal removed when nothing is held");
+
+        // An unknown boot id is fatal instead of guessing.
+        let mut bad = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+        bad.paths.boot_id = None;
+        bad.ensure_epp_saved();
+        bad.saved_epp[0].2 = vec!["powersave".to_owned()];
+        let error = bad.sync_journal().expect_err("boot id is mandatory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn dma_latency_clamps_the_dose_and_reuses_the_open_fd() {
+        let root = temp_root("dma");
+        let path = root.join("dev/cpu_dma_latency");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0u8; 4]).unwrap();
+        let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+
+        assert!(
+            guard.apply_dma_latency(50_000).is_ok(),
+            "clamped, not rejected"
+        );
+        let stored = fs::read(&path).unwrap();
+        assert_eq!(i32::from_ne_bytes(stored[..4].try_into().unwrap()), 1000);
+        let fd = guard.dma_latency_fd.as_ref().map(|fd| fd.as_raw_fd());
+        assert!(fd.is_some(), "the request fd is kept open");
+
+        assert!(guard.apply_dma_latency(-7).is_ok());
+        // A regular file advances its offset, so the newest dose is the tail;
+        // the real /dev/cpu_dma_latency is a char device that replaces instead.
+        let stored = fs::read(&path).unwrap();
+        assert_eq!(
+            i32::from_ne_bytes(stored[stored.len() - 4..].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            guard.dma_latency_fd.as_ref().map(|fd| fd.as_raw_fd()),
+            fd,
+            "the second write reuses the same fd"
+        );
+    }
+
     #[test]
     fn restore_guard_preserves_external_changes() {
         let written = vec!["performance".to_owned()];
