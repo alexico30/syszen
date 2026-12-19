@@ -1435,6 +1435,36 @@ mod tests {
     }
 
     #[test]
+    fn body_write_due_honours_force_interval_and_the_heartbeat() {
+        // force always writes, even when nothing changed and no time passed.
+        assert!(body_write_due(true, 1_000, 1_000, 5_000, 7, 7));
+        // Inside the window nothing happens without force.
+        assert!(!body_write_due(false, 3_000, 1_000, 5_000, 9, 7));
+        // The window elapsed and the body changed: write now.
+        assert!(body_write_due(false, 6_000, 1_000, 5_000, 9, 7));
+        // Same body inside 30 s: skip, so idle ticks do not rewrite the file.
+        assert!(!body_write_due(false, 6_000, 1_000, 5_000, 7, 7));
+        // Same body past the 30 s heartbeat: write anyway to prove liveness.
+        assert!(body_write_due(false, 31_000, 1_000, 5_000, 7, 7));
+        // A clock that jumps backwards must not look like a huge elapsed time.
+        assert!(!body_write_due(false, 500, 1_000, 5_000, 9, 7));
+    }
+
+    #[test]
+    fn epoll_timeout_stays_inside_the_busy_loop_and_poll_bounds() {
+        // A deadline 3 s ahead yields a 3 s epoll timeout.
+        assert_eq!(epoll_timeout_ms(1_000, 4_000, None, 1_000), 3_000);
+        // A deadline in the past never becomes zero, which would spin.
+        assert_eq!(epoll_timeout_ms(10_000, 9_000, None, 10_000), 50);
+        // The watchdog caps a far-future timer at ten seconds.
+        assert_eq!(epoll_timeout_ms(0, 999_000, None, 0), 10_000);
+        // A pending debounce deadline narrows the wait.
+        assert_eq!(epoll_timeout_ms(0, 9_000, Some(1_200), 0), 1_200);
+        // A pending deadline far past the watchdog cap still respects the cap.
+        assert_eq!(epoll_timeout_ms(0, 60_000, Some(59_000), 0), 10_000);
+    }
+
+    #[test]
     fn overhead_budget_intervals_match_levels() {
         let mut budget = OverheadBudget::default();
         assert_eq!(budget.aux_interval_ms(), 200);
