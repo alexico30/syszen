@@ -341,6 +341,183 @@ fn cli_config_check_accepts_good_values_and_names_bad_ones() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Runs the real binary with an isolated config *and* state home, so that
+/// incident-history commands never touch the developer's own logs.
+fn run_cli_state(
+    config_home: &std::path::Path,
+    state_home: &std::path::Path,
+    args: &[&str],
+) -> (i32, String, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_STATE_HOME", state_home)
+        .output()
+        .expect("run syszen binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn write_incident_log(state_home: &std::path::Path, lines: &[&str]) {
+    let dir = state_home.join("syszen");
+    fs::create_dir_all(&dir).expect("create state dir");
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    fs::write(dir.join("incidents.jsonl"), body).expect("write incidents");
+}
+
+#[test]
+fn cli_completions_emit_a_script_per_supported_shell() {
+    let dir = temp_dir("cli-completions");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["completions", "bash"]);
+    assert_eq!(rc, 0, "bash completions: {stderr}");
+    assert!(stdout.contains("_syszen()"), "bash function: {stdout:?}");
+    assert!(
+        stdout.contains("complete -F _syszen syszen"),
+        "bash registration"
+    );
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["completions", "zsh"]);
+    assert_eq!(rc, 0, "zsh completions: {stderr}");
+    assert!(stdout.starts_with("#compdef syszen"), "zsh header");
+    assert!(stdout.contains("_describe 'command'"));
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["completions", "fish"]);
+    assert_eq!(rc, 0, "fish completions: {stderr}");
+    assert!(
+        stdout.contains("complete -c syszen -n '__fish_use_subcommand' -a 'status'"),
+        "fish status completion: {stdout:?}"
+    );
+    let (rc, _stdout, stderr) = run_cli_in(&dir, &["completions", "tcsh"]);
+    assert_eq!(rc, 2, "unsupported shell is an error");
+    assert!(
+        stderr.contains("unsupported shell 'tcsh'"),
+        "names the rejected shell: {stderr:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_config_init_writes_once_and_overwrites_only_with_apply() {
+    let dir = temp_dir("cli-config-init");
+    let path = dir.join("syszen/config");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["config", "init"]);
+    assert_eq!(rc, 0, "first init: {stderr}");
+    assert!(stdout.contains("wrote default config"), "reports the write");
+    let body = fs::read_to_string(&path).expect("config file exists");
+    assert!(
+        body.contains("aggressiveness"),
+        "default config documents aggressiveness"
+    );
+    let before = body.clone();
+    let (rc, stdout, _stderr) = run_cli_in(&dir, &["config", "init"]);
+    assert_eq!(rc, 0, "second init is a no-op, not an error");
+    assert!(
+        stdout.contains("already exists"),
+        "second init explains why nothing happened: {stdout:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before, "file untouched");
+    fs::write(&path, "aggressiveness = balanced\n").unwrap();
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["config", "init", "--apply"]);
+    assert_eq!(rc, 0, "init --apply: {stderr}");
+    assert!(stdout.contains("wrote default config"));
+    let body = fs::read_to_string(&path).unwrap();
+    assert!(
+        body.contains("aggressiveness") && body != "aggressiveness = balanced\n",
+        "apply replaces the file with the rendered default"
+    );
+    let (rc, _stdout, stderr) = run_cli_in(&dir, &["config", "bogus"]);
+    assert_eq!(rc, 2, "unknown config action is rejected");
+    assert!(stderr.contains("unknown subcommand 'bogus'"), "{stderr:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_history_and_explain_are_honest_about_missing_and_present_logs() {
+    let dir = temp_dir("cli-history");
+    let state = dir.join("state");
+    let (rc, stdout, stderr) = run_cli_state(&dir, &state, &["history"]);
+    assert_eq!(rc, 0, "history without a log is not an error: {stderr}");
+    assert!(
+        stdout.contains("no incidents recorded"),
+        "history says so plainly: {stdout:?}"
+    );
+    let (rc, stdout, _stderr) = run_cli_state(&dir, &state, &["history", "--json"]);
+    assert_eq!(rc, 0);
+    assert_eq!(stdout.trim(), r#"{"incidents":[]}"#);
+    let (rc, stdout, _stderr) = run_cli_state(&dir, &state, &["explain", "last"]);
+    assert_eq!(rc, 0, "explain without a log is not an error");
+    assert!(stdout.contains("no incidents recorded"), "{stdout:?}");
+
+    write_incident_log(
+        &state,
+        &[
+            r#"{"ts":100,"mode":"build","reason":"mode_enter_build","psi_mem_full_total_us":860,"psi_io_full_total_us":5791967,"psi_mem_some10":0.9,"psi_io_some10":0.4,"mem_avail_kb":10230224,"zram_used_kb":67384,"swap_disk_kb":300000,"refault_anon":577,"gpu_busy":51,"gpu_vram_mb":1192,"procs":[{"pid":6389,"comm":"worker","rss_kb":916408}]}"#,
+            r#"{"ts":200,"mode":"gaming","reason":"mode_enter_gaming","psi_mem_full_total_us":10,"psi_io_full_total_us":20,"mem_avail_kb":2097152,"zram_used_kb":1024,"swap_disk_kb":0,"refault_anon":1,"gpu_busy":77,"gpu_vram_mb":4096,"procs":[]}"#,
+        ],
+    );
+    let (rc, stdout, stderr) = run_cli_state(&dir, &state, &["history", "--json"]);
+    assert_eq!(rc, 0, "{stderr}");
+    assert!(
+        stdout.contains(r#""total":2"#),
+        "counts both rows: {stdout:?}"
+    );
+    assert!(stdout.contains(r#""mode":"gaming""#));
+
+    let (rc, stdout, stderr) = run_cli_state(&dir, &state, &["explain", "last"]);
+    assert_eq!(rc, 0, "{stderr}");
+    assert!(
+        stdout.contains("syszen incident explain [ts=200]"),
+        "explain renders the newest row: {stdout:?}"
+    );
+    assert!(stdout.contains("Mode      : gaming"));
+    assert!(
+        stdout.contains("Available RAM tight") || stdout.contains("healthy headroom"),
+        "diagnosis paragraph is chosen from the row: {stdout:?}"
+    );
+
+    let (rc, stdout, _stderr) = run_cli_state(&dir, &state, &["explain", "last", "--json"]);
+    assert_eq!(rc, 0);
+    assert!(
+        stdout.trim_start().starts_with(r#"{"ts":200"#),
+        "json explain echoes the raw record: {stdout:?}"
+    );
+
+    let (rc, stdout, stderr) = run_cli_state(&dir, &state, &["explain", "build"]);
+    assert_eq!(rc, 0, "substring filter finds the older row: {stderr}");
+    assert!(stdout.contains("[ts=100]"), "{stdout:?}");
+
+    let (rc, _stdout, stderr) = run_cli_state(&dir, &state, &["explain", "no-such-hit"]);
+    assert_eq!(rc, 1, "a filter that matches nothing fails loudly");
+    assert!(stderr.contains("no incident matching"), "{stderr:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_clean_refuses_an_invalid_home_and_reports_dry_run() {
+    let dir = temp_dir("cli-clean");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
+        .args(["clean"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("HOME", "relative/path")
+        .output()
+        .expect("run syszen clean");
+    assert_eq!(out.status.code(), Some(2), "invalid HOME is refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("HOME is empty, relative"), "{stderr:?}");
+    let (rc, stdout, stderr) = run_cli_in(&dir, &["clean"]);
+    assert_eq!(rc, 0, "dry-run clean on a real HOME: {stderr}");
+    assert!(
+        stdout.contains("syszen clean (dry-run; pass --apply to delete)"),
+        "dry-run is announced: {stdout:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cli_status_renders_a_report_and_json_is_stable() {
     let dir = temp_dir("cli-status");
