@@ -4233,6 +4233,168 @@ mod linux_impl {
             rolled_back.qdisc = MechanismState::Degraded;
             assert!(rolled_back.any_degraded());
         }
+
+        #[test]
+        fn mechanism_state_labels_roundtrip_and_touched_classes() {
+            for state in [
+                MechanismState::Pending,
+                MechanismState::Applying,
+                MechanismState::Applied,
+                MechanismState::RollingBack,
+                MechanismState::Restored,
+                MechanismState::Degraded,
+                MechanismState::Skipped,
+            ] {
+                assert_eq!(MechanismState::parse(state.as_str()), Some(state));
+            }
+            assert_eq!(MechanismState::parse("unknown"), None);
+            assert_eq!(MechanismState::parse(""), None);
+
+            // Touched means "the helper may already have mutated this object", so
+            // restore must probe it. Pending, Restored and Skipped must not be.
+            for state in [
+                MechanismState::Applying,
+                MechanismState::Applied,
+                MechanismState::RollingBack,
+                MechanismState::Degraded,
+            ] {
+                assert!(state.touched(), "{} must be touched", state.as_str());
+            }
+            for state in [
+                MechanismState::Pending,
+                MechanismState::Restored,
+                MechanismState::Skipped,
+            ] {
+                assert!(!state.touched(), "{} must not be touched", state.as_str());
+            }
+        }
+
+        #[test]
+        fn ownership_and_pending_progress_follow_the_actual_mechanisms() {
+            let mut desired = sample_desired();
+            // sample_desired() steers RPS, so start from a state that owns
+            // nothing and turn each mechanism on one at a time.
+            desired.rps_mask = 0;
+            desired.wifi_latency = false;
+            let mut before = BeforeState::default();
+            assert!(!MechanismProgress::owned(Mechanism::Nft, &desired, &before));
+            assert!(!MechanismProgress::owned(
+                Mechanism::Qdisc,
+                &desired,
+                &before
+            ));
+            assert!(!MechanismProgress::owned(Mechanism::Rps, &desired, &before));
+            assert!(!MechanismProgress::owned(
+                Mechanism::Wifi,
+                &desired,
+                &before
+            ));
+            assert!(!MechanismProgress::owned(
+                Mechanism::Ingress,
+                &desired,
+                &before
+            ));
+
+            // Wi-Fi is only owned when we actually turned power save off; a
+            // desired flag alone must never claim we changed the radio.
+            desired.wifi_latency = true;
+            before.wifi_before = None;
+            assert!(!MechanismProgress::owned(
+                Mechanism::Wifi,
+                &desired,
+                &before
+            ));
+            before.wifi_before = Some(false);
+            assert!(!MechanismProgress::owned(
+                Mechanism::Wifi,
+                &desired,
+                &before
+            ));
+            before.wifi_before = Some(true);
+            assert!(MechanismProgress::owned(Mechanism::Wifi, &desired, &before));
+
+            // RPS follows the mask, not a bare steering flag.
+            assert!(!MechanismProgress::owned(Mechanism::Rps, &desired, &before));
+            desired.rps_mask = 0xf0;
+            assert!(MechanismProgress::owned(Mechanism::Rps, &desired, &before));
+            desired.rps_mask = 0;
+
+            before.nft_owned = true;
+            before.qdisc = Some(sample_qdisc_snapshot());
+            before.ingress_owned = true;
+            assert!(MechanismProgress::owned(Mechanism::Nft, &desired, &before));
+            assert!(MechanismProgress::owned(
+                Mechanism::Qdisc,
+                &desired,
+                &before
+            ));
+            assert!(MechanismProgress::owned(
+                Mechanism::Ingress,
+                &desired,
+                &before
+            ));
+
+            // pending_for mirrors ownership exactly: owned → Pending,
+            // unowned → Skipped, so restore never probes an untouched object.
+            let progress = MechanismProgress::pending_for(&desired, &before);
+            assert_eq!(progress.nft, MechanismState::Pending);
+            assert_eq!(progress.qdisc, MechanismState::Pending);
+            assert_eq!(progress.rps, MechanismState::Skipped);
+            assert_eq!(progress.wifi, MechanismState::Pending);
+            assert_eq!(progress.ingress, MechanismState::Pending);
+
+            // for_phase only promotes owned entries and keeps those we never
+            // touched at Skipped.
+            let applied = MechanismProgress::for_phase(&desired, &before, "applied");
+            assert_eq!(applied.rps, MechanismState::Skipped);
+            assert_eq!(applied.nft, MechanismState::Applied);
+            let restored = MechanismProgress::for_phase(&desired, &before, "rolled_back");
+            assert_eq!(restored.nft, MechanismState::Restored);
+            assert_eq!(restored.rps, MechanismState::Skipped);
+            let prepared = MechanismProgress::for_phase(&desired, &before, "prepared");
+            assert_eq!(prepared.nft, MechanismState::Pending);
+            // Legacy journals infer the same shape from the phase.
+            let legacy = MechanismProgress::legacy_for(&desired, &before, "degraded");
+            assert_eq!(legacy.nft, MechanismState::Applied);
+            assert_eq!(legacy.rps, MechanismState::Skipped);
+        }
+
+        #[test]
+        fn entries_expose_every_mechanism_in_a_stable_order() {
+            let mut progress =
+                MechanismProgress::pending_for(&sample_desired(), &BeforeState::default());
+            let order: Vec<Mechanism> = progress.entries().iter().map(|(m, _)| *m).collect();
+            assert_eq!(
+                order,
+                vec![
+                    Mechanism::Nft,
+                    Mechanism::Qdisc,
+                    Mechanism::Rps,
+                    Mechanism::Wifi,
+                    Mechanism::Ingress,
+                ]
+            );
+            for (mechanism, _) in progress.entries() {
+                progress.set(mechanism, MechanismState::Applied);
+            }
+            assert!(progress
+                .entries()
+                .iter()
+                .all(|(_, state)| *state == MechanismState::Applied));
+            assert!(!progress.any_degraded());
+            progress.set(Mechanism::Ingress, MechanismState::Degraded);
+            assert!(progress.any_degraded());
+            // mark_owned leaves Skipped entries alone even when it sweeps the rest.
+            let mut unowned = sample_desired();
+            unowned.rps_mask = 0;
+            let mut with_skips =
+                MechanismProgress::for_phase(&unowned, &BeforeState::default(), "prepared");
+            with_skips.mark_owned(MechanismState::Restored);
+            assert!(with_skips
+                .entries()
+                .iter()
+                .all(|(_, state)| *state == MechanismState::Skipped));
+        }
     }
 }
 
