@@ -540,6 +540,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_time_comparison_fails_on_any_difference() {
+        let key = b"deadbeefcafebabe0123456789abcdef";
+        assert!(constant_time_eq(key, key));
+        assert!(!constant_time_eq(key, b"deadbeefcafebabe0123456789abcdeX"));
+        assert!(!constant_time_eq(key, b"eadbeefcafebabe0123456789abcdef"));
+        assert!(!constant_time_eq(key, b"short"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn script_json_escape_neutralises_html_breakouts() {
+        let out = escape_script_json(r#"</script><script>alert(1)</script>"#);
+        assert!(
+            !out.contains("</script>"),
+            "closing tag must be escaped: {out}"
+        );
+        assert!(out.contains(r"\u003c"));
+        assert!(out.contains(r"\u003e"));
+        assert!(out.contains(r"\u002f"));
+        assert!(escape_script_json("a&b").contains(r"\u0026"));
+        assert_eq!(escape_script_json("plain"), "plain");
+    }
+
+    #[test]
+    fn percent_decode_rejects_truncated_and_invalid_sequences() {
+        assert_eq!(percent_decode_once("a%20b").as_deref(), Some("a b"));
+        assert_eq!(percent_decode_once("plain"), Some("plain".to_string()));
+        assert_eq!(percent_decode_once("%zz"), None);
+        assert_eq!(percent_decode_once("%2"), None);
+        assert_eq!(percent_decode_once("%"), None);
+        // A raw % at the very end leaves no room for two hex digits.
+        assert_eq!(percent_decode_once("abc%"), None);
+        // Valid UTF-8 only: a lone continuation byte must be rejected.
+        assert_eq!(percent_decode_once("%80"), None);
+        assert_eq!(percent_decode_once("%c3%a9"), Some("\u{e9}".to_string()));
+    }
+
+    #[test]
+    fn json_payload_readers_reject_non_objects_and_use_the_fallback() {
+        let dir = std::env::temp_dir().join(format!("syszen-webui-payload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        assert_eq!(read_json_or(&path, "\"fallback\""), "\"fallback\"");
+        fs::write(&path, "  {\\\"v\\\":1}  ").unwrap();
+        assert_eq!(read_json_or(&path, "never"), "{\\\"v\\\":1}");
+        fs::write(&path, "not an object").unwrap();
+        assert_eq!(read_json_or(&path, "fallback"), "fallback");
+        fs::write(&path, "[array]").unwrap();
+        assert_eq!(read_json_or(&path, "fallback"), "fallback");
+
+        // Payload builders read live host state, so only the JSON shape is
+        // asserted here: an object for telemetry, a combined object with the
+        // documented top-level keys.
+        let telemetry = build_telemetry_payload();
+        assert!(telemetry.starts_with('{') && telemetry.ends_with('}'));
+        assert!(telemetry.contains("\"risk\""));
+        let combined = build_combined_event_payload();
+        assert!(combined.starts_with(r#"{"state":"#));
+        for key in ["\"stutter\":", "\"policy\":", "\"telemetry\":"] {
+            assert!(combined.contains(key), "combined payload missing {key}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn http_security_rejects_rebinding_csrf_traversal_and_bad_tokens() {
         let tok = "deadbeefcafebabe0123456789abcdef";
         // DNS rebinding Host rejected
