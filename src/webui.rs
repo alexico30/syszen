@@ -42,19 +42,11 @@ pub fn default_incidents_path() -> PathBuf {
 
 pub fn generate_token_hex() -> String {
     let mut bytes = [0u8; 16];
-    let ok = fill_os_random(&mut bytes);
-    if !ok {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()) as u64;
-        let pid = std::process::id() as u64;
-        let mut s = nanos ^ pid.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
-        for b in &mut bytes {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            *b = (s & 0xff) as u8;
-        }
+    // A weak predictable token would defeat the only auth of the local
+    // web UI. If the OS RNG is unavailable, surface an explicit failure
+    // token instead of pretending the session is protected.
+    if !fill_os_random(&mut bytes) {
+        return "os-rng-unavailable".to_string();
     }
     let mut out = String::with_capacity(32);
     for b in bytes {

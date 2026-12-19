@@ -1112,13 +1112,19 @@ enum JsonValue {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
+
+// Untrusted `tc -j` output: bound nesting so a hostile or corrupt payload
+// cannot exhaust the stack of the single helper thread.
+const JSON_MAX_DEPTH: usize = 32;
 
 impl<'a> JsonParser<'a> {
     fn parse(text: &'a str) -> Option<JsonValue> {
         let mut parser = Self {
             bytes: text.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let value = parser.value()?;
         parser.whitespace();
@@ -1161,8 +1167,19 @@ impl<'a> JsonParser<'a> {
 
     fn value(&mut self) -> Option<JsonValue> {
         match self.peek()? {
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' | b'[' => {
+                if self.depth >= JSON_MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let value = if self.bytes[self.pos] == b'{' {
+                    self.object()
+                } else {
+                    self.array()
+                };
+                self.depth -= 1;
+                value
+            }
             b'"' => self.string().map(JsonValue::String),
             b't' => self.literal("true", JsonValue::Bool(true)),
             b'f' => self.literal("false", JsonValue::Bool(false)),
@@ -3001,8 +3018,10 @@ impl NetHelper {
         }
         let before = match snapshot_before(&desired) {
             Ok(before) => before,
+            // A foreign-object refusal (EOPNOTSUPP) never mutated anything,
+            // so it must not be reported as degraded state to recover.
             Err((errno, message)) => {
-                return NetGuardResponse::err(errno, false, errno == EOPNOTSUPP, message);
+                return NetGuardResponse::err(errno, false, false, message);
             }
         };
         let progress = MechanismProgress::pending_for(&desired, &before);
@@ -3590,6 +3609,41 @@ mod tests {
         assert_eq!(
             parse_qdisc_snapshot("not json"),
             Err(QdiscSnapshotError::Parse)
+        );
+    }
+
+    // Untrusted tc output must not be able to blow the helper stack.
+    #[test]
+    fn json_parser_bounds_nesting_depth() {
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(JSON_MAX_DEPTH + 8),
+            "]".repeat(JSON_MAX_DEPTH + 8)
+        );
+        assert_eq!(JsonParser::parse(&deep), None);
+        let shallow = format!(
+            "{}1{}",
+            "[".repeat(JSON_MAX_DEPTH - 2),
+            "]".repeat(JSON_MAX_DEPTH - 2)
+        );
+        assert!(JsonParser::parse(&shallow).is_some());
+        // A duplicate key is ambiguous and must not silently win.
+        assert_eq!(
+            JsonParser::parse(r#"{"a":1,"a":2}"#),
+            Some(JsonValue::Object(vec![
+                ("a".to_string(), JsonValue::Number(1)),
+                ("a".to_string(), JsonValue::Number(2)),
+            ]))
+        );
+        assert_eq!(
+            json_get(
+                &[
+                    ("a".to_string(), JsonValue::Number(1)),
+                    ("a".to_string(), JsonValue::Number(2))
+                ],
+                "a"
+            ),
+            None
         );
     }
 

@@ -1277,6 +1277,9 @@ impl CgroupManager {
             .unwrap_or(100);
         let uclamp_min_x1000 = read_trim(&dir, "cpu.uclamp.min")
             .and_then(|s| s.parse::<f64>().ok())
+            // Kernel reads are plain numbers, but never trust a float:
+            // NaN/inf or negatives would truncate to garbage.
+            .filter(|f| f.is_finite() && *f >= 0.0)
             .map(|f| (f * 1000.0).round() as u32)
             .unwrap_or(0);
         let io_weight = read_trim(&dir, "io.weight")
