@@ -5,7 +5,6 @@
 #[cfg(target_os = "linux")]
 mod linux_impl {
 
-
     use std::fmt::Write as FmtWrite;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Read, Write};
@@ -18,15 +17,15 @@ mod linux_impl {
     use std::time::{Duration, Instant};
 
     use syszen::net::{
-        decode_net_request, encode_net_response, valid_scope_path, NetGuardCommand, NetGuardDesired,
-        NetGuardResponse, NET_HELPER_SOCKET_PATH, NET_MAX_REQUEST_BYTES,
+        decode_net_request, encode_net_response, valid_scope_path, NetGuardCommand,
+        NetGuardDesired, NetGuardResponse, NET_HELPER_SOCKET_PATH, NET_MAX_REQUEST_BYTES,
     };
     use syszen::procfs::{read_pid_session_id, read_pid_starttime, read_pid_uid};
     use syszen::sys::{
         current_euid, kill_process_group_raw, peer_cred, poll_readiness, read_nonblocking,
-        seqpacket_accept, seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd, set_fd_nonblocking,
-        write_nonblocking, Epoll, EpollEvent, PollFd, SignalFd, UCred, EPOLLERR, EPOLLHUP, EPOLLIN,
-        O_NOFOLLOW, POLLIN, POLLOUT, SIGINT, SIGTERM,
+        seqpacket_accept, seqpacket_listen, seqpacket_recv_fd, seqpacket_send_fd,
+        set_fd_nonblocking, write_nonblocking, Epoll, EpollEvent, PollFd, SignalFd, UCred,
+        EPOLLERR, EPOLLHUP, EPOLLIN, O_NOFOLLOW, POLLIN, POLLOUT, SIGINT, SIGTERM,
     };
 
     const TOKEN_LISTEN: u64 = 1;
@@ -1006,7 +1005,8 @@ mod linux_impl {
                 Self::Fq { params, .. } => {
                     default_qdisc == Some("fq")
                         && mtu.is_some_and(|mtu| {
-                            (68..=65_536).contains(&mtu) && **params == FqParams::kernel_default(mtu)
+                            (68..=65_536).contains(&mtu)
+                                && **params == FqParams::kernel_default(mtu)
                         })
                 }
             }
@@ -1345,9 +1345,9 @@ mod linux_impl {
         optional: &[&str],
     ) -> bool {
         required.iter().all(|key| json_get(entries, key).is_some())
-            && entries
-                .iter()
-                .all(|(key, _)| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+            && entries.iter().all(|(key, _)| {
+                required.contains(&key.as_str()) || optional.contains(&key.as_str())
+            })
     }
 
     fn json_u64(value: &JsonValue) -> Option<u64> {
@@ -1374,7 +1374,8 @@ mod linux_impl {
     // tc -j -d qdisc show dev <iface>: exactly one root entry, known kind,
     // exactly the documented option keys, values within restorable ranges.
     fn parse_qdisc_snapshot(output: &str) -> Result<QdiscSnapshot, QdiscSnapshotError> {
-        let JsonValue::Array(objects) = JsonParser::parse(output).ok_or(QdiscSnapshotError::Parse)?
+        let JsonValue::Array(objects) =
+            JsonParser::parse(output).ok_or(QdiscSnapshotError::Parse)?
         else {
             return Err(QdiscSnapshotError::Parse);
         };
@@ -1525,7 +1526,9 @@ mod linux_impl {
         )
     }
 
-    fn current_qdisc_snapshot(interface: &str) -> Option<Result<QdiscSnapshot, QdiscSnapshotError>> {
+    fn current_qdisc_snapshot(
+        interface: &str,
+    ) -> Option<Result<QdiscSnapshot, QdiscSnapshotError>> {
         match qdisc_json_probe(interface) {
             ObjectProbe::Present(output) => Some(parse_qdisc_snapshot(&output)),
             _ => None,
@@ -1581,7 +1584,9 @@ mod linux_impl {
             &args(&["list", "table", "inet", "syszen_net"]),
             &["No such file or directory", "does not exist"],
         ) {
-            ObjectProbe::Present(output) if nft_output_matches(&output) => ObjectProbe::Present(output),
+            ObjectProbe::Present(output) if nft_output_matches(&output) => {
+                ObjectProbe::Present(output)
+            }
             ObjectProbe::Present(_) => ObjectProbe::Foreign,
             probe => probe,
         }
@@ -1593,7 +1598,9 @@ mod linux_impl {
             &args(&["-details", "link", "show", "dev", IFB_NAME]),
             &["does not exist", "Cannot find device"],
         ) {
-            ObjectProbe::Present(output) if output.contains(IFB_ALIAS) => ObjectProbe::Present(output),
+            ObjectProbe::Present(output) if output.contains(IFB_ALIAS) => {
+                ObjectProbe::Present(output)
+            }
             ObjectProbe::Present(_) => ObjectProbe::Foreign,
             probe => probe,
         }
@@ -2022,9 +2029,10 @@ mod linux_impl {
         // ifindex, interface-bound objects of the old interface are gone;
         // never mutate the replacement interface. Global nft/IFB objects
         // are still cleaned up after their own identity probes.
-        let interface_identity_matches = read_trim(&interface_root(&desired.interface).join("ifindex"))
-            .and_then(|text| text.parse::<u32>().ok())
-            == Some(desired.ifindex);
+        let interface_identity_matches =
+            read_trim(&interface_root(&desired.interface).join("ifindex"))
+                .and_then(|text| text.parse::<u32>().ok())
+                == Some(desired.ifindex);
         let mut overall_degraded = false;
         for mechanism in [
             Mechanism::Ingress,
@@ -2100,7 +2108,8 @@ mod linux_impl {
                             &args(&["qdisc", "del", "dev", &desired.interface, "ingress"]),
                             None,
                         );
-                        degraded |= !matches!(ingress_probe(&desired.interface), ObjectProbe::Absent);
+                        degraded |=
+                            !matches!(ingress_probe(&desired.interface), ObjectProbe::Absent);
                     }
                     ObjectProbe::Absent => {}
                     ObjectProbe::Foreign | ObjectProbe::Unknown => degraded = true,
@@ -2137,13 +2146,14 @@ mod linux_impl {
                 if !interface_identity_matches {
                     false
                 } else if let Some(original) = before.rps_before {
-                    let current =
-                        read_trim(&rps_path(&desired.interface)).and_then(|text| parse_mask_hex(&text));
-                    let should_restore =
-                        current.is_some_and(|mask| mask != original && mask & !desired.rps_mask == 0);
+                    let current = read_trim(&rps_path(&desired.interface))
+                        .and_then(|text| parse_mask_hex(&text));
+                    let should_restore = current
+                        .is_some_and(|mask| mask != original && mask & !desired.rps_mask == 0);
                     if should_restore {
                         let mut degraded =
-                            fs::write(rps_path(&desired.interface), format!("{original:x}")).is_err();
+                            fs::write(rps_path(&desired.interface), format!("{original:x}"))
+                                .is_err();
                         degraded |= read_trim(&rps_path(&desired.interface))
                             .and_then(|text| parse_mask_hex(&text))
                             != Some(original);
@@ -2162,7 +2172,8 @@ mod linux_impl {
                     match qdisc_probe(&desired.interface) {
                         ObjectProbe::Present(output) if root_qdisc_is(&output, "cake", "5a5a:") => {
                             let mut degraded =
-                                run_cmd(TC, &snapshot.restore_args(&desired.interface), None).is_err();
+                                run_cmd(TC, &snapshot.restore_args(&desired.interface), None)
+                                    .is_err();
                             degraded |= !matches!(
                                 current_qdisc_snapshot(&desired.interface),
                                 Some(Ok(ref current)) if current == snapshot
@@ -2396,7 +2407,9 @@ mod linux_impl {
                 "interface" if interface.is_none() => interface = Some(value.to_string()),
                 "ifindex" if ifindex.is_none() => ifindex = Some(value.parse().ok()?),
                 "priority" if priority.is_none() => priority = Some(parse_bool01(value)?),
-                "wifi_latency" if wifi_latency.is_none() => wifi_latency = Some(parse_bool01(value)?),
+                "wifi_latency" if wifi_latency.is_none() => {
+                    wifi_latency = Some(parse_bool01(value)?)
+                }
                 "rps_mask" if rps_mask.is_none() => rps_mask = Some(parse_mask_hex(value)?),
                 "irq" if legacy_irq.is_none() => legacy_irq = Some(value.parse::<u32>().ok()?),
                 "irq_mask" if legacy_irq_mask.is_none() => {
@@ -2544,7 +2557,9 @@ mod linux_impl {
                 wifi,
                 ingress,
             },
-            (None, None, None, None, None) => MechanismProgress::legacy_for(&desired, &before, &phase),
+            (None, None, None, None, None) => {
+                MechanismProgress::legacy_for(&desired, &before, &phase)
+            }
             _ => return None,
         };
         if !progress.is_consistent_with(&desired, &before, &phase) {
@@ -2804,7 +2819,10 @@ mod linux_impl {
                 );
                 return;
             };
-            if !metadata.is_file() || metadata.uid() != current_euid() || metadata.mode() & 0o077 != 0 {
+            if !metadata.is_file()
+                || metadata.uid() != current_euid()
+                || metadata.mode() & 0o077 != 0
+            {
                 self.block_journal("unusable network journal retained; active guard blocked");
                 return;
             }
@@ -2891,7 +2909,8 @@ mod linux_impl {
                     // instead of an "applying" journal that a later restart would
                     // read as an interrupted mutation.
                     if !state.checkpoint(Mechanism::Nft, MechanismState::Applied, "applying") {
-                        let _ = state.checkpoint(Mechanism::Nft, MechanismState::Degraded, "degraded");
+                        let _ =
+                            state.checkpoint(Mechanism::Nft, MechanismState::Degraded, "degraded");
                         return Err(EIO);
                     }
                     let snapshot = state.clone();
@@ -2984,7 +3003,12 @@ mod linux_impl {
             if let Some(state) = self.state.clone() {
                 if state.desired.canonical_key() == desired.canonical_key() {
                     if !self.reconcile_live() {
-                        return NetGuardResponse::err(EIO, true, true, "identity_or_readback_failed");
+                        return NetGuardResponse::err(
+                            EIO,
+                            true,
+                            true,
+                            "identity_or_readback_failed",
+                        );
                     }
                     if let Some(current) = &mut self.state {
                         current.last_seen = Instant::now();
@@ -2995,7 +3019,12 @@ mod linux_impl {
                 }
             }
             if !self.begin_apply_attempt() {
-                return NetGuardResponse::err(EAGAIN, self.applied(), self.degraded(), "rate_limited");
+                return NetGuardResponse::err(
+                    EAGAIN,
+                    self.applied(),
+                    self.degraded(),
+                    "rate_limited",
+                );
             }
             if self.state.is_some() && self.restore_state() {
                 return NetGuardResponse::err(EIO, true, true, "restore_degraded");
@@ -3090,7 +3119,9 @@ mod linux_impl {
                 NetGuardCommand::Ping if self.journal_blocked => {
                     NetGuardResponse::ok(self.applied(), true, "journal_blocked")
                 }
-                NetGuardCommand::Ping => NetGuardResponse::ok(self.applied(), self.degraded(), "ping"),
+                NetGuardCommand::Ping => {
+                    NetGuardResponse::ok(self.applied(), self.degraded(), "ping")
+                }
                 NetGuardCommand::Apply(desired) => self.apply(desired, uid),
                 NetGuardCommand::Restore => self.restore(uid),
             }
@@ -3643,8 +3674,8 @@ mod linux_impl {
             progress.set(Mechanism::Nft, MechanismState::Pending);
             assert_eq!(progress.nft, MechanismState::Pending);
 
-            let dir =
-                std::env::temp_dir().join(format!("syszen-net-journal-test-{}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join(format!("syszen-net-journal-test-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join("net-state");
