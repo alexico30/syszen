@@ -104,6 +104,16 @@ impl CleanBudget {
         self.truncated |= slice.truncated;
     }
 
+    #[cfg(test)]
+    pub fn entries_left_for_test(&self) -> usize {
+        self.entries_left
+    }
+
+    #[cfg(test)]
+    pub fn deletes_left_for_test(&self) -> usize {
+        self.deletes_left
+    }
+
     fn take_entry(&mut self) -> bool {
         if self.entries_left == 0 {
             self.truncated = true;
@@ -584,6 +594,72 @@ pub fn validated_home_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn budget_slices_share_capacity_and_report_truncation() {
+        let mut outer = CleanBudget::new(5, 2);
+        let mut slice = outer.slice(3, 1);
+        assert_eq!(outer.slice(0, 0).entries_left_for_test(), 0);
+        // The outer budget loses exactly what the slice reserved.
+        assert!(!outer.truncated());
+        assert!(slice.take_scan_entry());
+        assert!(slice.take_scan_entry());
+        assert!(slice.take_scan_entry());
+        assert!(!slice.take_scan_entry());
+        assert!(slice.truncated());
+        // Returning the slice gives unused capacity back to later roots.
+        outer.merge_slice(slice);
+        assert!(outer.truncated());
+        let deletes = outer.slice(0, 5);
+        assert_eq!(deletes.deletes_left_for_test(), 2);
+        outer.mark_truncated();
+        assert!(outer.truncated());
+    }
+
+    #[test]
+    fn clean_dir_safe_respects_age_and_removes_nested_dirs() {
+        let dir = temp_dir();
+        assert!(fs::write(dir.join("old.bin"), vec![b'o'; 10]).is_ok());
+        assert!(fs::write(dir.join("nested/old.bin"), vec![b'n'; 20]).is_ok());
+        // max_age_sec = 0 means everything is old enough to delete.
+        let stats = clean_dir_safe_budgeted(
+            &dir,
+            0,
+            false,
+            &mut CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES),
+        )
+        .unwrap();
+        assert_eq!(stats.files_removed, 2);
+        assert_eq!(stats.bytes_freed, 30);
+        assert_eq!(stats.dirs_removed, 1);
+        assert!(!dir.join("old.bin").exists());
+        // A fresh file is left alone when max_age_sec is large.
+        assert!(fs::write(dir.join("fresh.bin"), b"x").is_ok());
+        let kept = clean_dir_safe_budgeted(
+            &dir,
+            3_600,
+            false,
+            &mut CleanBudget::new(DEFAULT_CLEAN_ENTRIES, DEFAULT_CLEAN_DELETES),
+        )
+        .unwrap();
+        assert_eq!(kept.files_removed, 0);
+        assert!(dir.join("fresh.bin").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn usage_of_a_missing_directory_is_zero() {
+        let missing = std::env::temp_dir().join(format!(
+            "syszen-clean-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert_eq!(dir_usage_bytes(&missing), 0);
+        assert!(!same_filesystem(&missing, &missing));
+    }
 
     #[test]
     fn validated_home_dir_rejects_empty_relative_and_root() {
