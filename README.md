@@ -304,3 +304,41 @@ cargo test --all-targets --locked
 </p>
 
 <p align="center"><sub>Observe · Diagnose · Act · Verify · Learn or roll back</sub></p>
+
+
+## Быстрая проверка: работает ли syszen?
+
+Инструкция для любой поддерживаемой платформы (Linux / Windows).
+
+### 1. Как проверить на Linux
+
+1. **Соберите или установите пакет** (или используйте готовый архив):
+   ```bash
+   make build
+   sudo make install-system
+   ```
+2. **Проверьте статус демона и привилегированных помощников**:
+   ```bash
+   syszen status
+   syszen doctor
+   ```
+   *Ожидаемый результат*: `Daemon: running mode=desktop` (или `gaming`), все проверки в `doctor` должны быть `[OK]` (допускаются предупреждения `net_retrans` и `net_irq`, если сетевой стек не требует RPS).
+3. **Проверьте сетевой защитник (если включен Network Guard)**:
+   ```bash
+   syszen net status
+   ```
+   *Ожидаемый результат*: отобразится интерфейс по умолчанию (например, `enp9s0`), скорость линка, текущий qdisc (`fq` или `cake`) и статус сетевого помощника (`syszen-net-helper`).
+4. **Запустите тестовый прогон диагностики сети**:
+   ```bash
+   syszen net bench
+   ```
+
+### 2. Как проверить на Windows
+
+1. **Скачайте `syszen.exe`** из релиза или соберите через `cargo build --release --target x86_64-pc-windows-msvc`.
+2. **Откройте командную строку (cmd или PowerShell)** в папке с программой и выполните:
+   ```cmd
+   syszen.exe status
+   syszen.exe doctor
+   ```
+   *Ожидаемый результат*: программа покажет статус памяти, схему питания и список запущенных процессов без ошибок, а `doctor` подтвердит работу таймеров высокого разрешения и доступность API памяти (`[OK] memory_api`, `[OK] hi_res_timer`).
