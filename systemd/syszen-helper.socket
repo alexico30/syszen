@@ -3,12 +3,15 @@ Description=syszen privileged helper socket
 
 [Socket]
 ListenSequentialPacket=/run/syszen-helper.sock
-# 0666 is deliberate: the daemon is a per-user service and no dedicated
-# syszen group is provisioned, so any desktop user must be able to connect.
-# Connection alone grants nothing: the helper authorizes every command via
+# Global hardware mutation (EPP/GPU/watermark/THP/DMA) is not available to
+# every local account. Only root and members of the dedicated syszen-hw
+# group can connect; the helper additionally authorizes every command via
 # SO_PEERCRED, owner/heartbeat rules, strict per-command validation and
-# rate limits. See SECURITY.md.
-SocketMode=0666
+# rate limits. Provision the group with systemd-sysusers and add the
+# desktop user explicitly, then re-login. Migration note: installations
+# from before the syszen-hw group must add their user to it (see CHANGELOG).
+SocketGroup=syszen-hw
+SocketMode=0660
 RemoveOnStop=yes
 
 [Install]

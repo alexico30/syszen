@@ -67,7 +67,7 @@ install-system:
 	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/README.md"
 	install -Dm644 CHANGELOG.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/CHANGELOG.md"
 	@if [ -z "$(DESTDIR)" ]; then systemd-sysusers /usr/lib/sysusers.d/syszen-net.conf; systemctl daemon-reload; if [ "$$(cat /run/syszen-net-helper-was-active 2>/dev/null)" = "1" ]; then systemctl start syszen-net-helper.socket; fi; rm -f /run/syszen-net-helper-was-active; fi
-	@echo "Installed system binaries. Add your user to the syszen-net group, re-login, then enable with: sudo systemctl enable --now syszen-helper.socket syszen-net-helper.socket"
+	@echo "Installed system binaries. Add your user to the syszen-net and syszen-hw groups, re-login, then enable with: sudo systemctl enable --now syszen-helper.socket syszen-net-helper.socket"
 
 uninstall: uninstall-user
 
