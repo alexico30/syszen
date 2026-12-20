@@ -10,7 +10,8 @@ use crate::clean::{
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
 use crate::net::{
-    normalize_user_scope, send_net_guard, NetGuardCommand, NetGuardDesired, NET_MAX_SCOPES,
+    normalize_user_scope, send_net_guard, NetGuardCommand, NetGuardDesired,
+    NET_GUARD_CLIENT_TIMEOUT_MS, NET_MAX_SCOPES,
 };
 use crate::procfs::{
     list_tids_into, read_proc_exe_into, read_proc_pss_into, ProcEntry, ProcfsScratch,
@@ -2610,10 +2611,12 @@ impl PolicyEngine {
     }
 
     fn apply_network_guard(&mut self, now_ms: u64, desired: NetGuardDesired, key: String) {
-        // One apply/restore runs up to five external commands, each with a
-        // 2 s timeout plus a 250 ms grace, so a short ping timeout would
-        // lose the answer after the mutation already happened.
-        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(8_000));
+        // The helper bounds one apply/restore with NET_HELPER_REQUEST_BUDGET_MS
+        // across all of its external commands; the client deadline is derived
+        // from that same budget plus a margin. A shorter client timeout would
+        // give up while the helper is still mutating and drop the reply after
+        // the fact (RULE failure-class-ipc).
+        let timeout = Duration::from_millis(NET_GUARD_CLIENT_TIMEOUT_MS);
         let desired_key_id = desired.key_id();
         match send_net_guard(&NetGuardCommand::Apply(desired.clone()), timeout) {
             Ok(response) => {
@@ -2673,25 +2676,36 @@ impl PolicyEngine {
                 self.net_guard_connected = false;
                 self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
                 self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
-                self.record_net_guard_desired(&desired, key, now_ms);
-                // A mutation was never started when the socket is absent,
-                // permission is missing, or nothing is listening, so the
-                // previous state must not be reported as applied or unknown.
-                let never_started =
-                    net_guard_error_never_started(error.kind(), self.net_guard_needs_restore());
-                if never_started {
-                    self.net_guard_applied = false;
-                    self.net_guard_unknown = false;
-                } else {
-                    self.net_guard_applied = true;
-                    self.net_guard_unknown = true;
-                }
-                self.net_guard_degraded = self.net_guard_needs_restore();
-                let delay = self.net_guard_schedule_retry(now_ms);
-                self.net_guard_last_heartbeat_ms =
-                    now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
+                self.note_net_guard_transport_error(error.kind(), &desired, key, now_ms);
             }
         }
+    }
+
+    // A transport failure that arrives before any mutation must not leave an
+    // intent behind: recording the desired key first would make
+    // `net_guard_needs_restore()` true on its own and trick the guard into a
+    // restore of objects it never created. The outstanding-state test therefore
+    // runs strictly before `record_net_guard_desired`.
+    fn note_net_guard_transport_error(
+        &mut self,
+        kind: std::io::ErrorKind,
+        desired: &NetGuardDesired,
+        key: String,
+        now_ms: u64,
+    ) {
+        let never_started = net_guard_error_never_started(kind, self.net_guard_needs_restore());
+        if never_started {
+            self.net_guard_applied = false;
+            self.net_guard_unknown = false;
+        } else {
+            self.record_net_guard_desired(desired, key, now_ms);
+            self.net_guard_applied = true;
+            self.net_guard_unknown = true;
+        }
+        self.net_guard_degraded = self.net_guard_needs_restore();
+        let delay = self.net_guard_schedule_retry(now_ms);
+        self.net_guard_last_heartbeat_ms =
+            now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
     }
 
     fn restore_network_guard(&mut self, now_ms: u64, force: bool) -> bool {
@@ -2701,10 +2715,12 @@ impl PolicyEngine {
         if !force && now_ms < self.net_guard_backoff_until_ms {
             return false;
         }
-        // One apply/restore runs up to five external commands, each with a
-        // 2 s timeout plus a 250 ms grace, so a short ping timeout would
-        // lose the answer after the mutation already happened.
-        let timeout = Duration::from_millis(self.cfg.helper_timeout_ms.max(8_000));
+        // The helper bounds one apply/restore with NET_HELPER_REQUEST_BUDGET_MS
+        // across all of its external commands; the client deadline is derived
+        // from that same budget plus a margin. A shorter client timeout would
+        // give up while the helper is still mutating and drop the reply after
+        // the fact (RULE failure-class-ipc).
+        let timeout = Duration::from_millis(NET_GUARD_CLIENT_TIMEOUT_MS);
         match send_net_guard(&NetGuardCommand::Restore, timeout) {
             Ok(response)
                 if response.ok
@@ -5908,6 +5924,24 @@ mod tests {
         engine
     }
 
+    fn sample_net_guard_desired() -> NetGuardDesired {
+        let desired = NetGuardDesired {
+            interface: "enp9s0".to_string(),
+            ifindex: 2,
+            priority: true,
+            wifi_latency: false,
+            rps_mask: 0x00ff,
+            bufferbloat_guard: false,
+            up_mbps: 0,
+            down_mbps: 0,
+            scopes: vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-bulk.scope".to_string(),
+            ],
+        };
+        assert!(desired.validate(), "sample desired must be valid");
+        desired
+    }
+
     #[test]
     fn net_guard_desired_is_fail_closed_outside_gaming_and_without_link() {
         let uid = current_uid();
@@ -6098,6 +6132,62 @@ mod tests {
         assert_eq!(WorkloadPhase::Loading.as_str(), "loading");
         assert_eq!(WorkloadPhase::ShaderCompile.as_str(), "shader_compile");
         assert_eq!(WorkloadPhase::MenuIdle.as_str(), "menu_idle");
+    }
+
+    #[test]
+    fn net_guard_never_started_error_leaves_no_intent_to_restore() {
+        use std::io::ErrorKind;
+        // Reproduces the exact call-site regression: the first apply of a
+        // clean guard hits an absent socket. Recording the desired key before
+        // deciding would make needs_restore() true on its own and force a
+        // restore of objects that were never created.
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ConnectionRefused,
+        ] {
+            let mut engine = gaming_engine();
+            assert!(!engine.net_guard_needs_restore(), "guard starts clean");
+            let desired = sample_net_guard_desired();
+            let key = desired.canonical_key();
+            engine.note_net_guard_transport_error(kind, &desired, key, 1_000);
+            assert!(
+                !engine.net_guard_applied,
+                "{kind:?}: a transport failure before any send must not report applied"
+            );
+            assert!(
+                !engine.net_guard_unknown,
+                "{kind:?}: a transport failure before any send must not report unknown"
+            );
+            assert!(
+                !engine.net_guard_needs_restore(),
+                "{kind:?}: nothing was created, so nothing must be scheduled for restore"
+            );
+            assert!(
+                engine.net_guard_key.is_empty(),
+                "{kind:?}: no intent recorded"
+            );
+            assert!(
+                !engine.net_guard_degraded,
+                "{kind:?}: clean failure is not degraded"
+            );
+        }
+    }
+
+    #[test]
+    fn net_guard_timeout_after_mutation_still_holds_the_intent() {
+        use std::io::ErrorKind;
+        // A timeout may have happened after the helper already mutated: the
+        // intent must be recorded and the guard must stay restorable.
+        let mut engine = gaming_engine();
+        let desired = sample_net_guard_desired();
+        let key = desired.canonical_key();
+        engine.note_net_guard_transport_error(ErrorKind::TimedOut, &desired, key.clone(), 1_000);
+        assert!(engine.net_guard_applied);
+        assert!(engine.net_guard_unknown);
+        assert!(engine.net_guard_needs_restore());
+        assert_eq!(engine.net_guard_key, key);
+        assert!(engine.net_guard_degraded);
     }
 
     #[test]

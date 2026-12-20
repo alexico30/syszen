@@ -509,6 +509,24 @@ pub const NET_PROTO_VERSION: u32 = 2;
 pub const NET_MAX_REQUEST_BYTES: usize = 8192;
 pub const NET_MAX_SCOPES: usize = 32;
 
+/// Wall-clock budget for one apply/restore handled by the net helper.
+///
+/// A single apply/restore may run a multi-command transaction (snapshot,
+/// per-mechanism apply, readback for nft/qdisc/rps/wifi/ingress: up to 21
+/// external commands). The helper keeps each command on a short per-command
+/// deadline but stops the whole transaction once this overall budget is spent,
+/// so a slow device cannot keep the request alive indefinitely.
+pub const NET_HELPER_REQUEST_BUDGET_MS: u64 = 20_000;
+
+/// Client-side timeout for a net helper request.
+///
+/// The daemon runs this call on the tick thread, so the deadline may not grow
+/// without bound. It must still exceed the server's worst case, otherwise the
+/// client gives up while the helper keeps mutating and the answer is lost after
+/// the fact (RULE failure-class-ipc). Derive it from the server budget with a
+/// fixed margin for connect, scheduling and reply delivery.
+pub const NET_GUARD_CLIENT_TIMEOUT_MS: u64 = NET_HELPER_REQUEST_BUDGET_MS + 4_000;
+
 /// Desired active Network Guard state sent to `syszen-net-helper`.
 ///
 /// The daemon never sends commands, paths or shell fragments. It sends
