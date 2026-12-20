@@ -17,7 +17,8 @@ mod linux_impl {
 
     use syszen::net::{
         decode_net_request, encode_net_response, valid_scope_path, NetGuardCommand,
-        NetGuardDesired, NetGuardResponse, NET_HELPER_SOCKET_PATH, NET_MAX_REQUEST_BYTES,
+        NetGuardDesired, NetGuardResponse, NET_HELPER_REQUEST_BUDGET_MS, NET_HELPER_SOCKET_PATH,
+        NET_MAX_REQUEST_BYTES,
     };
     use syszen::procfs::{read_pid_session_id, read_pid_starttime, read_pid_uid};
     use syszen::sys::{
@@ -39,6 +40,41 @@ mod linux_impl {
     const RESTORE_RETRY: Duration = Duration::from_secs(30);
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
     const COMMAND_OUTPUT_GRACE: Duration = Duration::from_millis(250);
+
+    // Overall deadline for the request currently being handled. The helper is
+    // single-threaded, so a thread-local is enough to let every nested command
+    // observe the same budget without threading a parameter through the whole
+    // snapshot/apply/verify tree. When the budget is spent, further external
+    // commands fail with TimedOut instead of running past the client deadline.
+    thread_local! {
+        static REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn with_request_budget<R>(budget: Duration, body: impl FnOnce() -> R) -> R {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                REQUEST_DEADLINE.with(|deadline| deadline.set(None));
+            }
+        }
+        REQUEST_DEADLINE.with(|deadline| deadline.set(Some(Instant::now() + budget)));
+        let _clear = Clear;
+        body()
+    }
+
+    // Remaining request budget, or None when no request scope is active.
+    fn request_remaining() -> Option<Duration> {
+        REQUEST_DEADLINE.with(|deadline| {
+            deadline.get().map(|at| {
+                let now = Instant::now();
+                if now >= at {
+                    Duration::ZERO
+                } else {
+                    at - now
+                }
+            })
+        })
+    }
     const POLL_SLICE: Duration = Duration::from_millis(20);
     const COMMAND_OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
     const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
@@ -334,7 +370,20 @@ mod linux_impl {
         argv: &[String],
         stdin: Option<&str>,
     ) -> io::Result<CommandOutput> {
-        run_cmd_output_with_timeout(program, argv, stdin, COMMAND_TIMEOUT)
+        // Clamp the per-command deadline to what is left of the overall request
+        // budget: once the transaction is out of time, further commands fail fast
+        // instead of overrunning the client's deadline.
+        let timeout = match request_remaining() {
+            Some(Duration::ZERO) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} skipped: request budget exhausted"),
+                ));
+            }
+            Some(remaining) => remaining.min(COMMAND_TIMEOUT),
+            None => COMMAND_TIMEOUT,
+        };
+        run_cmd_output_with_timeout(program, argv, stdin, timeout)
     }
 
     // Runs one external command under a hard deadline without spawning any
@@ -3233,7 +3282,10 @@ mod linux_impl {
             );
             return;
         };
-        let response = helper.handle(command, cred.uid);
+        let response =
+            with_request_budget(Duration::from_millis(NET_HELPER_REQUEST_BUDGET_MS), || {
+                helper.handle(command, cred.uid)
+            });
         send_response(&client, helper, &response);
     }
 
@@ -4301,6 +4353,30 @@ mod linux_impl {
                 overflow,
                 Err(error) if error.kind() == io::ErrorKind::InvalidData
             ));
+        }
+
+        #[test]
+        fn request_budget_fails_fast_once_exhausted() {
+            // No request scope: every command keeps its own full deadline.
+            assert_eq!(request_remaining(), None);
+
+            with_request_budget(Duration::ZERO, || {
+                // The budget is already spent, so a real external command must not
+                // run at all; it fails immediately instead of overrunning the
+                // client deadline that is derived from the same budget.
+                let started = Instant::now();
+                let result = run_cmd_output("/bin/sh", &args(&["-c", "sleep 5"]), None);
+                assert!(
+                    matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut),
+                    "an exhausted budget must fail with TimedOut"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "the skipped command must not sleep"
+                );
+            });
+            // The scope is cleared on drop, so a later command is unconstrained.
+            assert_eq!(request_remaining(), None);
         }
 
         #[test]
