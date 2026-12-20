@@ -239,6 +239,42 @@ fn release_metadata_is_consistent() {
     assert!(read("assets/cockpit.html").contains(&format!("v{version}")));
 }
 
+// RULE explicit-file-mode / audit-2026-12-20 P2-8: both privileged helper
+// sockets must be 0660 in a dedicated group, never world-writable, and both
+// groups must be provisioned. A regression here silently re-opens global
+// hardware/network mutation to any local account.
+#[test]
+fn privileged_sockets_are_group_scoped_and_never_world_writable() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap_or_default();
+
+    for (unit, group) in [
+        ("systemd/syszen-helper.socket", "syszen-hw"),
+        ("systemd/syszen-net-helper.socket", "syszen-net"),
+    ] {
+        let text = read(unit);
+        assert!(
+            text.contains("SocketMode=0660"),
+            "{unit} must be 0660, not world-accessible"
+        );
+        assert!(
+            !text.contains("SocketMode=0666"),
+            "{unit} must never be world-writable"
+        );
+        assert!(
+            text.contains(&format!("SocketGroup={group}")),
+            "{unit} must be scoped to group {group}"
+        );
+    }
+    let sysusers = read("systemd/syszen-net.sysusers");
+    for group in ["syszen-net", "syszen-hw"] {
+        assert!(
+            sysusers.contains(&format!("g {group} ")),
+            "systemd-sysusers must provision {group}"
+        );
+    }
+}
+
 #[test]
 fn malformed_external_inputs_do_not_panic() {
     for len in 0..64 {

@@ -2,3 +2,6 @@
 # Membership is an explicit administrator decision; syszen does not add
 # users to this group automatically.
 g syszen-net - - -
+# Same boundary for the hardware helper: global EPP/GPU/watermark/THP/DMA
+# mutations are not for every local account.
+g syszen-hw - - -

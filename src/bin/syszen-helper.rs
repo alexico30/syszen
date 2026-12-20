@@ -1829,7 +1829,11 @@ fn handle_client(client: OwnedFd, guard: &mut HwBoostGuard, limiter: &mut Helper
 }
 
 fn run() -> io::Result<()> {
-    let listen_fd = seqpacket_listen(HELPER_SOCKET_PATH, 0o666)?;
+    // RULE explicit-file-mode: global hardware mutation is not for every
+    // local account. The socket is 0660 in the syszen-hw group, matching the
+    // network helper; systemd sets SocketGroup for the socket-activated path
+    // and this mode is what a manual run gets.
+    let listen_fd = seqpacket_listen(HELPER_SOCKET_PATH, 0o660)?;
     let signal_fd = SignalFd::new(&[SIGTERM, SIGINT])?;
     let epoll = Epoll::new()?;
     epoll.add(listen_fd.as_raw_fd(), EPOLLIN, TOKEN_LISTEN)?;
