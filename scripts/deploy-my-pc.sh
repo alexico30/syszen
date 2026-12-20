@@ -52,6 +52,14 @@ for path in /sys/fs/cgroup/user.slice/memory.low /sys/fs/cgroup/user.slice/user-
   fi
 done
 echo "MemoryLow=12G persistent drop-ins installed; system runtime budget verified"
+# RULE explicit-file-mode: the hardware helper socket is now 0660 in the
+# syszen-hw group (was 0666). Add the deploying user so the gaming boost keeps
+# working after this update; otherwise it is silently refused with EPERM.
+target_user=${SUDO_USER:-$(id -un)}
+if ! id -nG "$target_user" | tr " " "\n" | grep -qx syszen-hw; then
+  usermod -aG syszen-hw "$target_user"
+  echo "Added $target_user to syszen-hw; re-login required for the hardware boost to work"
+fi
 # Stop the socket-activated service before restarting its socket. Restarting
 # both units in one command can fail with "Socket service already active".
 systemctl stop syszen-helper.service
