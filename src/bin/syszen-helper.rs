@@ -570,6 +570,10 @@ mod linux_impl {
         paths: HwPaths,
         journal_cache: Option<Vec<u8>>,
         journal_owner: Option<u32>,
+        /// Set when the on-disk journal exists but cannot be parsed. Mutations are
+        /// refused (fail closed) but the file is preserved: it holds the only
+        /// record of the original hardware values. RULE fail-closed-without-crashloop.
+        journal_blocked: bool,
         saved_epp: Vec<SavedEpp>,
         saved_gpu: Vec<SavedGpu>,
         saved_watermark: Option<String>,
@@ -595,6 +599,7 @@ mod linux_impl {
                 paths,
                 journal_cache: None,
                 journal_owner: None,
+                journal_blocked: false,
                 saved_epp: Vec::new(),
                 saved_gpu: Vec::new(),
                 saved_watermark: None,
@@ -655,6 +660,13 @@ mod linux_impl {
             let Some(path) = self.paths.journal.clone() else {
                 return Ok(());
             };
+            // RULE fail-closed-without-crashloop: a blocked journal is the only
+            // record of the original hardware values. Never overwrite or delete it
+            // from the normal sync path, and in particular not the "no state left"
+            // branch that would otherwise remove the file.
+            if self.journal_blocked {
+                return Ok(());
+            }
             let snapshot = self.journal_snapshot();
             if snapshot.is_some() && self.paths.boot_id.is_none() {
                 return Err(io::Error::new(
@@ -765,10 +777,21 @@ mod linux_impl {
                     eprintln!("syszen-helper: ignoring unusable hardware state journal");
                 }
                 JournalLoad::Invalid => {
-                    let _ = fs::remove_file(&path);
-                    eprintln!("syszen-helper: discarded invalid hardware state journal");
+                    // RULE fail-closed-without-crashloop: keep the file — it is the
+                    // only record of the original hardware values — and refuse to
+                    // mutate rather than guessing. The cgroup and net journals
+                    // behave the same way; this one used to silently delete.
+                    self.journal_blocked = true;
+                    eprintln!(
+                        "syszen-helper: invalid hardware state journal retained at {}; apply refused until it is resolved",
+                        path.display()
+                    );
                 }
                 JournalLoad::Loaded(journal, _) if journal.boot_id != boot_id => {
+                    // Hardware state does not survive a reboot, so a journal from a
+                    // previous boot describes values that no longer apply. Deleting
+                    // it is safe here (unlike the unparsable case, where the file
+                    // may still hold valid originals).
                     let _ = fs::remove_file(&path);
                     eprintln!("syszen-helper: discarded stale hardware state journal");
                 }
@@ -1032,6 +1055,11 @@ mod linux_impl {
         }
 
         fn apply(&mut self, req: &HelperRequest, uid: u32) -> io::Result<()> {
+            if self.journal_blocked {
+                return Err(io::Error::other(
+                    "hardware state journal unusable; refusing to mutate until it is resolved",
+                ));
+            }
             let previous_owner = self.active_owner_uid;
             self.active_owner_uid = Some(uid);
             self.journal_owner = Some(uid);
@@ -1098,6 +1126,21 @@ mod linux_impl {
                     }
                 }
             };
+            // RULE optional-knob-non-fatal / audit-2026-12-20 P2-5: watermark and
+            // cpu_dma_latency are tuning extras, not the point of the boost. On a
+            // kernel where the knob does not exist (or rejects us) they degrade to
+            // `skipped` instead of failing the whole apply and rolling back EPP/
+            // GPU/THP, which used to silently disable the gaming boost everywhere
+            // the knob is absent.
+            let mut skipped_knobs: Vec<&'static str> = Vec::new();
+            let mut note_optional = |result: io::Result<()>, knob: &'static str| {
+                if let Err(error) = result {
+                    skipped_knobs.push(knob);
+                    eprintln!(
+                        "syszen-helper: optional knob {knob} skipped: {error}; gaming boost continues"
+                    );
+                }
+            };
 
             if req.flags & HW_FLAG_EPP_PERF != 0 {
                 for (index, (path, _saved, written)) in self.saved_epp.iter_mut().enumerate() {
@@ -1154,10 +1197,14 @@ mod linux_impl {
                         if !snapshot.watermark.iter().any(|existing| existing == &value) {
                             remove_written(&mut self.written_watermark, &value);
                         }
-                        note(Err(error));
+                        note_optional(Err(error), "watermark_scale_factor");
                     }
                 } else {
-                    note(Err(io::Error::from(io::ErrorKind::NotFound)));
+                    // Knob absent on this kernel: report and continue.
+                    note_optional(
+                        Err(io::Error::from(io::ErrorKind::NotFound)),
+                        "watermark_scale_factor",
+                    );
                 }
             } else if self.watermark_saved {
                 self.restore_watermark();
@@ -1178,7 +1225,10 @@ mod linux_impl {
             }
 
             if req.flags & HW_FLAG_DMA_LATENCY != 0 {
-                note(self.apply_dma_latency(req.dma_latency_us));
+                note_optional(
+                    self.apply_dma_latency(req.dma_latency_us),
+                    "cpu_dma_latency",
+                );
             } else {
                 let _ = self.dma_latency_fd.take();
             }
@@ -2469,6 +2519,56 @@ mod linux_impl {
             guard.recover_journal();
             assert_eq!(read_trim(&epp).as_deref(), Some("performance"));
             assert!(!journal.exists());
+            drop(guard);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // RULE fail-closed-without-crashloop / audit-2026-12-20 P2-1: an
+        // unparsable hardware journal must be preserved (it may hold the only
+        // originals) and apply must be refused, instead of the file being deleted.
+        #[test]
+        fn invalid_journal_is_retained_and_blocks_apply() {
+            let root = temp_root("invalid");
+            let (epp, _gpu) = fake_boosted_hardware(&root);
+            write_file(&epp, "balance_performance\n");
+            let journal = write_journal(&root, "syszen-hw 1\nboot {garbage\nnonsense\n");
+            assert!(journal.exists());
+            let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+            guard.recover_journal();
+            assert!(journal.exists(), "the invalid journal must be preserved");
+            assert!(guard.journal_blocked, "apply must be blocked");
+            // A subsequent apply call is refused with an error rather than mutating.
+            let req = HelperRequest::new(HelperCmd::SetGamingHw);
+            assert!(guard.apply(&req, 1000).is_err());
+            // And the preserved journal is not removed by a sync.
+            assert!(journal.exists());
+            drop(guard);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // RULE optional-knob-non-fatal / audit-2026-12-20 P2-5: a missing optional
+        // knob (watermark) must degrade to "skipped" instead of failing the whole
+        // first apply and rolling back the boost on kernels where the knob is
+        // absent. EPP must come up and stay up.
+        #[test]
+        fn apply_without_watermark_knob_still_boosts_epp() {
+            let root = temp_root("nowm");
+            // EPP exists; watermark and dma_latency deliberately do not.
+            let (epp, _gpu) = fake_boosted_hardware(&root);
+            fs::remove_file(root.join("proc/sys/vm/watermark_scale_factor")).unwrap();
+            let mut guard = HwBoostGuard::new_with_paths(HwPaths::test(&root, TEST_BOOT_ID));
+            guard.recover_journal();
+
+            let mut req = HelperRequest::new(HelperCmd::SetGamingHw);
+            req.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF | HW_FLAG_WATERMARK | HW_FLAG_DMA_LATENCY;
+            req.watermark_scale = 50;
+            req.dma_latency_us = 18;
+            req.arg0 = 1;
+            assert!(
+                guard.apply(&req, 1000).is_ok(),
+                "a missing optional knob must not fail the whole apply"
+            );
+            assert_eq!(read_trim(&epp).as_deref(), Some("performance"));
             drop(guard);
             let _ = fs::remove_dir_all(root);
         }

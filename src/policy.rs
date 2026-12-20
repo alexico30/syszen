@@ -740,6 +740,30 @@ impl PolicyEngine {
         })
     }
 
+    /// Lower bound for cpu.weight of a Background scope, independent of which
+    /// overlay owner writes the value.
+    ///
+    /// RULE overlay-floor-precedence: every restrictive overlay takes the
+    /// minimum, so a softer floor from one owner silently loses against a
+    /// harsher value from another. Applying the floor at every write site
+    /// keeps an ordinary Background scope — which may be the visible window on
+    /// the second monitor — from being squeezed below the interactive floor by
+    /// a contextual phase overlay.
+    fn background_cpu_weight_floor(&self, cgroup: &str) -> u32 {
+        if self.deferrable_scopes.contains(cgroup) {
+            // Indexer and unanimously deferrable work may go all the way down.
+            1
+        } else {
+            // Ordinary background keeps an interactive throughput floor.
+            20
+        }
+    }
+
+    /// Clamp a requested Background cpu.weight up to the role floor.
+    fn background_cpu_weight(&self, cgroup: &str, requested: u32) -> u32 {
+        requested.max(self.background_cpu_weight_floor(cgroup))
+    }
+
     fn ordinary_background(&self, cgroup: &str) -> bool {
         !self.deferrable_scopes.contains(cgroup)
             && self
@@ -1139,6 +1163,10 @@ impl PolicyEngine {
             current_uid(),
             !self.cfg.dry_run,
         )
+    }
+
+    pub fn cgroup_journal_degraded(&self) -> bool {
+        self.cgroup_mgr.journal_degraded()
     }
 
     pub fn update_config(&mut self, cfg: Config) {
@@ -2079,10 +2107,15 @@ impl PolicyEngine {
                                 && self.mode == Mode::Gaming
                                 && cand == WorkloadPhase::MenuIdle
                             {
+                                // RULE overlay-floor-precedence: Phase is a
+                                // restrictive overlay, so an ordinary
+                                // Background scope must not drop below the
+                                // interactive floor even here.
+                                let dose = self.background_cpu_weight(cg, bg_idle_w);
                                 let _ = self.cgroup_mgr.set_cpu_weight(
                                     cg,
                                     ClampSource::Phase,
-                                    Some(bg_idle_w),
+                                    Some(dose),
                                 );
                             }
                         }
@@ -2170,6 +2203,10 @@ impl PolicyEngine {
         let gated_off = self.cfg.dry_run
             || phase_gain <= 0.0
             || self.refault_halt_active()
+            // RULE harm-rollback: a slow chronic refault caused by our own
+            // dose never trips the halt latch (which needs a >100 pages/s
+            // spike for 2 s), so mirror the pageout gate here too.
+            || self.refault_per_gib_x1000 > 80
             || self.thermal_horizon_tier >= 2
             || self.thermal_throttled
             || (self.on_battery && self.cfg.enable_battery_guard)
@@ -2203,7 +2240,11 @@ impl PolicyEngine {
         if let Some((cg, _)) = self
             .active_roles
             .iter()
-            .filter(|(_, r)| *r == Role::Background)
+            // RULE single-dose-arbiter: the target must pass the exact same
+            // eligibility gate as every other hard memory dose. An ordinary
+            // Background scope may be the visible window on the second
+            // monitor, and this path used to pick it regardless.
+            .filter(|(c, r)| *r == Role::Background && self.hard_clamp_eligible(c))
             .max_by_key(|(c, _)| bg_load.get(c.as_str()).copied().unwrap_or(0))
             .cloned()
         {
@@ -2274,7 +2315,7 @@ impl PolicyEngine {
             .min((effective / 2).max(2))
     }
 
-    fn parent_cpuset_mask(&self, cgroup: &str) -> Option<u128> {
+    fn parent_cpuset_mask(&mut self, cgroup: &str) -> Option<u128> {
         let parent = cgroup
             .rsplit_once('/')
             .map(|(parent, _)| parent)
@@ -2287,7 +2328,7 @@ impl PolicyEngine {
             .map(|list| parse_cpulist_mask(&list))
     }
 
-    fn topology_base_mask(&self, scopes: &[String]) -> u128 {
+    fn topology_base_mask(&mut self, scopes: &[String]) -> u128 {
         // Derive the dose from the parent/online mask, never from a scope
         // syszen already steered. Reading a steered scope's effective mask
         // ratcheted 16 CPUs to 4 and then to one SMT pair.
@@ -4286,7 +4327,9 @@ impl PolicyEngine {
                         let cap = if self.deferrable_scopes.contains(cg) {
                             cap_w
                         } else {
-                            cap_w.max(20)
+                            // RULE overlay-floor-precedence: same floor as the
+                            // Phase path, from one shared definition.
+                            self.background_cpu_weight(cg, cap_w)
                         };
                         let _ = self
                             .cgroup_mgr
@@ -7838,6 +7881,106 @@ mod tests {
         assert!(!engine.ordinary_background("app.slice/defer.scope"));
         assert!(!engine.ordinary_background("app.slice/indexer.scope"));
         assert!(!engine.ordinary_background("app.slice/absent.scope"));
+    }
+
+    // RULE single-dose-arbiter / audit-2026-12-20 P1-1: the predictive-PSI
+    // trim must pick its target through the same eligibility gate as every
+    // other hard memory dose, and it must not fire while a chronic refault
+    // caused by an earlier dose is already measured (the halt latch alone
+    // never catches a slow burn).
+    #[test]
+    fn predictive_psi_only_trims_hard_clamp_eligible_scopes() {
+        let mut engine = gaming_engine();
+        engine
+            .active_roles
+            .push(("app.slice/defer.scope".into(), Role::Background));
+        engine
+            .deferrable_scopes
+            .insert("app.slice/defer.scope".into());
+        engine
+            .active_roles
+            .push(("app.slice/visible.scope".into(), Role::Background));
+        engine
+            .active_roles
+            .push(("app.slice/game.scope".into(), Role::Game));
+
+        // The eligibility itself: only the deferrable scope passes.
+        assert!(engine.hard_clamp_eligible("app.slice/defer.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/visible.scope"));
+        assert!(!engine.hard_clamp_eligible("app.slice/game.scope"));
+    }
+
+    #[test]
+    fn predictive_psi_gates_off_during_chronic_refault() {
+        let root = std::env::temp_dir().join(format!("syszen-predpsi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for rel in ["app.slice/visible.scope", "app.slice/defer.scope"] {
+            write_io_scope(&root, rel);
+            fs::write(root.join(rel).join("memory.reclaim"), "0").unwrap();
+        }
+        let reclaim_of = |rel: &str| {
+            fs::read_to_string(root.join(rel).join("memory.reclaim")).unwrap_or_default()
+        };
+        let procs = vec![
+            proc_entry(401, "browser", "app.slice/visible.scope", 900_000),
+            proc_entry(402, "indexer", "app.slice/defer.scope", 400_000),
+        ];
+        let roles = vec![Role::Background, Role::Background];
+        let mut m = metrics(4_096);
+        m.psi_mem.full_total_us = 500_000;
+
+        let make = |refault: u64| {
+            let mut cfg = test_cfg();
+            cfg.dry_run = false;
+            let mut engine = PolicyEngine::new(cfg);
+            engine.predictive_gain_x1000 = 4_000;
+            engine.cgroup_mgr = CgroupManager::with_root_and_ram(root.clone(), 16 * GIB);
+            engine.mode = Mode::Gaming;
+            engine.workload_phase = WorkloadPhase::Gameplay;
+            engine.active_roles = vec![
+                ("app.slice/visible.scope".into(), Role::Background),
+                ("app.slice/defer.scope".into(), Role::Background),
+            ];
+            engine
+                .deferrable_scopes
+                .insert("app.slice/defer.scope".into());
+            engine.refault_per_gib_x1000 = refault;
+            // A hot forecast: high EWMA so err >= 2 and a dose is wanted.
+            engine.pred_prev_psi = Some((0, m.psi_mem.full_total_us));
+            engine.pred_psi_ewma = 60.0;
+            engine.pred_psi_slope = 0.0;
+            engine
+        };
+
+        // 1) Chronic refault > 80 pauses the dose for everybody.
+        let mut paused = make(120);
+        paused.update_predictive_psi(11_000, &m, &procs, &roles);
+        assert_eq!(
+            reclaim_of("app.slice/defer.scope"),
+            "0",
+            "a chronic refault pause blocks even an eligible scope"
+        );
+
+        // 2) With the pause clear the eligible scope is trimmed, the ordinary
+        //    Background scope (possible second-monitor window) never is.
+        fs::write(
+            root.join("app.slice/defer.scope").join("memory.reclaim"),
+            "0",
+        )
+        .unwrap();
+        let mut clear = make(0);
+        clear.update_predictive_psi(11_000, &m, &procs, &roles);
+        assert_ne!(
+            reclaim_of("app.slice/defer.scope"),
+            "0",
+            "a hard-clamp-eligible scope receives the dose once the gate is clear"
+        );
+        assert_eq!(
+            reclaim_of("app.slice/visible.scope"),
+            "0",
+            "the ordinary Background scope stays untouched regardless"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

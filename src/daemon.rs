@@ -474,6 +474,21 @@ fn body_write_due(
     force || (elapsed >= interval_ms && (hash != last_hash || elapsed >= 30_000))
 }
 
+// RULE watchdog-fd-recovery / audit-2026-12-20 P1-3: bounded backoff for a
+// PSI trigger the kernel errored out. Doubles from 500 ms up to a 30 s cap and
+// turns terminal after `attempts` reaches 6, so a dead fd is retried but never
+// spins.
+fn psi_reopen_delay_ms(attempts: u32) -> Option<u64> {
+    if attempts >= 6 {
+        return None;
+    }
+    Some(
+        500u64
+            .saturating_mul(1u64 << (attempts.min(6) as u64))
+            .min(30_000),
+    )
+}
+
 fn epoll_timeout_ms(
     now_ms: u64,
     next_timer_ms: u64,
@@ -781,8 +796,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     };
     let mut policy = PolicyEngine::new(cfg);
     if let Err(error) = policy.configure_cgroup_journal() {
-        eprintln!("syszen: cgroup journal recovery: {error}");
-        return 1;
+        // RULE fail-closed-without-crashloop: a bad journal must not take the
+        // daemon down into a Restart=on-failure loop. Unparsable files are
+        // quarantined by the recovery path; anything else is reported and the
+        // daemon continues with journaling disabled for this run.
+        eprintln!("syszen: cgroup journal recovery: {error}; continuing without journal recovery");
+    }
+    if policy.cgroup_journal_degraded() {
+        eprintln!("syszen: cgroup journal degraded; live clamps left in place, no guessing");
     }
     let epoll = match Epoll::new() {
         Ok(v) => v,
@@ -819,6 +840,13 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         (5, "/proc/pressure/io", "some 200000 2000000"),
     ];
     let mut psi_files: Vec<(u64, File)> = Vec::new();
+    // RULE watchdog-fd-recovery: an errored PSI trigger is not silently
+    // dropped. The token is remembered and reopened with a bounded backoff, so
+    // a transient boot race or a single bad event cannot cost the urgent
+    // memory wakeup for the rest of the session.
+    let mut psi_dead: Vec<(u64, &'static str, &'static str)> = Vec::new();
+    let mut psi_reopen_at_ms: HashMap<u64, u64> = HashMap::new();
+    let mut psi_reopen_attempts: HashMap<u64, u32> = HashMap::new();
     for (token, path, trigger) in psi_specs {
         match open_psi_trigger(path, trigger) {
             Ok(fd) => {
@@ -905,6 +933,48 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     let mut exit_code = 0;
     'main: loop {
         reap(&mut children);
+        // RULE watchdog-fd-recovery: bounded reopen of PSI triggers that the
+        // kernel errored out, with a visible notice on degrade and recovery.
+        if !psi_dead.is_empty() {
+            let now = now_monotonic_ms();
+            psi_dead.retain(|&(token, path, trigger)| {
+                if now < psi_reopen_at_ms.get(&token).copied().unwrap_or(0) {
+                    return true;
+                }
+                let attempts = psi_reopen_attempts.entry(token).or_insert(0);
+                let reopened = match open_psi_trigger(path, trigger) {
+                    Ok(fd) => {
+                        let file = File::from(fd);
+                        epoll
+                            .add(file.as_raw_fd(), EPOLLPRI | EPOLLERR | EPOLLHUP, token)
+                            .is_ok()
+                            .then(|| {
+                                psi_files.push((token, file));
+                            })
+                    }
+                    Err(_) => None,
+                };
+                if reopened.is_some() {
+                    psi_reopen_at_ms.remove(&token);
+                    psi_reopen_attempts.remove(&token);
+                    eprintln!("syszen: PSI trigger {path} '{trigger}' recovered");
+                    return false;
+                }
+                *attempts = attempts.saturating_add(1);
+                match psi_reopen_delay_ms(*attempts) {
+                    Some(delay) => {
+                        psi_reopen_at_ms.insert(token, now.saturating_add(delay));
+                        true
+                    }
+                    None => {
+                        eprintln!(
+                            "syszen: PSI trigger {path} '{trigger}' permanently degraded; timer only"
+                        );
+                        false
+                    }
+                }
+            });
+        }
         let mut events: [EpollEvent; 16] = std::array::from_fn(|_| EpollEvent::default());
         let pending_deadline_ms =
             pending_event_min_ms.map(|min_ms| last_tick_ms.saturating_add(min_ms));
@@ -958,7 +1028,14 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                 }
                 3..=5 => {
                     if (ev.events & (EPOLLERR | EPOLLHUP)) != 0 && (ev.events & EPOLLPRI) == 0 {
-                        // Drop errored PSI triggers so epoll cannot spin on dead fds.
+                        // Drop the errored fd so epoll cannot spin on it, but
+                        // keep the token: reopening on the next loop turn keeps
+                        // the urgent memory wakeup alive.
+                        if let Some(&(token, path, trigger)) =
+                            psi_specs.iter().find(|(t, _, _)| *t == ev.data)
+                        {
+                            psi_dead.push((token, path, trigger));
+                        }
                         psi_files.retain(|(t, _)| *t != ev.data);
                         continue;
                     }
@@ -1255,6 +1332,31 @@ mod tests {
             incident_reason(false, false, Mode::Gaming),
             "psi_full_growth"
         );
+    }
+
+    // RULE watchdog-fd-recovery / audit-2026-12-20 P1-3: a dead PSI trigger is
+    // retried with bounded doubling backoff and then a terminal state, so the
+    // urgent memory wakeup comes back after a transient error instead of being
+    // lost for the session — without spinning forever on a permanently dead fd.
+    #[test]
+    fn psi_reopen_backoff_doubles_caps_and_goes_terminal() {
+        assert_eq!(psi_reopen_delay_ms(0), Some(500));
+        assert_eq!(psi_reopen_delay_ms(1), Some(1_000));
+        assert_eq!(psi_reopen_delay_ms(2), Some(2_000));
+        assert_eq!(psi_reopen_delay_ms(3), Some(4_000));
+        assert_eq!(psi_reopen_delay_ms(4), Some(8_000));
+        assert_eq!(psi_reopen_delay_ms(5), Some(16_000));
+        // Monotonic non-decreasing and never above the 30 s cap.
+        let mut prev = 0;
+        for attempts in 0..6 {
+            let delay = psi_reopen_delay_ms(attempts).unwrap();
+            assert!(delay >= prev, "backoff must not shrink");
+            assert!(delay <= 30_000);
+            prev = delay;
+        }
+        // Terminal after six attempts: the caller stops retrying and logs it.
+        assert_eq!(psi_reopen_delay_ms(6), None);
+        assert_eq!(psi_reopen_delay_ms(100), None);
     }
 
     #[test]

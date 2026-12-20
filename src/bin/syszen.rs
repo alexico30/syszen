@@ -65,7 +65,9 @@ fn print_help() {
     #[cfg(target_os = "windows")]
     {
         println!("  completions <sh>    generate shell completions (powershell|bash|zsh|fish)");
-        println!("  clean               audit/clean temp & shader caches (dry-run unless --apply)");
+        println!(
+            "  clean               audit/clean temp & crash-dump caches (dry-run unless --apply)"
+        );
         println!("  daemon [--foreground|stop]  run Win32 governor or stop it gracefully");
     }
     println!("  help                show this help");
