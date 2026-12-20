@@ -55,10 +55,16 @@ echo "MemoryLow=12G persistent drop-ins installed; system runtime budget verifie
 # RULE explicit-file-mode: the hardware helper socket is now 0660 in the
 # syszen-hw group (was 0666). Add the deploying user so the gaming boost keeps
 # working after this update; otherwise it is silently refused with EPERM.
-target_user=${SUDO_USER:-$(id -un)}
-if ! id -nG "$target_user" | tr " " "\n" | grep -qx syszen-hw; then
-  usermod -aG syszen-hw "$target_user"
-  echo "Added $target_user to syszen-hw; re-login required for the hardware boost to work"
+# pkexec clears SUDO_USER, so the caller passes the real user as $3; falling
+# back to id -un inside pkexec would add root instead.
+target_user=$3
+if [ -n "$target_user" ] && [ "$target_user" != root ]; then
+  if ! id -nG "$target_user" | tr " " "\n" | grep -qx syszen-hw; then
+    usermod -aG syszen-hw "$target_user"
+    echo "Added $target_user to syszen-hw; re-login required for the hardware boost to work"
+  fi
+else
+  echo "WARN: deploy user unknown inside pkexec; add it manually: sudo usermod -aG syszen-hw <user>" >&2
 fi
 # Stop the socket-activated service before restarting its socket. Restarting
 # both units in one command can fail with "Socket service already active".
@@ -67,7 +73,7 @@ systemctl restart syszen-helper.socket
 systemctl start syszen-helper.service
 systemctl is-active --quiet syszen-helper.socket
 systemctl is-active --quiet syszen-helper.service
-' sh "$PWD" "${SYSZEN_UPDATE_CONFIG:-0}"
+' sh "$PWD" "${SYSZEN_UPDATE_CONFIG:-0}" "$(id -un)"
 
 systemctl --user daemon-reload
 systemctl --user set-property --runtime app.slice MemoryLow=12G
