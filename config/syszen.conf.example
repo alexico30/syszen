@@ -8,9 +8,10 @@ aggressiveness = aggressive
 # Polling intervals (milliseconds)
 active_poll_ms = 1000
 idle_poll_ms = 15000
-# Network Guard Apply/Restore drive up to five external commands with a 2 s
-# deadline each, so the effective floor for those calls is 8000 ms; this
-# value still sets the timeout for cheap helper calls such as ping.
+# Timeout for cheap helper calls such as ping and the hardware helper. The
+# Network Guard Apply/Restore transaction is bounded by the helper's own
+# overall request budget (NET_HELPER_REQUEST_BUDGET_MS) and a separate,
+# derived client deadline, so this value does not shorten it.
 helper_timeout_ms = 1500
 
 # Memory reclaim / pageout budgets (MiB)
