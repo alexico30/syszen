@@ -207,13 +207,29 @@ impl HelperRequest {
                     return false;
                 }
                 if self.flags & HW_FLAG_ACTIVE == 0 {
+                    // Restore request: every optional field must be zero, so a
+                    // partial "restore with defaults" cannot silently skip a
+                    // knob the boost had changed. Documented in SECURITY.md.
                     self.flags == 0
                         && self.arg0 == 0
                         && self.dma_latency_us == 0
                         && self.watermark_scale == 0
                 } else {
-                    (0..=1000).contains(&self.dma_latency_us)
-                        && (10..=200).contains(&self.watermark_scale)
+                    // RULE optional-knob-non-fatal / audit-2026-12-20 P2-6: a
+                    // field is only required to be in range when its knob is
+                    // actually requested. An ACTIVE apply that asks for EPP
+                    // alone must not be forced to invent watermark/dma values.
+                    if self.flags & HW_FLAG_DMA_LATENCY != 0
+                        && !(0..=1000).contains(&self.dma_latency_us)
+                    {
+                        return false;
+                    }
+                    if self.flags & HW_FLAG_WATERMARK != 0
+                        && !(10..=200).contains(&self.watermark_scale)
+                    {
+                        return false;
+                    }
+                    true
                 }
             }
         }
@@ -401,5 +417,36 @@ mod tests {
         active.flags = HW_FLAG_ACTIVE;
         assert!(!active.is_hw_restore());
         assert!(!HelperRequest::new(HelperCmd::Ping).is_hw_restore());
+    }
+
+    // RULE optional-knob-non-fatal / audit-2026-12-20 P2-6: fields are only
+    // range-checked when their knob is actually requested. An ACTIVE apply
+    // that lifts the EPP floor alone must not be forced to invent watermark/dma
+    // values, and those same fields must be zero on a restore.
+    #[test]
+    fn set_gaming_hw_validates_only_requested_knobs() {
+        let mut epp_only = HelperRequest::new(HelperCmd::SetGamingHw);
+        epp_only.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF;
+        // No dma / watermark requested: their zero defaults are acceptable.
+        assert!(epp_only.validate(false));
+        // If DMA is requested, its range is enforced.
+        epp_only.flags |= HW_FLAG_DMA_LATENCY;
+        epp_only.dma_latency_us = 5_000;
+        assert!(!epp_only.validate(false));
+        epp_only.dma_latency_us = 18;
+        assert!(epp_only.validate(false));
+        // Watermark range is enforced only when requested.
+        epp_only.flags |= HW_FLAG_WATERMARK;
+        epp_only.watermark_scale = 5;
+        assert!(!epp_only.validate(false));
+        epp_only.watermark_scale = 50;
+        assert!(epp_only.validate(false));
+
+        // Restore must still reject leftover non-zero optional fields.
+        let mut restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        restore.dma_latency_us = 18;
+        assert!(!restore.validate(false));
+        restore.dma_latency_us = 0;
+        assert!(restore.validate(false));
     }
 }

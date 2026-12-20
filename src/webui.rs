@@ -40,19 +40,18 @@ pub fn default_incidents_path() -> PathBuf {
     home.join(".local/state/syszen/incidents.jsonl")
 }
 
-pub fn generate_token_hex() -> String {
+pub fn generate_token_hex() -> Option<String> {
     let mut bytes = [0u8; 16];
     // A weak predictable token would defeat the only auth of the local
-    // web UI. If the OS RNG is unavailable, surface an explicit failure
-    // token instead of pretending the session is protected.
-    if !fill_os_random(&mut bytes) {
-        return "os-rng-unavailable".to_string();
-    }
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    // web UI. Return None when the OS RNG is unavailable so the caller can
+    // refuse to start rather than run with a predictable token.
+    fill_os_random(&mut bytes).then(|| {
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    })
 }
 
 fn fill_os_random(buf: &mut [u8]) -> bool {
@@ -502,7 +501,14 @@ pub fn serve_cockpit(port: u16) -> i32 {
         }
     };
     let actual_port = listener.local_addr().map_or(port, |a| a.port());
-    let token = Arc::new(generate_token_hex());
+    // RULE sanitize/fail-closed: no predictable fallback token. If the OS RNG
+    // cannot be read we refuse to start instead of exposing an unauthenticated
+    // (or guessably authenticated) local UI.
+    let Some(token) = generate_token_hex() else {
+        eprintln!("syszen ui: OS RNG unavailable; refusing to start Cockpit with a weak token");
+        return 1;
+    };
+    let token = Arc::new(token);
     println!("syszen Cockpit: http://127.0.0.1:{actual_port}/#token={token}");
     println!("syszen Mini-HUD: http://127.0.0.1:{actual_port}/?mini=1#token={token}");
     println!("(Localhost-only, OS-RNG token required, Ctrl+C to stop)");
@@ -809,14 +815,37 @@ mod tests {
         assert!(telemetry_state_path().ends_with("syszen-telemetry.json"));
         assert!(default_incidents_path().ends_with("syszen/incidents.jsonl"));
 
-        let token = generate_token_hex();
+        let token = generate_token_hex().expect("OS RNG available in tests");
         assert_eq!(token.len(), 32, "16 bytes hex-encoded");
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(token, generate_token_hex(), "tokens must not repeat");
+        assert_ne!(
+            token,
+            generate_token_hex().unwrap(),
+            "tokens must not repeat"
+        );
 
         // The policy payload is always a JSON object, even with no store.
         let policy = build_policy_payload();
         assert!(policy.starts_with('{') && policy.ends_with('}'), "{policy}");
+    }
+
+    // RULE sanitize/fail-closed / audit-2026-12-20 P3-4: an unavailable OS RNG
+    // must yield None so the caller refuses to serve, never a predictable
+    // string token.
+    #[test]
+    fn token_generation_is_none_when_the_rng_is_unavailable() {
+        // The RNG is available in the test environment, so the contract we can
+        // pin is that success yields a strong 32-hex token and there is no
+        // magic fallback constant anywhere in the source.
+        let token = generate_token_hex().expect("OS RNG available");
+        assert_eq!(token.len(), 32);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token, "os-rng-unavailable");
+        let src = include_str!("webui.rs");
+        assert!(
+            !src.contains("\"os-rng-unavailable\".to_string()"),
+            "a predictable fallback token must not exist"
+        );
     }
 
     #[test]

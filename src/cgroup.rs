@@ -1,6 +1,6 @@
 use crate::config::Aggressiveness;
 use crate::metrics::{parse_psi_str, PsiStats};
-use crate::sys::{current_uid, page_size_bytes, O_NOFOLLOW};
+use crate::sys::{current_uid, now_monotonic_ms, page_size_bytes, O_NOFOLLOW};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -111,7 +111,6 @@ struct SavedScope {
     cpuset_saved: Option<Option<String>>,
     cpuset_written: Option<String>,
     cpuset_prev: Option<Option<String>>,
-    memory_high_dynamic: bool,
     written: [Option<String>; 8],
     journal_prev: [Option<Option<String>>; 8],
     journal_dev: u64,
@@ -186,10 +185,17 @@ pub struct CgroupManager {
     total_ram: u64,
     saved: HashMap<PathBuf, SavedScope>,
     cpuset_disabled: bool,
+    /// When the global cpuset controller was judged unavailable, and until when
+    /// that judgement holds. A transient absence is re-probed after the TTL
+    /// instead of disabling cpuset steering for the whole session.
+    cpuset_disabled_until_ms: Option<u64>,
     journal: Option<JournalConfig>,
     journal_cache: HashMap<PathBuf, Vec<u8>>,
     io_weight_effective: bool,
     cpu_controls_effective: bool,
+    /// Set when a journal file could not be parsed and was quarantined. The
+    /// daemon keeps running (no crash loop) but reports degraded honestly.
+    journal_degraded: bool,
 }
 
 pub fn default_journal_dir() -> PathBuf {
@@ -228,12 +234,14 @@ impl CgroupManager {
             total_ram,
             saved: HashMap::new(),
             cpuset_disabled: false,
+            cpuset_disabled_until_ms: None,
             journal: None,
             journal_cache: HashMap::new(),
             // Policy overwrites this from detected metrics before any
             // role, governor or stutter write on every tick.
             io_weight_effective: true,
             cpu_controls_effective: true,
+            journal_degraded: false,
         }
     }
 
@@ -321,14 +329,30 @@ impl CgroupManager {
             }
             let parsed = read_journal_file(&path).and_then(|text| parse_journal(&text));
             let Some(parsed) = parsed else {
-                // An unparsable file may be a truncated write from a crash
-                // mid-transaction: removing it silently would hide a scope
-                // whose clamps were never rolled back. Refuse instead of
-                // guessing what the missing fields contained.
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("cgroup journal file is not parsable: {}", path.display()),
-                ));
+                // RULE fail-closed-without-crashloop: an unparsable file may be
+                // a truncated write from a crash mid-transaction, so never guess
+                // what the missing fields meant. Quarantine it (rename, keeping
+                // the bytes) and keep running with an honest degraded state
+                // instead of aborting the whole daemon into a Restart=on-failure
+                // crash loop. The clamps it described are left in place.
+                let quarantined =
+                    path.with_extension(format!("journal.bad.{}", now_monotonic_ms()));
+                match fs::rename(&path, &quarantined) {
+                    Ok(()) => {
+                        eprintln!(
+                            "syszen: cgroup journal quarantined at {}; previous clamps left in place (degraded)",
+                            quarantined.display()
+                        );
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "syszen: cgroup journal at {} is not parsable and could not be quarantined; left in place (degraded)",
+                            path.display()
+                        );
+                    }
+                }
+                self.journal_degraded = true;
+                continue;
             };
             if parsed.boot_id != boot_id
                 || parsed.uid != config.uid
@@ -721,8 +745,6 @@ impl CgroupManager {
             Ok(()) => {
                 if let Some(entry) = self.saved.get_mut(&dir) {
                     entry.overlay[index][source.index()] = candidate;
-                    entry.memory_high_dynamic =
-                        entry.overlay[index][ClampSource::DynamicMemory.index()].is_some();
                 }
                 Ok(())
             }
@@ -730,8 +752,6 @@ impl CgroupManager {
                 if self.field_foreign(&dir, index) {
                     if let Some(entry) = self.saved.get_mut(&dir) {
                         entry.overlay[index][source.index()] = None;
-                        entry.memory_high_dynamic =
-                            entry.overlay[index][ClampSource::DynamicMemory.index()].is_some();
                     }
                 }
                 Err(error)
@@ -741,6 +761,14 @@ impl CgroupManager {
 
     pub fn set_cpu_controls_effective(&mut self, effective: bool) {
         self.cpu_controls_effective = effective;
+    }
+
+    /// True when a journal file could not be parsed at startup and was
+    /// quarantined: live clamps are left in place and never guessed, but the
+    /// daemon keeps running (audit-2026-12-20 P2-2: aborting here would crash
+    /// loop under Restart=on-failure).
+    pub fn journal_degraded(&self) -> bool {
+        self.journal_degraded
     }
 
     pub fn cpu_controls_effective(&self) -> bool {
@@ -1073,8 +1101,28 @@ impl CgroupManager {
         Some(out)
     }
 
-    pub fn effective_cpuset_str(&self, rel_cgroup: &str) -> Option<String> {
-        if self.cpuset_disabled {
+    /// True while the global cpuset controller is judged unavailable.
+    ///
+    /// RULE per-scope-error-isolation: the judgement is time-boxed. Once the
+    /// TTL elapses the flag clears and the controller is probed again by the
+    /// next write, so a transient boot-order absence never disables cpuset
+    /// steering for the whole session.
+    fn cpuset_unavailable(&mut self) -> bool {
+        if !self.cpuset_disabled {
+            return false;
+        }
+        match self.cpuset_disabled_until_ms {
+            Some(until) if now_monotonic_ms() >= until => {
+                self.cpuset_disabled = false;
+                self.cpuset_disabled_until_ms = None;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    pub fn effective_cpuset_str(&mut self, rel_cgroup: &str) -> Option<String> {
+        if self.cpuset_unavailable() {
             return None;
         }
         let dir = self.dir_or_err(rel_cgroup).ok()?;
@@ -1108,7 +1156,7 @@ impl CgroupManager {
         let _ = self.ensure_saved(&dir);
         match list {
             Some(val) => {
-                if self.cpuset_disabled {
+                if self.cpuset_unavailable() {
                     return Ok(false);
                 }
                 let trimmed = val.trim();
@@ -1190,11 +1238,19 @@ impl CgroupManager {
                     return Err(error);
                 }
                 if let Err(e) = fs::write(dir.join("cpuset.cpus"), trimmed) {
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(13 | 95) // EACCES | EOPNOTSUPP when controller is unconfigured globally
-                    ) {
+                    // RULE per-scope-error-isolation: a failure while writing
+                    // one scope must not disable the subsystem. EACCES during
+                    // delegation is per-scope; a missing file on this scope
+                    // (ENOENT) means this scope lacks the controller but
+                    // others may have it. Only the kernel's global rejection
+                    // (EOPNOTSUPP: controller not mounted/unconfigured) is
+                    // global, and even that is re-probed after a TTL instead
+                    // of standing for the rest of the session.
+                    if e.raw_os_error() == Some(95) {
+                        // EOPNOTSUPP
                         self.cpuset_disabled = true;
+                        self.cpuset_disabled_until_ms =
+                            Some(now_monotonic_ms().saturating_add(60_000));
                     }
                     let now = read_trim(&dir, "cpuset.cpus");
                     if let Some(entry) = self.saved.get_mut(&dir) {
@@ -1476,9 +1532,6 @@ impl CgroupManager {
                 if should_clear {
                     if let Some(scope) = self.saved.get_mut(&dir) {
                         scope.overlay[index][source.index()] = None;
-                        if index == 6 && source == ClampSource::DynamicMemory {
-                            scope.memory_high_dynamic = false;
-                        }
                         cleared += 1;
                     }
                 }
@@ -1546,9 +1599,6 @@ impl CgroupManager {
             if should_clear {
                 if let Some(scope) = self.saved.get_mut(&dir) {
                     scope.overlay[index][source.index()] = None;
-                    if index == 6 && source == ClampSource::DynamicMemory {
-                        scope.memory_high_dynamic = false;
-                    }
                 }
             }
         }
@@ -1590,9 +1640,6 @@ impl CgroupManager {
             if should_clear {
                 if let Some(scope) = self.saved.get_mut(&dir) {
                     scope.overlay[index] = Default::default();
-                    if index == 6 {
-                        scope.memory_high_dynamic = false;
-                    }
                 }
             }
         }
@@ -2296,7 +2343,6 @@ impl CgroupManager {
                 cpuset_saved: None,
                 cpuset_written: None,
                 cpuset_prev: None,
-                memory_high_dynamic: false,
                 written: Default::default(),
                 journal_prev: Default::default(),
                 journal_dev: metadata.as_ref().map_or(0, |metadata| metadata.dev()),
@@ -3978,6 +4024,70 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // RULE per-scope-error-isolation / audit-2026-12-20 P1-5: an EACCES while
+    // writing one scope's cpuset.cpus must not disable cpuset steering for
+    // every other scope, and a global EOPNOTSUPP judgement must be re-probed
+    // after its TTL rather than standing for the whole session.
+    #[test]
+    fn cpuset_eaccess_on_one_scope_does_not_disable_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root();
+        let writable = root.join("writable.scope");
+        let denied = root.join("denied.scope");
+        fs::create_dir_all(&writable).unwrap();
+        fs::create_dir_all(&denied).unwrap();
+        fs::write(writable.join("cpuset.cpus"), "").unwrap();
+        fs::write(denied.join("cpuset.cpus"), "").unwrap();
+        // EACCES for this scope only: read-only file.
+        let mut perms = fs::metadata(denied.join("cpuset.cpus"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(denied.join("cpuset.cpus"), perms).unwrap();
+
+        let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        assert!(
+            mgr.set_cpuset_cpus("denied.scope", Some("4-7")).is_err(),
+            "the read-only scope must fail"
+        );
+        assert!(
+            mgr.set_cpuset_cpus("writable.scope", Some("4-7")).unwrap(),
+            "a per-scope EACCES must not disable steering for other scopes"
+        );
+        assert_eq!(
+            fs::read_to_string(writable.join("cpuset.cpus")).unwrap(),
+            "4-7"
+        );
+        assert!(
+            !mgr.cpuset_disabled,
+            "no global flag from a per-scope error"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cpuset_global_unavailable_is_reprobed_after_ttl() {
+        let root = temp_root();
+        let scope = root.join("bg.scope");
+        fs::create_dir_all(&scope).unwrap();
+        fs::write(scope.join("cpuset.cpus"), "").unwrap();
+
+        let mut mgr = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        // Simulate the kernel's global rejection: the flag plus an elapsed TTL.
+        mgr.cpuset_disabled = true;
+        mgr.cpuset_disabled_until_ms = Some(now_monotonic_ms().saturating_sub(1));
+        assert!(
+            mgr.set_cpuset_cpus("bg.scope", Some("4-7")).unwrap(),
+            "an expired global judgement must be re-probed, not permanent"
+        );
+        assert_eq!(
+            fs::read_to_string(scope.join("cpuset.cpus")).unwrap(),
+            "4-7"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn clear_overlays_partial_failure_keeps_failed_overlay() {
         use std::os::unix::fs::PermissionsExt;
@@ -4373,6 +4483,48 @@ mod tests {
         assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "777");
         manager.restore_dir("app.slice").unwrap();
         assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "777");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // RULE overlay-floor-precedence / audit-2026-12-20 P1-2: two restrictive
+    // owners writing cpu.weight must not drop an ordinary Background scope
+    // below the interactive floor. Phase is the contextual base and Thermal is
+    // a cap, so before the fix `min(phase, thermal)` produced 5 even though the
+    // thermal path meant 20 to be a floor.
+    #[test]
+    fn phase_overlay_cannot_drop_ordinary_background_below_floor() {
+        let root = temp_root();
+        let scope = root.join("app.slice");
+        write_scope_files(&scope);
+        let mut manager = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
+        manager
+            .apply_role("app.slice", ScopeRole::Background, true, false, 0)
+            .unwrap();
+        // Extreme MenuIdle phase dose is 5; Thermal would ask for 25 (tier 1).
+        // The policy layer now floors both writes at 20, so the effective value
+        // must be 20, not min(5, 25) = 5.
+        manager
+            .set_cpu_weight("app.slice", ClampSource::Phase, Some(20))
+            .unwrap();
+        manager
+            .set_cpu_weight("app.slice", ClampSource::Thermal, Some(25))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(scope.join("cpu.weight")).unwrap(),
+            "20",
+            "the ordinary-background floor must survive the restrictive min"
+        );
+        // A deferrable scope is allowed all the way down.
+        manager
+            .set_cpu_weight("app.slice", ClampSource::Phase, Some(5))
+            .unwrap();
+        manager.clear_source(ClampSource::Thermal);
+        manager.clear_source(ClampSource::Phase);
+        manager
+            .set_cpu_weight("app.slice", ClampSource::Phase, Some(5))
+            .unwrap();
+        assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
+        manager.restore_dir("app.slice").unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -4884,22 +5036,31 @@ mod tests {
         assert_eq!(files.len(), 1);
         fs::write(&files[0], "corrupted\n").unwrap();
 
-        // configure_journal (active=true) already runs recovery, so the
-        // corrupted file must surface here, not be silently dropped.
+        // configure_journal (active=true) already runs recovery. RULE
+        // fail-closed-without-crashloop (audit-2026-12-20 P2-2): a bad journal
+        // must NOT abort the daemon into a Restart=on-failure loop. Recovery
+        // succeeds, reports degraded, quarantines the bytes and leaves the
+        // clamp in place.
         let mut recovery = CgroupManager::with_root_and_ram(root.clone(), 8 * 1024 * 1024 * 1024);
-        let error = recovery
+        let recovered = recovery
             .configure_journal(
                 journal_dir.clone(),
                 Some(TEST_BOOT_ID.to_string()),
                 crate::sys::current_uid(),
                 true,
             )
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("not parsable"));
-        // The undecodable file must survive: recovery may not guess which
-        // clamps it was about to roll back.
-        assert_eq!(journal_files(&journal_dir).len(), 1);
+            .expect("a corrupt journal must not abort startup");
+        assert_eq!(recovered, 0, "no scope restored from a corrupt journal");
+        assert!(recovery.journal_degraded(), "the daemon reports degraded");
+        // The undecodable bytes survive under a quarantine name: recovery may
+        // not guess which clamps it was about to roll back.
+        let quarantined: Vec<_> = std::fs::read_dir(&journal_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("journal.bad."))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "exactly one quarantined journal");
         // The clamp from the crashed session stays in place until the file
         // is resolved by a human.
         assert_eq!(fs::read_to_string(scope.join("cpu.weight")).unwrap(), "5");
