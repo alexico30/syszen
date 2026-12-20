@@ -179,7 +179,21 @@ fn run() -> i32 {
             }
         }
         "clean" => cli::cmd_clean(&cfg, dry_run_flag || !apply),
-        "daemon" => daemon::run_daemon(cfg, foreground),
+        "daemon" => {
+            // RULE validate-symmetry: the same invariant checks that a SIGHUP
+            // reload enforces must hold at startup too. "Start accepted it,
+            // reload rejects it" lets an inconsistent config drive absurd
+            // doses until the first reload.
+            let errs = cfg.validate();
+            if !errs.is_empty() {
+                for e in &errs {
+                    eprintln!("syszen config error: {e}");
+                }
+                eprintln!("syszen: refusing to start with an invalid config");
+                return 2;
+            }
+            daemon::run_daemon(cfg, foreground)
+        }
         _ => 2,
     }
 }

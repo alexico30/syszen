@@ -763,7 +763,17 @@ fn nft_script(desired: &NetGuardDesired) -> String {
     let mut scopes = desired.scopes.clone();
     scopes.sort();
     let mut out = String::new();
-    let _ = writeln!(out, "create table inet syszen_net {{");
+    // RULE idempotent-nft-replace: `add table` + `flush table` (declarative,
+    // unlike `create table`) makes the same script correct for the first apply
+    // and for a scope-only update of an existing table — verified with
+    // `nft -c` twice in a row. `create table` failed the second time and left
+    // the DSCP scope list stale. Flushing the whole table is safe: every rule
+    // in it carries our `syszen-net-v1` marker (ownership probed before this
+    // runs), and flush+re-add is one nft transaction, so rules move from the
+    // old set straight to the new one with no unclassified gap.
+    let _ = writeln!(out, "add table inet syszen_net");
+    let _ = writeln!(out, "flush table inet syszen_net");
+    let _ = writeln!(out, "table inet syszen_net {{");
     let _ = writeln!(out, "  chain output {{");
     let _ = writeln!(
         out,
@@ -3546,9 +3556,42 @@ mod tests {
     }
 
     #[test]
+    fn nft_script_is_idempotent_for_scope_only_updates() {
+        // RULE idempotent-nft-replace / audit-2026-12-20 P1-4: the script must
+        // be valid the second time, when the table already exists. `create
+        // table` failed there and left the DSCP scope list stale. `add table`
+        // followed by `flush table` is safe to re-run.
+        let mut desired = sample_desired();
+        desired.scopes = vec![
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-one.scope".to_string(),
+        ];
+        let first = nft_script(&desired);
+        desired.scopes = vec![
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-two.scope".to_string(),
+        ];
+        let second = nft_script(&desired);
+
+        for script in [&first, &second] {
+            assert!(
+                !script.contains("create table"),
+                "must not create unconditionally"
+            );
+            assert!(script.starts_with("add table inet syszen_net"));
+            assert!(script.contains("flush table inet syszen_net"));
+        }
+        // Each script carries exactly its own scope set, so the second apply
+        // fully replaces the first.
+        assert!(first.contains("app-one.scope") && !first.contains("app-two.scope"));
+        assert!(second.contains("app-two.scope") && !second.contains("app-one.scope"));
+    }
+
+    #[test]
     fn nft_script_marks_only_bulk_scopes() {
         let script = nft_script(&sample_desired());
-        assert!(script.contains("create table inet syszen_net"));
+        assert!(script.contains("table inet syszen_net {"));
+        assert!(!script.contains("create table"), "must be idempotent");
+        assert!(script.contains("add table inet syszen_net"));
+        assert!(script.contains("flush table inet syszen_net"));
         assert!(script.contains("socket cgroupv2 level 5"));
         assert!(script.contains("ip dscp set cs1"));
         assert!(script.contains("ip6 dscp set cs1"));
@@ -3936,7 +3979,8 @@ mod tests {
             "user.slice/user-1000.slice/user@1000.service/app.slice/app-a.scope".to_string(),
         ];
         let script = nft_script(&desired);
-        assert!(script.starts_with("create table inet syszen_net {"));
+        assert!(script.starts_with("add table inet syszen_net"));
+        assert!(script.contains("flush table inet syszen_net"));
         assert!(script.trim_end().ends_with('}'));
         assert!(script.contains("type filter hook output priority mangle; policy accept;"));
         // Two scopes, one IPv4 and one IPv6 rule each. The level is the
@@ -3954,7 +3998,7 @@ mod tests {
         // No scopes means a valid but empty table.
         desired.scopes.clear();
         let empty = nft_script(&desired);
-        assert!(empty.contains("create table inet syszen_net {"));
+        assert!(empty.contains("add table inet syszen_net"));
         assert!(!empty.contains("socket cgroupv2"));
     }
 

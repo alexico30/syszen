@@ -81,7 +81,7 @@ net_probe_target = 1.1.1.1:443
 # substrings). Game/protect match comm, exe, cmdline and cgroup; protect wins
 # if a process matches both lists. Deferrable matches process identity only
 # (not cgroup) and applies only when every process in a scope is deferrable.
-# Example: game_whitelist = mygame, protect_whitelist = helium, discord
+# Example: game_whitelist = mygame, protect_whitelist = browser, discord
 game_whitelist =
 protect_whitelist =
 deferrable_whitelist =

@@ -679,7 +679,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
                 };
                 println!(
                     "  {:<36.36} kind={:<10} cur={:>6.0}M low={:>5.0}M high={:>6} w={} uclamp={:.1}%{}",
-                    sc.unit,
+                    esc(&sc.unit),
                     sc.kind,
                     sc.memory_current_kb as f64 / 1024.0,
                     sc.memory_low_kb as f64 / 1024.0,
@@ -801,7 +801,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         println!(
             "{:>7} {:<18.18} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>9.2} {:>9.0}",
             p.pid,
-            p.comm,
+            esc(&p.comm),
             p.rss_kb as f64 / 1024.0,
             p.pss_kb as f64 / 1024.0,
             p.swap_pss_kb as f64 / 1024.0,
@@ -977,7 +977,7 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
             frame.push_str(&format!(
                 "{:>7} {:<18.18} {:>9.1} {:>9.1} {:>9.1} {:>9.2} {:>9.2} {:>9.0}\x1b[K\n",
                 p.pid,
-                p.comm,
+                esc(&p.comm),
                 p.rss_kb as f64 / 1024.0,
                 p.pss_kb as f64 / 1024.0,
                 p.swap_pss_kb as f64 / 1024.0,
@@ -2104,7 +2104,7 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
             for (pid, comm, rss) in &rec.top_procs {
                 println!(
                     "    - {:<18} pid={:<7} rss={:.1} MiB",
-                    comm,
+                    esc(comm),
                     pid,
                     *rss as f64 / 1024.0
                 );
