@@ -1,4 +1,4 @@
-CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
+CARGO ?= "$(or $(shell command -v cargo 2>/dev/null),$(HOME)/.cargo/bin/cargo)"
 PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
@@ -13,9 +13,17 @@ ifeq ($(OPT_NATIVE),1)
 export RUSTFLAGS := -C target-cpu=native $(RUSTFLAGS)
 endif
 
-BIN_SYSZEN = target/release/syszen
-BIN_HELPER = target/release/syszen-helper
-BIN_NET_HELPER = target/release/syszen-net-helper
+ifeq ($(wildcard Cargo.toml),)
+RELEASE_BIN_DIR = .
+INSTALL_SYSTEM_HINT = Re-extract the release archive and check that all three binaries are executable
+else
+RELEASE_BIN_DIR = target/release
+INSTALL_SYSTEM_HINT = Run 'make build' as user first
+endif
+
+BIN_SYSZEN = $(RELEASE_BIN_DIR)/syszen
+BIN_HELPER = $(RELEASE_BIN_DIR)/syszen-helper
+BIN_NET_HELPER = $(RELEASE_BIN_DIR)/syszen-net-helper
 
 .PHONY: all build test check install install-user install-applet install-system uninstall uninstall-user uninstall-applet uninstall-system clean
 
@@ -36,37 +44,91 @@ install: install-user
 
 install-user: build
 	install -Dm755 "$(BIN_SYSZEN)" "$(HOME)/.local/bin/syszen"
-	install -Dm644 systemd/syszen.service $(HOME)/.config/systemd/user/syszen.service
+	install -Dm644 systemd/syszen.service "$(HOME)/.config/systemd/user/syszen.service"
 	-systemctl --user daemon-reload
 	@echo "Installed user daemon. Enable with: systemctl --user enable --now syszen.service"
 
+APPLET_SOURCE := packaging/cinnamon/syszen@local
+APPLET_DIR = $(HOME)/.local/share/cinnamon/applets/syszen@local
+
 install-applet:
-	install -Dm644 packaging/cinnamon/syszen@local/metadata.json $(HOME)/.local/share/cinnamon/applets/syszen@local/metadata.json
-	install -Dm644 packaging/cinnamon/syszen@local/applet.js $(HOME)/.local/share/cinnamon/applets/syszen@local/applet.js
+	install -Dm644 "$(APPLET_SOURCE)/metadata.json" "$(APPLET_DIR)/metadata.json"
+	install -Dm644 "$(APPLET_SOURCE)/applet.js" "$(APPLET_DIR)/applet.js"
 	@echo "Installed Cinnamon applet -> System Settings -> Applets -> syszen Live Telemetry"
 
 uninstall-applet:
-	rm -rf $(HOME)/.local/share/cinnamon/applets/syszen@local
+	@set -e; \
+	if [ -L "$(APPLET_DIR)" ]; then exit 0; fi; \
+	for file in metadata.json applet.js; do \
+		dst="$(APPLET_DIR)/$$file"; \
+		if [ ! -L "$$dst" ] && [ -f "$$dst" ] && cmp -s "$(APPLET_SOURCE)/$$file" "$$dst"; then \
+			rm -f -- "$$dst"; \
+		fi; \
+	done; \
+	rmdir -- "$(APPLET_DIR)" 2>/dev/null || :
+
+HELPER_SOCKETS := syszen-helper.socket syszen-net-helper.socket
+HELPER_SERVICES := syszen-helper.service syszen-net-helper.service
+
+# Stop activation before stopping the services. Missing units are normal on a
+# fresh install, but every unit must be confirmed stopped before changing files.
+define stop-and-check-helpers
+	systemctl stop $(HELPER_SOCKETS) 2>/dev/null || :; \
+	systemctl stop $(HELPER_SERVICES) 2>/dev/null || :; \
+	for unit in $(HELPER_SOCKETS) $(HELPER_SERVICES); do \
+		status=0; \
+		state=$$(systemctl is-active "$$unit") || status=$$?; \
+		case "$$status:$$state" in \
+			3:inactive|3:failed|4:inactive|4:unknown) ;; \
+			*) printf 'Cannot confirm %s is stopped (%s, exit %s); aborting.\n' "$$unit" "$$state" "$$status" >&2; exit 1 ;; \
+		esac; \
+	done; \
+	for journal in /var/lib/syszen/hw-state /var/lib/syszen/net-state; do \
+		if [ -e "$$journal" ] || [ -L "$$journal" ]; then \
+			printf 'Rollback journal remains at %s; resolve rollback before continuing.\n' "$$journal" >&2; \
+			exit 1; \
+		fi; \
+	done
+endef
 
 install-system:
-	@test -x "$(BIN_SYSZEN)" && test -x "$(BIN_HELPER)" && test -x "$(BIN_NET_HELPER)" || (echo "Run 'make build' as user first" && exit 1)
-	@if [ -z "$(DESTDIR)" ]; then was_active=0; if systemctl is-active --quiet syszen-net-helper.socket 2>/dev/null; then was_active=1; fi; systemctl stop syszen-net-helper.socket syszen-net-helper.service 2>/dev/null || true; if systemctl is-active --quiet syszen-net-helper.service 2>/dev/null || [ -e /var/lib/syszen/net-state ]; then echo "syszen-net-helper state remains after stop; resolve rollback before upgrade" >&2; exit 1; fi; printf '%s\n' "$$was_active" > /run/syszen-net-helper-was-active; fi
-	install -Dm755 "$(BIN_SYSZEN)" "$(DESTDIR)$(BINDIR)/syszen"
-	install -Dm755 "$(BIN_HELPER)" "$(DESTDIR)$(BINDIR)/syszen-helper"
-	install -Dm755 "$(BIN_NET_HELPER)" "$(DESTDIR)$(BINDIR)/syszen-net-helper"
-	install -Dm644 systemd/syszen-helper.socket "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket"
-	install -Dm644 systemd/syszen-net-helper.socket "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.socket"
-	install -Dm644 systemd/syszen-net.sysusers "$(DESTDIR)/usr/lib/sysusers.d/syszen-net.conf"
-	install -d "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)" "$(DESTDIR)/usr/lib/systemd/user"
-	sed 's|/usr/local/bin/syszen-helper|$(BINDIR)/syszen-helper|' systemd/syszen-helper.service > "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service"
-	sed 's|/usr/local/bin/syszen-net-helper|$(BINDIR)/syszen-net-helper|' systemd/syszen-net-helper.service > "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.service"
-	sed 's|%h/.local/bin/syszen|$(BINDIR)/syszen|' systemd/syszen.service > "$(DESTDIR)/usr/lib/systemd/user/syszen.service"
-	chmod 644 "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service" "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.service" "$(DESTDIR)/usr/lib/systemd/user/syszen.service"
-	install -Dm644 config/syszen.conf.example "$(DESTDIR)/etc/syszen.conf.example"
-	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/syszen/LICENSE"
-	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/README.md"
-	install -Dm644 CHANGELOG.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/CHANGELOG.md"
-	@if [ -z "$(DESTDIR)" ]; then systemd-sysusers /usr/lib/sysusers.d/syszen-net.conf; systemctl daemon-reload; if [ "$$(cat /run/syszen-net-helper-was-active 2>/dev/null)" = "1" ]; then systemctl start syszen-net-helper.socket; fi; rm -f /run/syszen-net-helper-was-active; fi
+	@test -x "$(BIN_SYSZEN)" && test -x "$(BIN_HELPER)" && test -x "$(BIN_NET_HELPER)" || (echo "$(INSTALL_SYSTEM_HINT)" && exit 1)
+	@set -e; \
+	active_sockets=; \
+	if [ -z "$(DESTDIR)" ]; then \
+		for socket in $(HELPER_SOCKETS); do \
+			status=0; \
+			systemctl is-active --quiet "$$socket" || status=$$?; \
+			case "$$status" in \
+				0) active_sockets="$$active_sockets $$socket" ;; \
+				3|4) ;; \
+				*) printf 'Cannot check %s (exit %s); aborting.\n' "$$socket" "$$status" >&2; exit 1 ;; \
+			esac; \
+		done; \
+		$(stop-and-check-helpers); \
+	fi; \
+	install -Dm755 "$(BIN_SYSZEN)" "$(DESTDIR)$(BINDIR)/syszen"; \
+	install -Dm755 "$(BIN_HELPER)" "$(DESTDIR)$(BINDIR)/syszen-helper"; \
+	install -Dm755 "$(BIN_NET_HELPER)" "$(DESTDIR)$(BINDIR)/syszen-net-helper"; \
+	install -Dm644 systemd/syszen-helper.socket "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket"; \
+	install -Dm644 systemd/syszen-net-helper.socket "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.socket"; \
+	install -Dm644 systemd/syszen-net.sysusers "$(DESTDIR)/usr/lib/sysusers.d/syszen-net.conf"; \
+	install -d "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)" "$(DESTDIR)/usr/lib/systemd/user"; \
+	sed 's|/usr/local/bin/syszen-helper|$(BINDIR)/syszen-helper|' systemd/syszen-helper.service > "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service"; \
+	sed 's|/usr/local/bin/syszen-net-helper|$(BINDIR)/syszen-net-helper|' systemd/syszen-net-helper.service > "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.service"; \
+	sed 's|%h/.local/bin/syszen|$(BINDIR)/syszen|' systemd/syszen.service > "$(DESTDIR)/usr/lib/systemd/user/syszen.service"; \
+	chmod 644 "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service" "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.service" "$(DESTDIR)/usr/lib/systemd/user/syszen.service"; \
+	install -Dm644 config/syszen.conf.example "$(DESTDIR)/etc/syszen.conf.example"; \
+	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/syszen/LICENSE"; \
+	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/README.md"; \
+	install -Dm644 CHANGELOG.md "$(DESTDIR)$(PREFIX)/share/doc/syszen/CHANGELOG.md"; \
+	if [ -z "$(DESTDIR)" ]; then \
+		systemd-sysusers /usr/lib/sysusers.d/syszen-net.conf; \
+		systemctl daemon-reload; \
+		if [ -n "$$active_sockets" ]; then \
+			systemctl start $$active_sockets; \
+		fi; \
+	fi
 	@echo "Installed system binaries. Add your user to the syszen-net and syszen-hw groups, re-login, then enable with: sudo systemctl enable --now syszen-helper.socket syszen-net-helper.socket"
 
 uninstall: uninstall-user
@@ -78,13 +140,13 @@ uninstall-user:
 	@echo "Removed user service & binary (user config/state preserved)."
 
 uninstall-system:
-	@if [ -z "$(DESTDIR)" ]; then systemctl stop syszen-net-helper.socket syszen-net-helper.service 2>/dev/null || true; if systemctl is-active --quiet syszen-net-helper.service 2>/dev/null || [ -e /var/lib/syszen/net-state ]; then echo "syszen-net-helper rollback is incomplete; uninstall aborted and journal/units preserved" >&2; exit 1; fi; systemctl stop syszen-helper.socket syszen-helper.service 2>/dev/null || true; if [ -e /var/lib/syszen/hw-state ]; then echo "syszen-helper hardware state remains after stop; uninstall aborted and state preserved" >&2; exit 1; fi; systemctl disable syszen-net-helper.socket syszen-net-helper.service syszen-helper.socket syszen-helper.service 2>/dev/null || true; fi
+	@if [ -z "$(DESTDIR)" ]; then \
+		$(stop-and-check-helpers); \
+		systemctl disable $(HELPER_SOCKETS) $(HELPER_SERVICES) 2>/dev/null || :; \
+	fi
 	rm -f "$(DESTDIR)$(BINDIR)/syszen"
 	rm -f "$(DESTDIR)$(BINDIR)/syszen"-helper
 	rm -f "$(DESTDIR)$(BINDIR)/syszen"-net-helper
-	rm -f "$(DESTDIR)/var/lib/syszen/hw-state" "$(DESTDIR)/var/lib/syszen/hw-state.tmp"
-	rm -f "$(DESTDIR)/var/lib/syszen/net-state" "$(DESTDIR)/var/lib/syszen/net-state.tmp"
-	@rmdir "$(DESTDIR)/var/lib/syszen" 2>/dev/null || true
 	rm -f "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.socket"
 	rm -f "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-helper.service"
 	rm -f "$(DESTDIR)$(SYSTEMD_SYSTEM_DIR)/syszen-net-helper.socket"
@@ -94,6 +156,11 @@ uninstall-system:
 	rm -f "$(DESTDIR)/etc/syszen.conf.example"
 	rm -rf "$(DESTDIR)$(PREFIX)/share/licenses/syszen" "$(DESTDIR)$(PREFIX)/share/doc/syszen"
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
+	@if [ -n "$(DESTDIR)" ]; then \
+		rm -f "$(DESTDIR)/var/lib/syszen/hw-state" "$(DESTDIR)/var/lib/syszen/net-state"; \
+	fi
+	rm -f "$(DESTDIR)/var/lib/syszen/hw-state.tmp" "$(DESTDIR)/var/lib/syszen/net-state.tmp"
+	@rmdir "$(DESTDIR)/var/lib/syszen" 2>/dev/null || true
 	@echo "Removed system binaries, units & hardware/network state (config preserved)."
 
 clean:

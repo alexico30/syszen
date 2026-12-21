@@ -39,6 +39,7 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ELEVATION_CLASS: u32 = 20;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const EVENT_MODIFY_STATE: u32 = 0x0002;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -343,6 +344,12 @@ extern "system" {
         resume: BOOL,
     ) -> BOOL;
     pub fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+    pub fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const HANDLE,
+        wait_all: BOOL,
+        milliseconds: u32,
+    ) -> u32;
     pub fn CreateEventW(
         attrs: *const c_void,
         manual_reset: BOOL,
@@ -350,7 +357,6 @@ extern "system" {
         name: *const u16,
     ) -> HANDLE;
     pub fn SetEvent(event: HANDLE) -> BOOL;
-    pub fn ResetEvent(event: HANDLE) -> BOOL;
     pub fn OpenEventW(access: u32, inherit: BOOL, name: *const u16) -> HANDLE;
     pub fn CreateMutexW(attrs: *const c_void, initial_owner: BOOL, name: *const u16) -> HANDLE;
     pub fn GetLastError() -> u32;

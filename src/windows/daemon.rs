@@ -22,11 +22,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -53,6 +54,25 @@ pub fn lock_path() -> PathBuf {
 
 pub fn incidents_path() -> PathBuf {
     data_dir().join("incidents.jsonl")
+}
+
+fn write_rt(p: &Path, body: &str) -> bool {
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = p.with_file_name(format!(
+        "{}.tmp.{}",
+        p.file_name().and_then(|s| s.to_str()).unwrap_or("syszen"),
+        std::process::id()
+    ));
+    if fs::write(&tmp, body)
+        .and_then(|()| fs::rename(&tmp, p))
+        .is_ok()
+    {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 fn now_unix_secs() -> u64 {
@@ -196,20 +216,44 @@ fn write_incident(m: &WinSystemMetrics, procs: &[WinProc], mode: &str, reason: &
 }
 
 fn append_incident_line(line: &str) {
+    static LAST_ERROR: Mutex<Option<Instant>> = Mutex::new(None);
     let path = incidents_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > 512 * 1024 {
-            let mut rotated = path.clone().into_os_string();
-            rotated.push(".1");
-            let _ = fs::rename(&path, PathBuf::from(rotated));
+    if let Err(e) = append_incident_line_to(&path, line) {
+        let report = incident_error_due(&mut LAST_ERROR.lock().unwrap(), Instant::now());
+        if report {
+            eprintln!("syszen: incident journal {}: {e}", path.display());
         }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(line.as_bytes());
+}
+
+fn incident_error_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(60)) {
+        return false;
     }
+    *last = Some(now);
+    true
+}
+
+fn append_incident_line_to(path: &Path, line: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() > 512 * 1024 => {
+            let mut rotated = path.as_os_str().to_os_string();
+            rotated.push(".1");
+            fs::rename(path, PathBuf::from(rotated))
+                .map_err(|e| io::Error::new(e.kind(), format!("rotation failed: {e}")))?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(line.as_bytes())
 }
 
 fn write_stutter_incident(mode: &str, inc: &StutterIncident) {
@@ -248,9 +292,32 @@ fn write_stutter_incident(mode: &str, inc: &StutterIncident) {
 const DAEMON_MUTEX_NAME: &str = "Local\\syszen-user-daemon";
 const DAEMON_STOP_EVENT_NAME: &str = "Local\\syszen-user-daemon-stop";
 const DAEMON_DONE_EVENT_NAME: &str = "Local\\syszen-user-daemon-done";
+const DAEMON_FAILED_EVENT_NAME: &str = "Local\\syszen-user-daemon-restore-failed";
+const WAIT_RESTORE_FAILED: u32 = WAIT_OBJECT_0 + 1;
 
 fn wide_name(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
+}
+
+pub(super) fn is_running() -> bool {
+    let name = wide_name(DAEMON_STOP_EVENT_NAME);
+    let raw = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+    OwnedHandle::from_raw(raw)
+        .is_some_and(|event| unsafe { WaitForSingleObject(event.as_raw(), 0) } == WAIT_TIMEOUT)
+}
+
+fn create_daemon_event(name: &str) -> io::Result<OwnedHandle> {
+    let wide = wide_name(name);
+    let raw = unsafe { CreateEventW(ptr::null(), 1, 0, wide.as_ptr()) };
+    let error = unsafe { GetLastError() };
+    let event =
+        OwnedHandle::from_raw(raw).ok_or_else(|| io::Error::from_raw_os_error(error as i32))?;
+    // A previous stop client may still hold its event handles. Never reset
+    // or signal events that could belong to that daemon instance.
+    if error == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    Ok(event)
 }
 
 pub fn stop_daemon() -> i32 {
@@ -263,6 +330,10 @@ pub fn stop_daemon() -> i32 {
     let done_name = wide_name(DAEMON_DONE_EVENT_NAME);
     let done_raw = unsafe { OpenEventW(SYNCHRONIZE, 0, done_name.as_ptr()) };
     let done_event = OwnedHandle::from_raw(done_raw);
+    let failed_name = wide_name(DAEMON_FAILED_EVENT_NAME);
+    let failed_raw = unsafe { OpenEventW(SYNCHRONIZE, 0, failed_name.as_ptr()) };
+    let failed_error = unsafe { GetLastError() };
+    let failed_event = OwnedHandle::from_raw(failed_raw);
     if unsafe { SetEvent(stop_event.as_raw()) } == 0 {
         eprintln!("syszen: failed to signal Windows daemon stop");
         return 1;
@@ -271,10 +342,33 @@ pub fn stop_daemon() -> i32 {
         eprintln!("syszen: stop was signalled, but daemon completion could not be confirmed");
         return 1;
     };
-    match unsafe { WaitForSingleObject(done_event.as_raw(), 15_000) } {
-        WAIT_OBJECT_0 => {
+    let has_restore_status = failed_event.is_some();
+    let wait = match failed_event {
+        Some(event) => {
+            let events = [done_event.as_raw(), event.as_raw()];
+            unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, 15_000) }
+        }
+        // Older daemons expose only the stop and done events.
+        None if failed_error == ERROR_FILE_NOT_FOUND => unsafe {
+            WaitForSingleObject(done_event.as_raw(), 15_000)
+        },
+        None => {
+            eprintln!("syszen: stop was signalled, but the restore result is unavailable");
+            return 1;
+        }
+    };
+    match wait {
+        WAIT_OBJECT_0 if has_restore_status => {
             println!("syszen Windows daemon stopped and restored its tweaks");
             0
+        }
+        WAIT_OBJECT_0 => {
+            println!("syszen Windows daemon stopped (restore result unavailable)");
+            0
+        }
+        WAIT_RESTORE_FAILED => {
+            eprintln!("syszen: Windows daemon stopped with incomplete tweak restoration");
+            1
         }
         WAIT_TIMEOUT => {
             eprintln!("syszen: Windows daemon did not finish restoring within 15 seconds");
@@ -285,6 +379,25 @@ pub fn stop_daemon() -> i32 {
             1
         }
     }
+}
+
+fn signal_stop_result(done: &OwnedHandle, failed: &OwnedHandle, result: io::Result<()>) -> i32 {
+    // Legacy clients interpret the done event as successful restoration.
+    let (event, code) = match result {
+        Ok(()) => (done, 0),
+        Err(e) => {
+            eprintln!("syszen: incomplete tweak restoration at shutdown: {e}");
+            (failed, 1)
+        }
+    };
+    if unsafe { SetEvent(event.as_raw()) } == 0 {
+        eprintln!(
+            "syszen: failed to signal daemon stop result: {}",
+            last_os_error()
+        );
+        return 1;
+    }
+    code
 }
 
 pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
@@ -301,31 +414,26 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
     }
 
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-    let stop_name = wide_name(DAEMON_STOP_EVENT_NAME);
-    let stop_raw = unsafe { CreateEventW(ptr::null(), 1, 0, stop_name.as_ptr()) };
-    let stop_error = unsafe { GetLastError() };
-    let Some(stop_event) = OwnedHandle::from_raw(stop_raw) else {
-        eprintln!("syszen: failed to create daemon stop event (error {stop_error})");
-        return 1;
+    let events = (|| {
+        let failed = create_daemon_event(DAEMON_FAILED_EVENT_NAME)?;
+        let done = create_daemon_event(DAEMON_DONE_EVENT_NAME)?;
+        // Publish the stop event only once both result events are available.
+        let stop = create_daemon_event(DAEMON_STOP_EVENT_NAME)?;
+        Ok::<_, io::Error>((stop, failed, done))
+    })();
+    let (stop_event, failed_event, done_event) = match events {
+        Ok(events) => events,
+        Err(e) => {
+            eprintln!("syszen: failed to create daemon stop events: {e}");
+            return 1;
+        }
     };
-    let done_name = wide_name(DAEMON_DONE_EVENT_NAME);
-    let done_raw = unsafe { CreateEventW(ptr::null(), 1, 0, done_name.as_ptr()) };
-    let done_error = unsafe { GetLastError() };
-    let Some(done_event) = OwnedHandle::from_raw(done_raw) else {
-        eprintln!("syszen: failed to create daemon done event (error {done_error})");
-        return 1;
-    };
-    if unsafe { ResetEvent(stop_event.as_raw()) } == 0
-        || unsafe { ResetEvent(done_event.as_raw()) } == 0
-    {
-        eprintln!("syszen: failed to reset daemon stop events");
-        return 1;
-    }
     STOP_EVENT.store(stop_event.as_raw(), Ordering::Release);
     if unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) } == 0 {
+        let error = last_os_error();
         STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
-        eprintln!("syszen: failed to install console control handler");
-        return 1;
+        eprintln!("syszen: failed to install console control handler: {error}");
+        return signal_stop_result(&done_event, &failed_event, Err(error));
     }
 
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -355,10 +463,8 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     SetConsoleCtrlHandler(Some(ctrl_handler), 0);
                 }
                 STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
-                unsafe {
-                    SetEvent(done_event.as_raw());
-                }
-                return 1;
+                let _ = fs::remove_file(&lock);
+                return signal_stop_result(&done_event, &failed_event, Err(e));
             }
         }
     };
@@ -435,9 +541,16 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
             } else {
                 timer_guard = None;
                 power_active = false;
-                tweaks.restore_all();
-                write_incident(m, procs, "desktop", "mode_restore_desktop");
-                eprintln!("syszen: restored desktop mode");
+                match tweaks.restore_all() {
+                    Ok(()) => {
+                        write_incident(m, procs, "desktop", "mode_restore_desktop");
+                        eprintln!("syszen: restored desktop mode");
+                    }
+                    Err(e) => {
+                        write_incident(m, procs, "desktop", "mode_restore_desktop_failed");
+                        eprintln!("syszen: incomplete tweak restoration on game exit: {e}");
+                    }
+                }
             }
         }
 
@@ -861,26 +974,12 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         for inc in stutter.drain_closed_incidents() {
             write_stutter_incident(mode_str, &inc);
         }
-        let write_rt = |p: PathBuf, body: &str| {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = p.with_file_name(format!(
-                "{}.tmp.{}",
-                p.file_name().and_then(|s| s.to_str()).unwrap_or("syszen"),
-                std::process::id()
-            ));
-            if fs::write(&tmp, body).is_ok() {
-                let _ = fs::rename(&tmp, &p);
-            }
-        };
         if runtime_write_due {
-            write_rt(stutter_state_path(), &stutter.to_live_json());
+            write_rt(&stutter_state_path(), &stutter.to_live_json());
             if mode_changed || now_ms.saturating_sub(last_policy_check_ms) >= 5_000 {
                 last_policy_check_ms = now_ms;
                 let pjson = profiles.policy_json(now_u);
-                if pjson != last_policy_json {
-                    write_rt(policy_state_path(), &pjson);
+                if pjson != last_policy_json && write_rt(&policy_state_path(), &pjson) {
                     last_policy_json = pjson;
                 }
             }
@@ -911,7 +1010,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
                     ..Default::default()
                 },
             );
-            write_rt(telemetry_state_path(), &tel_body);
+            write_rt(&telemetry_state_path(), &tel_body);
         }
 
         let wait_ms = tick_ms as u32;
@@ -924,7 +1023,7 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         let _ = profiles.save_atomic(&profiles_path());
     }
     drop(timer_guard);
-    tweaks.restore_all();
+    let restore_result = tweaks.finish();
     let _ = fs::remove_file(state_path());
     let _ = fs::remove_file(stutter_state_path());
     let _ = fs::remove_file(policy_state_path());
@@ -934,19 +1033,137 @@ pub fn run_daemon(cfg: Config, foreground: bool) -> i32 {
         SetConsoleCtrlHandler(Some(ctrl_handler), 0);
     }
     STOP_EVENT.store(ptr::null_mut(), Ordering::SeqCst);
-    unsafe {
-        SetEvent(done_event.as_raw());
-    }
-    drop(stop_event);
-    drop(done_event);
-    0
+    signal_stop_result(&done_event, &failed_event, restore_result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::clean::CleanStats;
+    use super::{fs, write_rt};
     use super::{trim_attempt_budget, windows_clean_continuation_at, windows_clean_due};
     use crate::config::Aggressiveness;
+
+    #[test]
+    fn windows_incident_rotation_failure_leaves_full_log_for_retry() {
+        let dir = std::env::temp_dir().join(format!("syszen-incidents-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("incidents.jsonl");
+        let rotated = dir.join("incidents.jsonl.1");
+        let old_log = vec![b' '; 512 * 1024 + 1];
+        fs::write(&path, &old_log).unwrap();
+        fs::create_dir(&rotated).unwrap();
+        let error = super::append_incident_line_to(&path, "{}\n").unwrap_err();
+        let after_failure = fs::read(&path).unwrap();
+        fs::remove_dir(&rotated).unwrap();
+        super::append_incident_line_to(&path, "{\"retry\":true}\n").unwrap();
+        let after_retry = fs::read_to_string(&path).unwrap();
+        let backup = fs::read(&rotated).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(error.to_string().contains("rotation failed"));
+        assert_eq!(after_failure, old_log);
+        assert_eq!(backup, old_log);
+        assert_eq!(after_retry, "{\"retry\":true}\n");
+    }
+
+    #[test]
+    fn windows_incident_append_failure_can_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("syszen-incidents-append-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("incidents.jsonl");
+        fs::create_dir(&path).unwrap();
+        let failed = super::append_incident_line_to(&path, "{}\n");
+        fs::remove_dir(&path).unwrap();
+        super::append_incident_line_to(&path, "{}\n").unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!(written, "{}\n");
+    }
+
+    #[test]
+    fn windows_incident_error_logging_is_rate_limited() {
+        use super::{incident_error_due, Duration, Instant};
+
+        let start = Instant::now();
+        let mut last = None;
+        assert!(incident_error_due(&mut last, start));
+        assert!(!incident_error_due(
+            &mut last,
+            start + Duration::from_secs(59)
+        ));
+        assert!(incident_error_due(
+            &mut last,
+            start + Duration::from_secs(60)
+        ));
+        assert!(!incident_error_due(
+            &mut last,
+            start + Duration::from_secs(61)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stop_signals_only_the_actual_restore_result() {
+        use super::*;
+
+        let event = || {
+            OwnedHandle::from_raw(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) }).unwrap()
+        };
+        let (done, failed) = (event(), event());
+        let error = io::Error::other("rollback pending");
+        assert_eq!(signal_stop_result(&done, &failed, Err(error)), 1);
+        assert_eq!(
+            unsafe { WaitForSingleObject(done.as_raw(), 0) },
+            WAIT_TIMEOUT
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(failed.as_raw(), 0) },
+            WAIT_OBJECT_0
+        );
+
+        let (done, failed) = (event(), event());
+        assert_eq!(signal_stop_result(&done, &failed, Ok(())), 0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(done.as_raw(), 0) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(failed.as_raw(), 0) },
+            WAIT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn runtime_json_retries_after_io_failure() {
+        let dir = std::env::temp_dir().join(format!("syszen-runtime-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let parent = dir.join("runtime");
+        fs::write(&parent, "blocked").unwrap();
+        let path = parent.join("state.json");
+        let body = "{\"ok\":true}";
+
+        let write_failed = !write_rt(&path, body);
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&path).unwrap();
+        let rename_failed = !write_rt(&path, body);
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+
+        fs::remove_dir(&path).unwrap();
+        let retried = write_rt(&path, body);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(write_failed);
+        assert!(rename_failed);
+        assert!(retried);
+    }
 
     #[test]
     fn windows_clean_respects_janitor_and_gaming() {

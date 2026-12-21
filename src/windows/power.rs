@@ -106,6 +106,7 @@ pub struct ProcessTweaks {
     journal_cache: Option<Vec<u8>>,
     pending: Vec<PendingOp>,
     batch: bool,
+    finished: bool,
 }
 
 fn creation_matches(expected: u64, actual: u64) -> bool {
@@ -499,13 +500,19 @@ impl ProcessTweaks {
                     tweaks.eco = state.eco;
                     tweaks.scheme = state.scheme;
                     tweaks.journal_cache = Some(bytes);
-                    tweaks.restore_all();
+                    if let Err(e) = tweaks.restore_all() {
+                        eprintln!("syszen: incomplete tweaks journal recovery: {e}");
+                    }
                 } else {
                     eprintln!(
                         "syszen: discarding corrupt tweaks journal {}",
                         path.display()
                     );
-                    let _ = fs::remove_file(&path);
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -519,12 +526,13 @@ impl ProcessTweaks {
             return Ok(());
         };
         let Some(bytes) = serialize_journal(&self.priorities, &self.eco, self.scheme) else {
-            if self.journal_cache.take().is_some() {
+            if self.journal_cache.is_some() {
                 match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
+                self.journal_cache = None;
             }
             return Ok(());
         };
@@ -960,7 +968,7 @@ impl ProcessTweaks {
         Ok(())
     }
 
-    pub fn restore_all(&mut self) {
+    pub fn restore_all(&mut self) -> io::Result<()> {
         self.pending.clear();
         self.batch = false;
         for key in self.priorities.keys().copied().collect::<Vec<_>>() {
@@ -969,17 +977,49 @@ impl ProcessTweaks {
         for key in self.eco.keys().copied().collect::<Vec<_>>() {
             self.pending.push(PendingOp::RestoreEco { key });
         }
-        let _ = self.commit();
-        let _ = self.restore_power_scheme();
+        let processes = self.commit();
+        let scheme = self.restore_power_scheme();
         // Failed restores are still in the maps, so this prune keeps them
         // pending in the journal for the next start.
-        let _ = self.sync_journal();
+        let journal = self.sync_journal();
+        let remaining = self.priorities.len() + self.eco.len() + usize::from(self.scheme.is_some());
+        if processes.is_ok() && scheme.is_ok() && journal.is_ok() && remaining == 0 {
+            return Ok(());
+        }
+
+        let mut message = format!("{remaining} tweak record(s) still pending");
+        let mut kind = None;
+        for (operation, result) in [
+            ("process tweaks", processes),
+            ("power scheme", scheme),
+            ("tweaks journal sync", journal),
+        ] {
+            if let Err(e) = result {
+                kind.get_or_insert(e.kind());
+                message.push_str(&format!("; {operation}: {e}"));
+            }
+        }
+        Err(io::Error::new(
+            kind.unwrap_or(io::ErrorKind::Other),
+            message,
+        ))
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        // Include the drop-time retry in the reported shutdown result.
+        let result = self.restore_all().or_else(|_| self.restore_all());
+        self.finished = true;
+        result
     }
 }
 
 impl Drop for ProcessTweaks {
     fn drop(&mut self) {
-        self.restore_all();
+        if !self.finished {
+            if let Err(e) = self.restore_all() {
+                eprintln!("syszen: failed to restore tweaks on drop: {e}");
+            }
+        }
     }
 }
 
@@ -1156,5 +1196,57 @@ mod tests {
         assert!(!path.exists());
         drop(tweaks);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_all_reports_and_retries_failed_journal_removal() {
+        let path =
+            std::env::temp_dir().join(format!("syszen-tweaks-remove-test-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let cached = b"previous journal";
+        let mut tweaks = ProcessTweaks::default();
+        tweaks.journal_path = Some(path.clone());
+        tweaks.journal_cache = Some(cached.to_vec());
+
+        let first = tweaks.restore_all();
+        let retained_cache = tweaks.journal_cache.clone();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, cached).unwrap();
+        let retry = tweaks.restore_all();
+        let removed = !path.exists();
+        if !removed {
+            fs::remove_file(&path).unwrap();
+        }
+
+        assert!(first
+            .unwrap_err()
+            .to_string()
+            .contains("tweaks journal sync"));
+        assert_eq!(retained_cache.as_deref(), Some(cached.as_slice()));
+        retry.unwrap();
+        assert!(removed);
+        assert!(tweaks.journal_cache.is_none());
+    }
+
+    #[test]
+    fn restore_all_keeps_failed_process_record_for_retry() {
+        let key = (7, 0);
+        let record = PriorityRecord {
+            original: NORMAL_PRIORITY_CLASS,
+            prev: None,
+            written: HIGH_PRIORITY_CLASS,
+        };
+        let mut tweaks = ProcessTweaks::default();
+        tweaks.priorities.insert(key, record);
+        for _ in 0..2 {
+            let error = tweaks.restore_all().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error
+                .to_string()
+                .contains("1 tweak record(s) still pending"));
+            assert_eq!(tweaks.priorities.get(&key), Some(&record));
+        }
+        tweaks.priorities.clear();
+        tweaks.finish().unwrap();
     }
 }

@@ -813,8 +813,7 @@ mod linux_impl {
                     self.watermark_saved = self.saved_watermark.is_some();
                     self.thp_saved = self.saved_thp_defrag.is_some();
                     self.active_owner_uid = None;
-                    self.restore();
-                    if self.has_applied_state() {
+                    if self.restore().is_err() {
                         eprintln!(
                             "syszen-helper: hardware recovery incomplete; pending state retained"
                         );
@@ -968,7 +967,13 @@ mod linux_impl {
                 }
                 let profile_path = device.join("pp_power_profile_mode");
                 let current_profile = match fs::read_to_string(&profile_path) {
-                    Ok(text) => Ok(parse_pp_active_index(&text)),
+                    // A plain readback can contain just the written index.
+                    Ok(text) => Ok(parse_pp_active_index(&text).or_else(|| {
+                        text.trim()
+                            .parse::<u8>()
+                            .ok()
+                            .map(|index| index.to_string())
+                    })),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                     Err(error) => Err(error),
                 };
@@ -1261,7 +1266,7 @@ mod linux_impl {
                 // changes and release ownership so the caller never has un-tracked
                 // hardware knobs stuck until heartbeat timeout.
                 if previous_owner.is_none() {
-                    self.restore();
+                    let _ = self.restore();
                 } else if let Err(sync_error) = self.sync_journal() {
                     eprintln!(
                         "syszen-helper: failed to update hardware state journal: {sync_error}"
@@ -1272,7 +1277,7 @@ mod linux_impl {
             self.sync_journal()
         }
 
-        fn restore(&mut self) {
+        fn restore(&mut self) -> io::Result<()> {
             // Restore only values that still carry what syszen wrote. If an
             // administrator or another tool changed a knob after apply, that
             // newer value wins instead of being overwritten by our snapshot.
@@ -1286,13 +1291,18 @@ mod linux_impl {
             self.active_owner_uid = None;
             if let Err(error) = self.sync_journal() {
                 eprintln!("syszen-helper: failed to update hardware state journal: {error}");
+                return Err(error);
             }
+            if self.has_applied_state() {
+                return Err(io::Error::other("hardware restore incomplete"));
+            }
+            Ok(())
         }
 
         fn check_heartbeat_timeout(&mut self) {
             if self.active_owner_uid.is_some() && self.last_heartbeat.elapsed() > HEARTBEAT_TIMEOUT
             {
-                self.restore();
+                let _ = self.restore();
             }
         }
     }
@@ -1321,7 +1331,7 @@ mod linux_impl {
 
     impl Drop for HwBoostGuard {
         fn drop(&mut self) {
-            self.restore();
+            let _ = self.restore();
         }
     }
 
@@ -1598,8 +1608,10 @@ mod linux_impl {
             return HelperResponse::err(req.cmd, EPERM);
         }
         if req.flags & HW_FLAG_ACTIVE == 0 {
-            guard.restore();
-            return HelperResponse::ok(HelperCmd::SetGamingHw);
+            return match guard.restore() {
+                Ok(()) => HelperResponse::ok(HelperCmd::SetGamingHw),
+                Err(error) => HelperResponse::err(req.cmd, errno(&error)),
+            };
         }
         match guard.apply(req, cred_uid) {
             Ok(()) => {
@@ -1871,7 +1883,7 @@ mod linux_impl {
                     // The epoll loop is the only place that restores on the way
                     // out; returning without it would leave the hardware boost
                     // applied with nobody to roll it back.
-                    guard.restore();
+                    let _ = guard.restore();
                     return Err(error);
                 }
             };
@@ -1881,7 +1893,7 @@ mod linux_impl {
             for event in events.iter().take(ready) {
                 if event.data == TOKEN_SIGNAL {
                     while signal_fd.read_signal().is_some() {}
-                    guard.restore();
+                    let _ = guard.restore();
                     return Ok(());
                 }
                 if event.data != TOKEN_LISTEN {
@@ -1889,7 +1901,7 @@ mod linux_impl {
                 }
                 if event.events & EPOLLIN == 0 {
                     if event.events & (EPOLLERR | EPOLLHUP) != 0 {
-                        guard.restore();
+                        let _ = guard.restore();
                         return Err(io::Error::other("listen socket error"));
                     }
                     continue;
@@ -2312,6 +2324,183 @@ mod linux_impl {
         }
 
         #[test]
+        fn gaming_hw_handler_round_trip() {
+            let root = temp_root("gaming-hw-round-trip");
+            let (epp, gpu) = real_layout_root(&root);
+            let paths = HwPaths::test(&root, TEST_BOOT_ID);
+            let journal = paths.journal.clone().unwrap();
+            let journal_tmp = journal.with_extension("tmp");
+            let dma = paths.dma_latency.clone();
+            let knobs = [
+                (
+                    epp.clone(),
+                    "balance_power\n",
+                    "performance",
+                    "balance_power",
+                ),
+                (
+                    gpu.join("power_dpm_force_performance_level"),
+                    "auto\n",
+                    "manual",
+                    "auto",
+                ),
+                (
+                    gpu.join("pp_power_profile_mode"),
+                    "0 BOOTUP_DEFAULT*:\n1 3D_FULL_SCREEN:\n",
+                    "1",
+                    "0",
+                ),
+                (paths.watermark.clone(), "10\n", "50", "10"),
+                (
+                    paths.thp_defrag.clone(),
+                    "[always] defer defer+madvise madvise never\n",
+                    "defer+madvise",
+                    "always",
+                ),
+            ];
+            for (path, initial, _, _) in &knobs {
+                write_file(path, initial);
+            }
+            fs::create_dir_all(dma.parent().unwrap()).unwrap();
+            fs::write(&dma, [0; 4]).unwrap();
+            fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            let mut guard = HwBoostGuard::new_with_paths(paths);
+
+            let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+            let mut gaming = restore;
+            gaming.flags = HW_FLAG_ACTIVE
+                | HW_FLAG_EPP_PERF
+                | HW_FLAG_GPU_BOOST
+                | HW_FLAG_WATERMARK
+                | HW_FLAG_THP_DEFRAG
+                | HW_FLAG_DMA_LATENCY;
+            gaming.arg0 = GpuProfile::FullScreen3D as u64;
+            gaming.watermark_scale = 50;
+            gaming.dma_latency_us = 25;
+            assert!(gaming.validate(false));
+            assert!(restore.is_hw_restore());
+
+            let expected_journal = journal_text(&epp, &gpu, TEST_BOOT_ID);
+            for phase in ["Gaming", "heartbeat"] {
+                let previous_heartbeat = Instant::now() - HEARTBEAT_TIMEOUT;
+                guard.last_heartbeat = previous_heartbeat;
+                let response = handle_set_gaming_hw(&gaming, 1000, &mut guard);
+                assert_eq!(response.cmd, gaming.cmd, "{phase}");
+                assert_eq!((response.status, response.err_no), (0, 0), "{phase}");
+                assert_eq!(response.value, u64::from(gaming.flags), "{phase}");
+                assert_eq!(guard.active_owner_uid, Some(1000), "{phase}");
+                assert!(guard.last_heartbeat > previous_heartbeat, "{phase}");
+                for (path, _, boosted, _) in &knobs {
+                    assert_eq!(
+                        read_trim(path).as_deref(),
+                        Some(*boosted),
+                        "{phase}: {path:?}"
+                    );
+                }
+                assert!(guard.dma_latency_fd.is_some(), "{phase}");
+                assert!(
+                    fs::read(&dma).unwrap().ends_with(&25i32.to_ne_bytes()),
+                    "{phase}"
+                );
+                assert_eq!(
+                    fs::read_to_string(&journal).unwrap(),
+                    expected_journal,
+                    "{phase}"
+                );
+                assert!(!journal_tmp.exists(), "{phase}");
+            }
+
+            let response = handle_set_gaming_hw(&restore, 1000, &mut guard);
+            assert_eq!(response.cmd, restore.cmd);
+            assert_eq!(
+                (response.status, response.err_no, response.value),
+                (0, 0, 0)
+            );
+            for (path, _, _, original) in &knobs {
+                assert_eq!(read_trim(path).as_deref(), Some(*original), "{path:?}");
+            }
+            assert!(guard.active_owner_uid.is_none());
+            assert!(guard.dma_latency_fd.is_none());
+            assert!(guard.journal_snapshot().is_none());
+            assert!(!journal.exists());
+            assert!(!journal_tmp.exists());
+            drop(guard);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn gaming_hw_restore_reports_pending_hardware_and_retries() {
+            let root = temp_root("restore-pending");
+            let epp =
+                root.join("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference");
+            let paths = HwPaths::test(&root, TEST_BOOT_ID);
+            let journal = paths.journal.clone().unwrap();
+            let watermark = paths.watermark.clone();
+            write_file(&epp, "balance_power");
+            write_file(&watermark, "50");
+            fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            let mut guard = HwBoostGuard::new_with_paths(paths);
+            let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+            let mut boost = restore;
+            boost.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF | HW_FLAG_WATERMARK;
+            boost.watermark_scale = 100;
+            guard.apply(&boost, 1000).unwrap();
+            write_file(&watermark, "80");
+
+            fs::remove_file(&epp).unwrap();
+            fs::create_dir(&epp).unwrap();
+            let failed = handle_set_gaming_hw(&restore, 1000, &mut guard);
+            assert!(guard.journal_snapshot().is_some());
+            assert!(journal.is_file());
+
+            fs::remove_dir(&epp).unwrap();
+            write_file(&epp, "performance");
+            let retried = handle_set_gaming_hw(&restore, 1000, &mut guard);
+            assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+            assert_eq!(read_trim(&watermark).as_deref(), Some("80"));
+            assert!(!journal.exists());
+            drop(guard);
+            fs::remove_dir_all(root).unwrap();
+
+            assert_eq!(failed.status, -1);
+            assert_eq!(retried.status, 0);
+        }
+
+        #[test]
+        fn gaming_hw_restore_reports_failed_journal_removal_and_retries() {
+            let root = temp_root("restore-journal");
+            let epp =
+                root.join("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference");
+            let paths = HwPaths::test(&root, TEST_BOOT_ID);
+            let journal = paths.journal.clone().unwrap();
+            write_file(&epp, "balance_power");
+            fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            let mut guard = HwBoostGuard::new_with_paths(paths);
+            let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+            let mut boost = restore;
+            boost.flags = HW_FLAG_ACTIVE | HW_FLAG_EPP_PERF;
+            guard.apply(&boost, 1000).unwrap();
+
+            let saved_journal = journal.with_extension("saved");
+            fs::rename(&journal, &saved_journal).unwrap();
+            fs::create_dir(&journal).unwrap();
+            let failed = handle_set_gaming_hw(&restore, 1000, &mut guard);
+            assert!(guard.journal_snapshot().is_none());
+            assert!(journal.is_dir());
+            assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
+
+            fs::remove_dir(&journal).unwrap();
+            fs::rename(&saved_journal, &journal).unwrap();
+            let retried = handle_set_gaming_hw(&restore, 1000, &mut guard);
+            assert!(!journal.exists());
+            drop(guard);
+            fs::remove_dir_all(root).unwrap();
+
+            assert_eq!(failed.status, -1);
+            assert_eq!(retried.status, 0);
+        }
+
+        #[test]
         fn dma_latency_clamps_the_dose_and_reuses_the_open_fd() {
             let root = temp_root("dma");
             let path = root.join("dev/cpu_dma_latency");
@@ -2622,7 +2811,7 @@ mod linux_impl {
             assert!(String::from_utf8_lossy(&first).contains("epp balance_power performance"));
             guard.apply(&request, 1000).unwrap();
             assert_eq!(fs::read(&journal).unwrap(), first);
-            guard.restore();
+            guard.restore().unwrap();
             assert_eq!(read_trim(&epp).as_deref(), Some("balance_power"));
             assert!(!journal.exists());
             drop(guard);

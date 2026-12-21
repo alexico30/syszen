@@ -93,11 +93,16 @@ jobs:
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           stage="dist/syszen-v${version}"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md SECURITY.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging "$stage/"
+          if [ -f README.my-pc.md ]; then
+            cp README.my-pc.md "$stage/"
+            cp -r scripts "$stage/"
+            test -x "$stage/scripts/deploy-my-pc.sh"
+          fi
           tar -czf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-v${version}"
           tar -tzf "dist/syszen-v${version}-x86_64-unknown-linux-gnu.tar.gz" > dist/contents.txt
-          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html; do
+          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md SECURITY.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html assets/hero.png assets/architecture.svg docs/GUIDE.md; do
             grep -qx "syszen-v${version}/$required" dist/contents.txt
           done
           if [ "${{ github.ref }}" = "refs/heads/my-pc" ] || [ "${{ github.base_ref }}" = "my-pc" ]; then
@@ -149,20 +154,26 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
           $stage = "dist/syszen-v$version-windows"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, LICENSE $stage/
+          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, SECURITY.md, LICENSE $stage/
           Copy-Item config/syszen.conf.example "$stage/syszen.conf.example"
           New-Item -ItemType Directory -Force "$stage/packaging" | Out-Null
           Copy-Item -Recurse packaging/windows "$stage/packaging/windows"
           Copy-Item -Recurse assets "$stage/assets"
+          Copy-Item -Recurse docs "$stage/docs"
           $zip = "dist/syszen-v$version-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -Force
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
           try {
             $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-            foreach ($required in @("syszen-v$version-windows/syszen.exe", "syszen-v$version-windows/README.windows.md", "syszen-v$version-windows/syszen.conf.example", "syszen-v$version-windows/packaging/windows/bootstrap.ps1", "syszen-v$version-windows/assets/cockpit.html")) {
+            foreach ($required in @("syszen-v$version-windows/syszen.exe", "syszen-v$version-windows/README.windows.md", "syszen-v$version-windows/syszen.conf.example", "syszen-v$version-windows/packaging/windows/bootstrap.ps1", "syszen-v$version-windows/assets/cockpit.html", "syszen-v$version-windows/assets/hero.png", "syszen-v$version-windows/assets/architecture.svg", "syszen-v$version-windows/docs/GUIDE.md", "syszen-v$version-windows/packaging/windows/install-task.ps1", "syszen-v$version-windows/packaging/windows/uninstall-task.ps1")) {
               if ($entries -notcontains $required) { throw "Missing $required in $zip" }
             }
           } finally { $archive.Dispose() }
-          $reported = & target/release/syszen.exe --version
-          if ($reported -notlike "*syszen $version*") { throw "Unexpected version: $reported" }
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          Expand-Archive -LiteralPath $zip -DestinationPath $scratch
+          $exe = Join-Path $scratch "syszen-v$version-windows/syszen.exe"
+          $reported = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $reported -notlike "syszen $($version.TrimStart('v')) *") { throw "Unexpected version: $reported" }
+          $history = & $exe history --json
+          if ($LASTEXITCODE -ne 0 -or $null -eq ($history | ConvertFrom-Json).incidents) { throw "Invalid incident history" }

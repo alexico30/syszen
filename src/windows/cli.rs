@@ -3,8 +3,8 @@ use super::clean::{
 };
 use super::daemon;
 use super::ffi::{
-    GetConsoleMode, GetCurrentProcessId, GetCurrentThread, GetStdHandle, PeekConsoleInputW,
-    ReadConsoleInputW, SetConsoleMode, SetThreadPriority, SwitchToThread,
+    GetConsoleMode, GetCurrentProcessId, GetCurrentThread, GetStdHandle, GetTickCount64,
+    PeekConsoleInputW, ReadConsoleInputW, SetConsoleMode, SetThreadPriority, SwitchToThread,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ENABLE_VIRTUAL_TERMINAL_PROCESSING, INPUT_EVENT_UNION,
     INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, TIMER_ALL_ACCESS,
@@ -115,6 +115,26 @@ fn esc(s: &str) -> String {
     out
 }
 
+fn snapshot_is_fresh(snapshot: &StateSnapshot, now_mono_ms: u64, now_wall_s: u64) -> bool {
+    // The wall clock in the snapshot is rounded to seconds. Its age must fit
+    // both the freshness budget and the uptime of this boot.
+    let wall_age_ms = now_wall_s
+        .saturating_sub(snapshot.ts_wall_s)
+        .saturating_sub(1)
+        .saturating_mul(1_000);
+    snapshot.ts_mono_ms <= now_mono_ms
+        && !snapshot.is_stale(now_mono_ms)
+        && wall_age_ms <= now_mono_ms
+        && !snapshot.is_stale(snapshot.ts_mono_ms.saturating_add(wall_age_ms))
+}
+
+fn read_active_snapshot() -> Option<StateSnapshot> {
+    let snapshot = StateSnapshot::read_from(&state_path())?;
+    let now_mono_ms = unsafe { GetTickCount64() };
+    let now_wall_s = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    snapshot_is_fresh(&snapshot, now_mono_ms, now_wall_s).then_some(snapshot)
+}
+
 pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     let m1 = collect_metrics();
     let p1 = collect_procs();
@@ -128,7 +148,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
         .collect();
     p2.sort_by_key(|a| std::cmp::Reverse(a.working_set_kb));
 
-    let snap = StateSnapshot::read_from(&state_path());
+    let snap = read_active_snapshot();
     if json {
         let mut out = format!(
             r#"{{"schema_version":3,"platform":"windows","cpu_count":{},"cpu_pct":{:.2},"mem_load_pct":{},"total_phys_bytes":{},"avail_phys_bytes":{},"power_scheme":"{}","elevated":{},"snapshot":{},"procs":["#,
@@ -261,6 +281,39 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     0
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_freshness_uses_uptime_and_wall_clock() {
+        let now_mono_ms = 20_500;
+        let now_wall_s = 1_000;
+        let mut snapshot = StateSnapshot {
+            ts_mono_ms: 20_000,
+            ts_wall_s: 999,
+            tick_ms: 1_000,
+            ..StateSnapshot::default()
+        };
+        assert!(snapshot_is_fresh(&snapshot, now_mono_ms, now_wall_s));
+
+        snapshot.ts_mono_ms = 15_000;
+        assert!(!snapshot_is_fresh(&snapshot, now_mono_ms, now_wall_s));
+        snapshot.ts_mono_ms = now_mono_ms + 1;
+        assert!(!snapshot_is_fresh(&snapshot, now_mono_ms, now_wall_s));
+
+        snapshot.ts_mono_ms = 20_000;
+        snapshot.ts_wall_s = now_wall_s - 7;
+        assert!(!snapshot_is_fresh(&snapshot, now_mono_ms, now_wall_s));
+
+        snapshot.ts_mono_ms = 0;
+        snapshot.ts_wall_s = now_wall_s - 1;
+        assert!(snapshot_is_fresh(&snapshot, 100, now_wall_s));
+        snapshot.ts_wall_s -= 1;
+        assert!(!snapshot_is_fresh(&snapshot, 100, now_wall_s));
+    }
+}
+
 struct WinAltScreenGuard(bool);
 impl Drop for WinAltScreenGuard {
     fn drop(&mut self) {
@@ -348,7 +401,7 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
             WinSort::Priv => "priv",
             WinSort::Cpu => "cpu",
         };
-        let snap_mode = StateSnapshot::read_from(&state_path())
+        let snap_mode = read_active_snapshot()
             .map(|s| s.mode)
             .unwrap_or_else(|| "offline".into());
         let used_ratio = if m.mem.total_phys_bytes > 0 {
@@ -436,8 +489,20 @@ pub fn cmd_watch(cfg: &Config) -> i32 {
 }
 
 pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
+    let (_, warnings) = Config::load();
+    cmd_doctor_with_warnings(cfg, &warnings, json)
+}
+
+pub fn cmd_doctor_with_warnings(cfg: &Config, warnings: &[String], json: bool) -> i32 {
+    run_checks(cfg, warnings, json, false)
+}
+
+pub fn cmd_check(cfg: &Config, warnings: &[String], json: bool) -> i32 {
+    run_checks(cfg, warnings, json, true)
+}
+
+fn run_checks(cfg: &Config, warnings: &[String], json: bool, require_daemon: bool) -> i32 {
     let m = collect_metrics();
-    let cfg_errs = cfg.validate();
     let timer_hi = unsafe {
         super::ffi::OwnedHandle::from_raw(super::ffi::CreateWaitableTimerExW(
             ptr::null(),
@@ -461,15 +526,18 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             m.mem.total_phys_bytes as f64 / 1_073_741_824.0
         ),
     ));
-    checks.push((
-        "config_valid",
-        if cfg_errs.is_empty() { "OK" } else { "FAIL" },
-        if cfg_errs.is_empty() {
-            "invariants OK".into()
-        } else {
-            cfg_errs.join("; ")
-        },
-    ));
+    match cfg.validate_with_warnings(warnings) {
+        Ok(()) => checks.push(("config_valid", "OK", "invariants OK".into())),
+        Err((warnings, errors)) => {
+            let detail = warnings
+                .iter()
+                .chain(&errors)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            checks.push(("config_valid", "FAIL", detail));
+        }
+    }
     checks.push(("power_scheme", "OK", m.power_scheme_name.clone()));
     checks.push((
         "hi_res_timer",
@@ -487,6 +555,21 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
     ));
     let prof_count = ProfileStore::load_from(&profiles_path()).len();
     checks.push(("app_profiles", "OK", format!("learned={prof_count}")));
+
+    let doctor_failed = checks.iter().any(|(_, st, _)| *st == "FAIL");
+    let daemon_check = require_daemon.then(|| {
+        if !daemon::is_running() {
+            ("FAIL", "демон не запущен или останавливается")
+        } else if read_active_snapshot().is_none() {
+            ("FAIL", "свежий снимок состояния демона недоступен")
+        } else {
+            ("OK", "демон активен, снимок состояния свежий")
+        }
+    });
+    let dry_run = if cfg.dry_run { " (dry_run)" } else { "" };
+    if let Some((status, detail)) = daemon_check {
+        checks.push(("daemon", status, format!("{detail}{dry_run}")));
+    }
 
     let ok = !checks.iter().any(|(_, st, _)| *st == "FAIL");
     if json {
@@ -508,6 +591,20 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         }
         out.push_str("]}");
         println!("{out}");
+    } else if let Some((status, detail)) = daemon_check {
+        if status == "FAIL" {
+            println!("FAIL — {detail}{dry_run}");
+            println!("Запуск демона: Start-ScheduledTask -TaskName syszen-user-daemon");
+        } else if doctor_failed {
+            println!("FAIL — ошибки диагностики{dry_run}");
+        } else if checks.iter().any(|(_, st, _)| *st == "WARN") {
+            println!("WARN — демон активен, есть предупреждения диагностики{dry_run}");
+        } else {
+            println!("OK — демон активен, проверки пройдены{dry_run}");
+        }
+        if doctor_failed {
+            println!("Проверьте конфигурацию командой syszen config check.");
+        }
     } else {
         println!("syszen doctor (Windows)");
         for (name, st, detail) in &checks {
@@ -561,15 +658,22 @@ pub fn cmd_latency(cfg: &Config, json: bool) -> i32 {
 
 pub fn cmd_history(json: bool) -> i32 {
     let path = daemon::incidents_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        if json {
-            println!(r#"{{"incidents":[]}}"#);
-        } else {
-            println!("no incidents recorded ({})", path.display());
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if json {
+                println!(r#"{{"incidents":[]}}"#);
+            } else {
+                println!("no incidents recorded ({})", path.display());
+            }
+            return 0;
         }
-        return 0;
+        Err(e) => {
+            eprintln!("syszen: read {}: {e}", path.display());
+            return 1;
+        }
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = crate::json::incident_lines(&text);
     if json {
         print!(r#"{{"total":{},"incidents":["#, lines.len());
         for (i, l) in lines
@@ -644,14 +748,35 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
         };
     }
     let path = daemon::incidents_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        println!("no incidents recorded ({})", path.display());
-        return 0;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if json {
+                println!("null");
+            } else {
+                println!("no incidents recorded ({})", path.display());
+            }
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("syszen: read {}: {e}", path.display());
+            return 1;
+        }
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = crate::json::incident_lines(&text);
+    if json && lines.is_empty() {
+        println!("null");
+        return 0;
+    }
     let chosen = match target {
         None | Some("last") | Some("summary") => lines.last().copied(),
-        Some(q) => lines.iter().rev().find(|l| l.contains(q)).copied(),
+        Some(q) => {
+            let recent = || lines.iter().rev().copied();
+            q.parse::<u64>()
+                .ok()
+                .and_then(|ts| recent().find(|line| find_u64(line, "ts") == Some(ts)))
+                .or_else(|| recent().find(|line| line.contains(q)))
+        }
     };
     let Some(raw) = chosen else {
         eprintln!("syszen explain: no matching incident");
@@ -691,26 +816,39 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
 }
 
 pub fn cmd_config(cfg: &Config, action: &str, apply: bool) -> i32 {
+    let warnings = if action == "check" {
+        Config::load().1
+    } else {
+        Vec::new()
+    };
+    cmd_config_with_warnings(cfg, &warnings, action, apply)
+}
+
+pub fn cmd_config_with_warnings(
+    cfg: &Config,
+    warnings: &[String],
+    action: &str,
+    apply: bool,
+) -> i32 {
     match action {
-        "check" => {
-            let (_p, warn) = Config::load();
-            let errs = cfg.validate();
-            if warn.is_empty() && errs.is_empty() {
+        "check" => match cfg.validate_with_warnings(warnings) {
+            Ok(()) => {
                 println!(
                     "syszen config: OK ({})",
                     user_config_path().map_or_else(|| "-".into(), |p| p.display().to_string())
                 );
                 0
-            } else {
-                for w in warn {
-                    eprintln!("syszen config error: {w}");
+            }
+            Err((parse_warnings, invariant_errors)) => {
+                for warning in parse_warnings {
+                    eprintln!("syszen config error: {warning}");
                 }
-                for e in errs {
-                    eprintln!("syszen config invariant error: {e}");
+                for error in invariant_errors {
+                    eprintln!("syszen config invariant error: {error}");
                 }
                 1
             }
-        }
+        },
         "show" => {
             let m = collect_metrics();
             let eff = cfg.effective_thresholds((m.mem.total_phys_bytes / (1024 * 1024)).max(512));
@@ -854,7 +992,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
             println!(
                 r#"Register-ArgumentCompleter -Native -CommandName syszen,syszen.exe -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
-    $cmds = 'status','watch','doctor','latency','history','explain','why','config','completions','report','ui','export-html','bench','clean','daemon','help'
+    $cmds = 'status','watch','check','doctor','latency','history','explain','why','config','completions','report','ui','export-html','bench','clean','daemon','help'
     $cmds | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }}
@@ -874,6 +1012,11 @@ pub fn cmd_completions(shell: &str) -> i32 {
 }
 
 pub fn cmd_report(cfg: &Config) -> i32 {
+    let (_, warnings) = Config::load();
+    cmd_report_with_warnings(cfg, &warnings)
+}
+
+pub fn cmd_report_with_warnings(cfg: &Config, warnings: &[String]) -> i32 {
     let m = collect_metrics();
     let eff = cfg.effective_thresholds((m.mem.total_phys_bytes / (1024 * 1024)).max(512));
     println!("## syszen Diagnostic Report (Windows)");
@@ -893,7 +1036,7 @@ pub fn cmd_report(cfg: &Config) -> i32 {
     );
     println!(
         "- **Config invariants:** `{}`",
-        if cfg.validate().is_empty() {
+        if cfg.validate_with_warnings(warnings).is_ok() {
             "OK"
         } else {
             "INVALID"

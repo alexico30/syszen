@@ -553,8 +553,20 @@ fn cli_clean_refuses_an_invalid_home_and_reports_dry_run() {
     assert_eq!(out.status.code(), Some(2), "invalid HOME is refused");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("HOME is empty, relative"), "{stderr:?}");
-    let (rc, stdout, stderr) = run_cli_in(&dir, &["clean"]);
-    assert_eq!(rc, 0, "dry-run clean on a real HOME: {stderr}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
+        .args(["clean"])
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .output()
+        .expect("run syszen clean with an isolated home");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dry-run clean on an isolated HOME: {stdout}\n{stderr}"
+    );
     assert!(
         stdout.contains("syszen clean (dry-run; pass --apply to delete)"),
         "dry-run is announced: {stdout:?}"

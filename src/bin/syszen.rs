@@ -28,6 +28,7 @@ fn print_help() {
     );
     println!();
     println!("{}", paint(ui.color, "1;36", "Telemetry & Cockpit"));
+    println!("  check               quick health check, requires a running daemon");
     println!("  status              one-shot system + live daemon status (default)");
     println!("  watch               live TUI dashboard (r/w/c sort, q quit)");
     println!("  ui [--port=7878]    localhost web cockpit (SSE, Mini-HUD, DNS-rebinding safe)");
@@ -73,7 +74,7 @@ fn print_help() {
     println!("  help                show this help");
     println!();
     println!(
-        "{}  --json  --dry-run  --apply  --foreground  --port=<N>  --version (-V)  --help (-h)",
+        "{}  --json  --dry-run (clean only)  --apply  --foreground  --port=<N>  --version (-V)  --help (-h)",
         paint(ui.color, "1", "Flags:")
     );
 }
@@ -109,7 +110,7 @@ fn run() -> i32 {
                 print_help();
                 return 0;
             }
-            "status" | "watch" | "doctor" | "latency" | "history" | "explain" | "why"
+            "status" | "watch" | "check" | "doctor" | "latency" | "history" | "explain" | "why"
             | "config" | "completions" | "report" | "ui" | "export-html" | "bench" | "net"
             | "clean" | "daemon" | "help" => {
                 if command.is_some() {
@@ -146,25 +147,53 @@ fn run() -> i32 {
         }
     }
     let command = command.unwrap_or_else(|| "status".to_string());
+    if dry_run_flag && command != "clean" {
+        eprintln!("syszen: --dry-run is only supported by clean");
+        if command == "daemon" {
+            eprintln!("syszen daemon: set dry_run = true in the config");
+        }
+        return 2;
+    }
     if command == "help" {
         print_help();
         return 0;
     }
-    let (cfg, warnings) = Config::load();
-    for w in &warnings {
-        eprintln!("syszen config: {w}");
+    let strict_config =
+        (command == "daemon" && extra_arg.is_none()) || (command == "clean" && apply);
+    let (cfg, warnings) = if strict_config {
+        match Config::load_strict() {
+            Ok(config) => config,
+            Err(errors) => {
+                for error in errors {
+                    eprintln!("syszen config error: {error}");
+                }
+                eprintln!("syszen {command}: refusing to run with an invalid config");
+                return 2;
+            }
+        }
+    } else {
+        Config::load()
+    };
+    let config_action = extra_arg.as_deref().unwrap_or("check");
+    if !matches!(command.as_str(), "doctor" | "check")
+        && (command != "config" || config_action != "check")
+    {
+        for w in &warnings {
+            eprintln!("syszen config: {w}");
+        }
     }
     match command.as_str() {
         "status" => cli::cmd_status(&cfg, json),
         "watch" => cli::cmd_watch(&cfg),
-        "doctor" => cli::cmd_doctor(&cfg, json),
+        "check" => cli::cmd_check(&cfg, &warnings, json),
+        "doctor" => cli::cmd_doctor_with_warnings(&cfg, &warnings, json),
         "latency" => cli::cmd_latency(&cfg, json),
         "history" => cli::cmd_history(json),
         "explain" => cli::cmd_explain(extra_arg.as_deref(), json),
         "why" => cli::cmd_explain(Some("live"), json),
-        "config" => cli::cmd_config(&cfg, extra_arg.as_deref().unwrap_or("check"), apply),
+        "config" => cli::cmd_config_with_warnings(&cfg, &warnings, config_action, apply),
         "completions" => cli::cmd_completions(extra_arg.as_deref().unwrap_or("bash")),
-        "report" => cli::cmd_report(&cfg),
+        "report" => cli::cmd_report_with_warnings(&cfg, &warnings),
         "ui" => cli::cmd_ui(port),
         "export-html" => cli::cmd_export_html(extra_arg.as_deref().unwrap_or("syszen-flight.html")),
         "bench" => cli::cmd_bench(json),
