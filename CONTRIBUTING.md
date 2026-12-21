@@ -1,4 +1,4 @@
-<img src="assets/contribute.svg" width="100%" alt="Contributing">
+<img src="assets/contribute.jpg" width="100%" alt="Contributing">
 
 [← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 

@@ -1,4 +1,4 @@
-<img src="assets/safe.svg" width="100%" alt="Security">
+<img src="assets/safe.jpg" width="100%" alt="Security">
 
 [← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 

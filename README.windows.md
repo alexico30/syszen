@@ -1,4 +1,4 @@
-<img src="assets/win.svg" width="100%" alt="Windows 10 и 11">
+<img src="assets/win.jpg" width="100%" alt="Windows 10 и 11">
 
 [← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 

@@ -1,4 +1,4 @@
-<img src="../assets/design.svg" width="100%" alt="Architecture">
+<img src="../assets/design.jpg" width="100%" alt="Architecture">
 
 [← syszen](../README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 
