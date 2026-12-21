@@ -1,3 +1,7 @@
+<img src="assets/contribute.svg" width="100%" alt="Contributing">
+
+[← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # Contributing to `syszen`
 
 Thank you for helping improve `syszen`!
