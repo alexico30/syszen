@@ -3,16 +3,16 @@
 </p>
 
 <p align="center">
-  <strong>Диагностика фризов и управление фоновой нагрузкой</strong><br>
-  <sub>syszen 1.3.0  ·  Rust без сторонних крейтов  ·  Linux и Windows  ·  MIT</sub>
+  <strong>Находит причины фризов и ограничивает фоновую нагрузку во время игры.</strong><br>
+  <sub>syszen 1.3.0 • Linux и Windows • Rust без сторонних крейтов • MIT</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/alexico30/syszen/releases"><strong>Скачать</strong></a> ·
+  <a href="https://github.com/alexico30/syszen/releases/latest"><strong>↓ Скачать</strong></a> ·
   <a href="#быстрая-установка">Установка</a> ·
   <a href="#проверка">Проверка</a> ·
   <a href="docs/GUIDE.md">Справочник</a> ·
-  <a href="docs/MEASUREMENTS.md">Замеры</a>
+  <a href="CHANGELOG.md">Что нового</a>
 </p>
 
 > **Для ПК автора** откройте [инструкцию my-pc](README.my-pc.md). Установка занимает одну команду — `make deploy-my-pc`.
@@ -28,13 +28,14 @@
 
 **OK** — служба работает, данные свежие. **WARN** — служба работает с ограничениями. **FAIL** — проверка не прошла. Для подробностей замените `check` на `doctor`. Если видите `dry_run`, включено только наблюдение.
 
-## Возможности
+## Если игра зависла
 
 - После фриза выполните `syszen why`, чтобы узнать вероятную причину.
 - Во время игры syszen может временно ограничить тяжёлые фоновые задачи.
 - Если задержки выросли, syszen пытается отменить изменение и запоминает результат.
 
-## Быстрая установка
+<a id="быстрая-установка"></a>
+<img src="assets/launch.svg" width="100%" alt="Быстрая установка">
 
 ### Linux
 
@@ -100,7 +101,8 @@ Start-Sleep -Seconds 5
 
 [Сборка с MSVC, запуск и удаление](https://github.com/alexico30/syszen/blob/windows/README.windows.md) · [Ветка Windows](https://github.com/alexico30/syszen/tree/windows)
 
-## Команды
+<a id="команды"></a>
+<img src="assets/tools.svg" width="100%" alt="Команды">
 
 | Команда | Что покажет |
 | --- | --- |
@@ -113,7 +115,8 @@ Start-Sleep -Seconds 5
 
 Для скриптов есть `syszen status --json` и `syszen history --json`. Полный список доступен через `syszen help`.
 
-## Архитектура
+<a id="архитектура"></a>
+<img src="assets/core.svg" width="100%" alt="Архитектура">
 
 <img src="assets/architecture.svg" width="100%" alt="Замер нагрузки, диагностика, временное ограничение фона, проверка и возможный откат">
 
@@ -159,3 +162,7 @@ syszen config check && systemctl --user reload syszen.service
 `make check` запускает форматирование в режиме проверки, Clippy и тесты. Для Windows используйте [инструкции ветки](https://github.com/alexico30/syszen/blob/windows/README.windows.md).
 
 [GitHub Actions](https://github.com/alexico30/syszen/actions/workflows/ci.yml) · [Лицензия MIT](LICENSE)
+
+---
+
+<p align="center"><img src="assets/logo-dark.svg" width="44" alt="syszen"><br><sub>syszen　 /　 Linux + Windows</sub></p>

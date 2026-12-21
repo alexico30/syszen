@@ -1,3 +1,7 @@
+<img src="assets/zen.svg" width="100%" alt="Ryzen 7 7800X3D">
+
+[← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # syszen для ПК автора
 
 Этот вариант рассчитан на Ryzen 7 7800X3D, Radeon RX 6700 и пользователя с UID 1000. Он устанавливает защиту памяти `MemoryLow=12G`. Для других ПК используйте [обычную версию Linux](https://github.com/alexico30/syszen/tree/main).

@@ -1,3 +1,7 @@
+<img src="../assets/data.svg" width="100%" alt="Измерения">
+
+[← syszen](../README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # Измерения syszen
 
 Этот документ фиксирует живые измерения, а не обещания. Для каждого замера указан
