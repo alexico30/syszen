@@ -5,6 +5,7 @@ use crate::procfs::{
     collect_procs_light, collect_procs_light_into, enrich_proc_with_scratch, ProcEntry,
     ProcfsScratch,
 };
+use crate::profile::{remove_failed_stage, stage_file};
 use crate::state::state_path;
 use crate::sys::{
     acquire_flock, clock_ticks_per_second, current_uid, disk_free_bytes, now_monotonic_ms,
@@ -16,7 +17,7 @@ use crate::telemetry::{
     Phase2Telemetry, ResponsivenessInput,
 };
 use crate::webui::{policy_state_path, stutter_state_path, telemetry_state_path};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -56,11 +57,6 @@ fn esc(s: &str) -> String {
         }
     }
     out
-}
-
-fn write_incident(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason: &str) {
-    let line = incident_line(m, procs, mode, reason);
-    append_incident_line(&line);
 }
 
 /// Builds one incident record. Kept free of I/O so the JSON contract,
@@ -120,31 +116,112 @@ fn incident_line(m: &SystemMetrics, procs: &mut [ProcEntry], mode: Mode, reason:
     line
 }
 
-fn append_incident_line(line: &str) {
-    append_incident_line_to(&incidents_path(), line);
-}
-
-fn append_incident_line_to(path: &Path, line: &str) {
+fn append_incident_line_to(path: &Path, line: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() > 512 * 1024 {
-            let mut rotated = path.as_os_str().to_os_string();
-            rotated.push(".1");
-            let _ = fs::rename(path, PathBuf::from(rotated));
-        }
-    }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut f) => {
-            let _ = f.write_all(line.as_bytes());
-        }
-        Err(e) => eprintln!("syszen: cannot write incident log {}: {e}", path.display()),
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len > 512 * 1024 {
+        rotate_incident_log(path, line)
+    } else {
+        append_incident_record(&mut file, len, |file| file.write_all(line.as_bytes()))
     }
 }
 
-fn write_stutter_incident(mode: Mode, inc: &crate::stutter::StutterIncident) {
-    append_incident_line(&(stutter_incident_line(mode, inc) + "\n"));
+fn rotate_incident_log(path: &Path, line: &str) -> io::Result<()> {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let rotated = PathBuf::from(rotated);
+    stage_file(
+        path,
+        0o666,
+        |file| {
+            file.write_all(line.as_bytes())?;
+            file.sync_all()
+        },
+        |tmp| {
+            let mut backup = tmp.as_os_str().to_os_string();
+            backup.push(".previous");
+            let backup = PathBuf::from(backup);
+            // Keep the old log linked until the new log and archive are both in place.
+            fs::hard_link(path, &backup)?;
+            if let Err(error) = fs::rename(tmp, path) {
+                return Err(remove_failed_stage(&backup, error));
+            }
+            if let Err(error) = fs::rename(&backup, &rotated) {
+                let cause = format!("cannot rotate to {}: {error}", rotated.display());
+                let message = match fs::rename(&backup, path) {
+                    Ok(()) => cause,
+                    Err(restore) => format!(
+                        "{cause}; cannot restore the previous log from {}: {restore}",
+                        backup.display()
+                    ),
+                };
+                return Err(io::Error::new(error.kind(), message));
+            }
+            Ok(())
+        },
+    )
+}
+
+const MAX_PENDING_INCIDENTS: usize = 64;
+
+#[derive(Default)]
+struct IncidentLog {
+    pending: VecDeque<String>,
+    failures: u64,
+    last_error_ms: Option<u64>,
+}
+
+impl IncidentLog {
+    fn enqueue(&mut self, line: String, now_ms: u64) -> bool {
+        if self.pending.len() >= MAX_PENDING_INCIDENTS {
+            self.report_failure(&incidents_path(), now_ms, "incident queue is full");
+            return false;
+        }
+        self.pending.push_back(line);
+        true
+    }
+
+    fn flush(&mut self, path: &Path, now_ms: u64) {
+        while let Some(line) = self.pending.front() {
+            if let Err(error) = append_incident_line_to(path, line) {
+                self.report_failure(path, now_ms, error);
+                break;
+            }
+            self.pending.pop_front();
+        }
+    }
+
+    fn report_failure(&mut self, path: &Path, now_ms: u64, cause: impl std::fmt::Display) {
+        self.failures = self.failures.saturating_add(1);
+        if self
+            .last_error_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= INCIDENT_MIN_INTERVAL_MS)
+        {
+            self.last_error_ms = Some(now_ms);
+            eprintln!(
+                "syszen: incident log {}: {cause} ({} failures)",
+                path.display(),
+                self.failures
+            );
+        }
+    }
+}
+
+fn append_incident_record(
+    file: &mut File,
+    len: u64,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write(file).map_err(|error| match file.set_len(len) {
+        Ok(()) => error,
+        Err(restore) => io::Error::new(
+            error.kind(),
+            format!("{error}; cannot truncate the partial record: {restore}"),
+        ),
+    })
 }
 
 fn stutter_incident_line(mode: Mode, inc: &crate::stutter::StutterIncident) -> String {
@@ -304,6 +381,7 @@ fn notify_issues(
 
 #[derive(Default)]
 struct DaemonTelemetry {
+    incident_log: IncidentLog,
     mangohud: MangoHudTailer,
     prev_drm: Option<(i32, u64, u64, u64)>,
     prev_majflt: Option<(u64, u64)>,
@@ -505,7 +583,7 @@ fn epoll_timeout_ms(
     deadline.saturating_sub(now_ms).clamp(50, 10_000) as i32
 }
 
-fn write_runtime_json(path: &PathBuf, body: &str) {
+fn write_runtime_json(path: &PathBuf, body: &str) -> bool {
     let tmp = path.with_file_name(format!(
         "{}.tmp.{}",
         path.file_name()
@@ -513,11 +591,14 @@ fn write_runtime_json(path: &PathBuf, body: &str) {
             .unwrap_or("syszen"),
         std::process::id()
     ));
-    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, path).is_err() {
-        // Do not leave stale tmp files accumulating next to the runtime
-        // JSON when the target directory is not writable.
-        let _ = fs::remove_file(&tmp);
+    if fs::write(&tmp, body)
+        .and_then(|()| fs::rename(&tmp, path))
+        .is_ok()
+    {
+        return true;
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 /// PSI full totals grew past the 100 ms stall budget on either resource.
@@ -627,21 +708,30 @@ fn tick_once(
 
     let cur = (m.psi_mem.full_total_us, m.psi_io.full_total_us);
     let grew = psi_full_grew(cur, *prev_full);
-    let write_incident_now = (grew || mem_full_trigger || mode_changed)
-        && incident_due(mode_changed, now_ms, *last_incident_ms);
-    if write_incident_now {
+    let mut queued = false;
+    if (grew || mem_full_trigger || mode_changed)
+        && incident_due(mode_changed, now_ms, *last_incident_ms)
+    {
         let reason = incident_reason(mem_full_trigger, mode_changed, mode);
-        write_incident(&m, &mut procs, mode, reason);
-        *last_incident_ms = now_ms;
+        let line = incident_line(&m, &mut procs, mode, reason);
+        queued = telemetry.incident_log.enqueue(line, now_ms);
+        if queued {
+            *last_incident_ms = now_ms;
+        }
     }
-    // Keep the old baseline while an incident is rate-limited so the next
+    // Keep the old baseline while an incident is waiting to be queued so the next
     // eligible record aggregates the whole stall instead of losing it.
-    if write_incident_now || !grew {
+    if queued || !grew {
         *prev_full = Some(cur);
     }
 
     for inc in policy.drain_stutter_incidents() {
-        write_stutter_incident(mode, &inc);
+        let mut line = stutter_incident_line(mode, &inc);
+        line.push('\n');
+        telemetry.incident_log.enqueue(line, now_ms);
+    }
+    if !telemetry.incident_log.pending.is_empty() {
+        telemetry.incident_log.flush(&incidents_path(), now_ms);
     }
 
     let force_write = force_doctor || mode_changed;
@@ -663,8 +753,8 @@ fn tick_once(
                 0,
                 hash,
                 telemetry.last_stutter_hash,
-            ) {
-                write_runtime_json(&stutter_state_path(), &body);
+            ) && write_runtime_json(&stutter_state_path(), &body)
+            {
                 telemetry.last_stutter_hash = hash;
                 telemetry.last_stutter_ms = now_ms;
             }
@@ -696,8 +786,8 @@ fn tick_once(
                 0,
                 hash,
                 telemetry.last_policy_hash,
-            ) {
-                write_runtime_json(&policy_state_path(), body);
+            ) && write_runtime_json(&policy_state_path(), body)
+            {
                 telemetry.last_policy_hash = hash;
                 telemetry.last_policy_ms = now_ms;
             }
@@ -759,8 +849,8 @@ fn tick_once(
                 0,
                 hash,
                 telemetry.last_telemetry_hash,
-            ) {
-                write_runtime_json(&telemetry_state_path(), &tel_json);
+            ) && write_runtime_json(&telemetry_state_path(), &tel_json)
+            {
                 telemetry.last_telemetry_hash = hash;
                 telemetry.last_telemetry_ms = now_ms;
             }
@@ -1292,7 +1382,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("incidents.jsonl");
         fs::write(&path, "x".repeat(512 * 1024 + 1)).unwrap();
-        append_incident_line_to(&path, "{\"fresh\":true}\n");
+        append_incident_line_to(&path, "{\"fresh\":true}\n").unwrap();
         let rotated = dir.join("incidents.jsonl.1");
         assert!(rotated.exists(), "oversized log is rotated aside");
         assert_eq!(
@@ -1301,13 +1391,79 @@ mod tests {
             "the previous log is preserved intact"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"fresh\":true}\n");
-        append_incident_line_to(&path, "{\"second\":true}\n");
+        append_incident_line_to(&path, "{\"second\":true}\n").unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "{\"fresh\":true}\n{\"second\":true}\n",
             "appends accumulate without rewriting history"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_incident_record_preserves_log_on_partial_write_and_retries() {
+        let dir =
+            std::env::temp_dir().join(format!("syszen-incident-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("incidents.jsonl");
+        let previous = "{\"previous\":true}\n";
+        fs::write(&path, previous).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let error = append_incident_record(&mut file, len, |file| {
+            file.write_all(b"{\"fresh\"")?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+
+        drop(file);
+        append_incident_line_to(&path, "{\"fresh\":true}\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{previous}{{\"fresh\":true}}\n")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn append_incident_line_preserves_log_on_rotation_failure_and_retries() {
+        let dir =
+            std::env::temp_dir().join(format!("syszen-incident-retry-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("incidents.jsonl");
+        let rotated = dir.join("incidents.jsonl.1");
+        let previous = "x".repeat(512 * 1024 + 1);
+        fs::write(&path, &previous).unwrap();
+        fs::create_dir(&rotated).unwrap();
+        fs::write(rotated.join("previous"), "previous archive").unwrap();
+
+        let line = "{\"fresh\":true}\n";
+        let mut log = IncidentLog::default();
+        assert!(log.enqueue(line.to_owned(), 0));
+        log.flush(&path, 0);
+        log.flush(&path, INCIDENT_MIN_INTERVAL_MS - 1);
+        assert_eq!(log.failures, 2);
+        assert_eq!(log.last_error_ms, Some(0));
+        log.flush(&path, INCIDENT_MIN_INTERVAL_MS);
+        assert_eq!(log.failures, 3);
+        assert_eq!(log.last_error_ms, Some(INCIDENT_MIN_INTERVAL_MS));
+        assert_eq!(log.pending.len(), 1);
+        assert!(fs::read(&path).unwrap() == previous.as_bytes());
+        assert_eq!(
+            fs::read_to_string(rotated.join("previous")).unwrap(),
+            "previous archive"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        fs::remove_dir_all(&rotated).unwrap();
+        log.flush(&path, INCIDENT_MIN_INTERVAL_MS + 1);
+        assert!(log.pending.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), line);
+        assert!(fs::read(&rotated).unwrap() == previous.as_bytes());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1625,6 +1781,35 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    #[test]
+    fn runtime_json_retries_after_io_failure() {
+        let dir = std::env::temp_dir().join(format!("syszen-runtime-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let parent = dir.join("runtime");
+        fs::write(&parent, "blocked").unwrap();
+        let path = parent.join("state.json");
+        let body = "{\"ok\":true}";
+
+        let write_failed = !write_runtime_json(&path, body);
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&path).unwrap();
+        let rename_failed = !write_runtime_json(&path, body);
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+
+        fs::remove_dir(&path).unwrap();
+        let retried = write_runtime_json(&path, body);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(write_failed);
+        assert!(rename_failed);
+        assert!(retried);
     }
 
     #[test]

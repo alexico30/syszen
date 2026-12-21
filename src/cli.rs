@@ -98,6 +98,7 @@ type PrevMap = HashMap<crate::procfs::ProcKey, (u64, u64, u64)>;
 fn prev_map(procs: &[ProcEntry]) -> PrevMap {
     procs
         .iter()
+        .filter(|p| p.enriched)
         .map(|p| (p.key(), (p.read_bytes, p.write_bytes, p.ctxt_switches)))
         .collect()
 }
@@ -460,18 +461,20 @@ pub fn cmd_net(cfg: &Config, action: &str, json: bool) -> i32 {
 pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     let uid = current_uid();
     let cpu1 = read_cpu_totals();
+    let nvme_sample_at = Instant::now();
     let m1 = collect_metrics();
     let mut p1 = collect_procs_light(Some(uid));
     p1.sort_by_key(|p| Reverse(p.rss_kb));
     let mut scratch = ProcfsScratch::default();
+    let proc_sample_at = Instant::now();
     for p in p1.iter_mut().take(25) {
         enrich_proc_with_scratch(p, &mut scratch);
     }
     std::thread::sleep(Duration::from_millis(250));
     let cpu2 = read_cpu_totals();
+    let nvme_dt_ms = nvme_sample_at.elapsed().as_secs_f64() * 1_000.0;
     let m = collect_metrics();
     let mut procs = collect_procs_light(Some(uid));
-    let dt = 0.25f64;
     let cpu_pct = match (cpu1, cpu2) {
         (Some((t1, i1)), Some((t2, i2))) if t2 > t1 => {
             let total = (t2 - t1) as f64;
@@ -482,6 +485,7 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
     };
     let prev = prev_map(&p1);
     procs.sort_by_key(|p| Reverse(p.rss_kb));
+    let dt = proc_sample_at.elapsed().as_secs_f64();
     for p in procs.iter_mut().take(15) {
         enrich_proc_with_scratch(p, &mut scratch);
     }
@@ -493,8 +497,10 @@ pub fn cmd_status(cfg: &Config, json: bool) -> i32 {
                 .nvmes
                 .iter()
                 .find(|o| o.name == n.name)
+                .filter(|_| nvme_dt_ms > 0.0)
                 .map(|o| {
-                    (n.io_ticks_ms.saturating_sub(o.io_ticks_ms) as f64 / 250.0 * 100.0).min(100.0)
+                    (n.io_ticks_ms.saturating_sub(o.io_ticks_ms) as f64 / nvme_dt_ms * 100.0)
+                        .min(100.0)
                 })
                 .unwrap_or(0.0);
             (n.name.clone(), busy)
@@ -1109,12 +1115,46 @@ fn io_fallback_interfaces(uid: u32) -> (bool, bool) {
     io_fallback_interfaces_in(Path::new("/sys/fs/cgroup"), uid)
 }
 
+fn doctor_psi_io(psi: &PsiStats) -> (CheckStatus, String) {
+    let detail = psi_line("io", psi);
+    if !psi.present {
+        (CheckStatus::Warn, detail)
+    } else if psi.some10 >= 10.0 {
+        (
+            CheckStatus::Warn,
+            format!("{detail} (elevated system-wide I/O pressure)"),
+        )
+    } else {
+        (
+            CheckStatus::Ok,
+            format!("{detail} (system-wide PSI available)"),
+        )
+    }
+}
+
 pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
+    let (_, warnings) = Config::load();
+    cmd_doctor_with_warnings(cfg, &warnings, json)
+}
+
+pub fn cmd_doctor_with_warnings(cfg: &Config, warnings: &[String], json: bool) -> i32 {
+    run_checks(cfg, warnings, json, false)
+}
+
+pub fn cmd_check(cfg: &Config, warnings: &[String], json: bool) -> i32 {
+    run_checks(cfg, warnings, json, true)
+}
+
+fn run_checks(cfg: &Config, warnings: &[String], json: bool, quick: bool) -> i32 {
     let m: SystemMetrics = collect_metrics();
     let mut checks: Vec<Check> = Vec::new();
     let is_req = |name: &str| cfg.doctor_require.iter().any(|r| r == name);
     let mut add = |name: &'static str, mut status: CheckStatus, detail: String| {
-        if matches!(status, CheckStatus::Skip | CheckStatus::Warn) && is_req(name) {
+        // For psi_io, doctor_require checks availability.
+        if matches!(status, CheckStatus::Skip | CheckStatus::Warn)
+            && is_req(name)
+            && (name != "psi_io" || !m.psi_io.present)
+        {
             status = CheckStatus::Fail;
         }
         checks.push(Check {
@@ -1129,7 +1169,7 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         "daemon",
         if daemon_held {
             CheckStatus::Ok
-        } else if is_req("daemon") {
+        } else if quick || is_req("daemon") {
             CheckStatus::Fail
         } else {
             CheckStatus::Warn
@@ -1225,20 +1265,18 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             "systemd user cgroup hierarchy unavailable".into(),
         ),
     }
-    let cfg_errs = cfg.validate();
-    add(
-        "config_valid",
-        if cfg_errs.is_empty() {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Fail
-        },
-        if cfg_errs.is_empty() {
-            "invariants OK".to_string()
-        } else {
-            cfg_errs.join("; ")
-        },
-    );
+    match cfg.validate_with_warnings(warnings) {
+        Ok(()) => add("config_valid", CheckStatus::Ok, "invariants OK".into()),
+        Err((warnings, errors)) => {
+            let detail = warnings
+                .iter()
+                .chain(&errors)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            add("config_valid", CheckStatus::Fail, detail);
+        }
+    }
     let ping_ok = match seqpacket_connect(
         HELPER_SOCKET_PATH,
         Duration::from_millis(cfg.helper_timeout_ms),
@@ -1378,15 +1416,8 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             cfg.psi_memory_some10_threshold
         ),
     );
-    add(
-        "psi_io",
-        if m.psi_io.present {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        psi_line("io", &m.psi_io),
-    );
+    let (psi_io_status, psi_io_detail) = doctor_psi_io(&m.psi_io);
+    add("psi_io", psi_io_status, psi_io_detail);
     let psi_irq_st = if !m.psi_irq.present {
         CheckStatus::Skip
     } else if m.psi_irq.some10 < 5.0 {
@@ -1551,7 +1582,7 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
             let mut bad = 0usize;
             for line in txt.lines().filter(|l| !l.trim().is_empty()) {
                 total += 1;
-                if !line.trim_start().starts_with('{')
+                if !crate::json::valid_object(line)
                     || find_u64(line, "ts").is_none()
                     || (find_str(line, "reason").is_none() && find_str(line, "mode").is_none())
                 {
@@ -1769,6 +1800,36 @@ pub fn cmd_doctor(cfg: &Config, json: bool) -> i32 {
         }
         out.push_str("]}");
         println!("{out}");
+    } else if quick {
+        let warnings = checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Warn)
+            .count();
+        if !all_ok {
+            println!("FAIL — syszen не прошёл проверку.");
+            for check in checks.iter().filter(|c| c.status == CheckStatus::Fail) {
+                match check.name {
+                    "daemon" => println!(
+                        "Демон не запущен. Выполните systemctl --user start syszen.service"
+                    ),
+                    "daemon_snapshot" => println!(
+                        "Нет свежих данных. Подождите несколько секунд и повторите проверку."
+                    ),
+                    "config_valid" => println!("Ошибка настроек. Выполните syszen config check"),
+                    _ => println!("{} — {}", check.name, check.detail),
+                }
+            }
+        } else if warnings != 0 || cfg.dry_run {
+            println!("WARN — демон работает, данные обновляются. Подробности в syszen doctor");
+        } else {
+            println!("OK — демон работает, данные обновляются.");
+        }
+        if daemon_held && !ping_ok {
+            println!("Аппаратный помощник недоступен. Проверьте syszen-helper.socket и членство в syszen-hw.");
+        }
+        if cfg.dry_run {
+            println!("В настройках включён dry_run. Это режим наблюдения.");
+        }
     } else {
         let color = use_color();
         println!("{}", paint(color, "1;36", "syszen doctor"));
@@ -1936,7 +1997,7 @@ pub fn cmd_history(json: bool) -> i32 {
             return 1;
         }
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = crate::json::incident_lines(&text);
     if lines.is_empty() {
         if json {
             println!(r#"{{"incidents":[]}}"#);
@@ -2038,23 +2099,30 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
     let path = daemon::incidents_path();
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            println!("no incidents recorded ({})", path.display());
-            return 0;
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             eprintln!("syszen: read {}: {e}", path.display());
             return 1;
         }
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = crate::json::incident_lines(&text);
     if lines.is_empty() {
-        println!("no incidents recorded ({})", path.display());
+        if json {
+            println!("null");
+        } else {
+            println!("no incidents recorded ({})", path.display());
+        }
         return 0;
     }
     let chosen_line = match target {
         None | Some("last") | Some("summary") => lines.last().copied(),
-        Some(q) => lines.iter().rev().find(|l| l.contains(q)).copied(),
+        Some(q) => {
+            let recent = || lines.iter().rev().copied();
+            q.parse::<u64>()
+                .ok()
+                .and_then(|ts| recent().find(|line| find_u64(line, "ts") == Some(ts)))
+                .or_else(|| recent().find(|line| line.contains(q)))
+        }
     };
     let Some(raw) = chosen_line else {
         eprintln!(
@@ -2116,26 +2184,39 @@ pub fn cmd_explain(target: Option<&str>, json: bool) -> i32 {
 }
 
 pub fn cmd_config(cfg: &Config, action: &str, apply: bool) -> i32 {
+    let warnings = if action == "check" {
+        Config::load().1
+    } else {
+        Vec::new()
+    };
+    cmd_config_with_warnings(cfg, &warnings, action, apply)
+}
+
+pub fn cmd_config_with_warnings(
+    cfg: &Config,
+    warnings: &[String],
+    action: &str,
+    apply: bool,
+) -> i32 {
     match action {
-        "check" => {
-            let (_parsed, parse_warnings) = Config::load();
-            let errs = cfg.validate();
-            if parse_warnings.is_empty() && errs.is_empty() {
+        "check" => match cfg.validate_with_warnings(warnings) {
+            Ok(()) => {
                 println!(
                     "syszen config: OK (user_path={})",
                     user_config_path().map_or_else(|| "-".to_string(), |p| p.display().to_string())
                 );
                 0
-            } else {
-                for w in parse_warnings {
-                    eprintln!("syszen config error: {w}");
+            }
+            Err((parse_warnings, invariant_errors)) => {
+                for warning in parse_warnings {
+                    eprintln!("syszen config error: {warning}");
                 }
-                for e in errs {
-                    eprintln!("syszen config invariant error: {e}");
+                for error in invariant_errors {
+                    eprintln!("syszen config invariant error: {error}");
                 }
                 1
             }
-        }
+        },
         "show" => {
             let m = collect_metrics();
             let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
@@ -2367,7 +2448,7 @@ pub fn cmd_clean(cfg: &Config, dry_run: bool) -> i32 {
 }
 
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cmds = "status watch ui export-html doctor latency history explain why bench net config clean completions report daemon help";
+    let cmds = "status watch ui export-html check doctor latency history explain why bench net config clean completions report daemon help";
     match shell {
         "bash" => {
             println!(
@@ -2401,6 +2482,7 @@ _syszen() {{
     'watch:Live TUI telemetry dashboard'
     'ui:Launch localhost Web Cockpit'
     'export-html:Export offline Flight Recorder HTML bundle'
+    'check:Quick daemon health check'
     'doctor:System and invariant health checks'
     'latency:1ms timer overshoot percentiles'
     'history:Recent PSI and mode incidents'
@@ -2436,6 +2518,7 @@ _syszen "$@""#
                 ("watch", "Live TUI telemetry dashboard"),
                 ("ui", "Launch localhost Web Cockpit"),
                 ("export-html", "Export offline Flight Recorder HTML bundle"),
+                ("check", "Quick daemon health check"),
                 ("doctor", "System and invariant health checks"),
                 ("latency", "1ms timer overshoot percentiles"),
                 ("history", "Recent PSI and mode incidents"),
@@ -2469,6 +2552,11 @@ _syszen "$@""#
 }
 
 pub fn cmd_report(cfg: &Config) -> i32 {
+    let (_, warnings) = Config::load();
+    cmd_report_with_warnings(cfg, &warnings)
+}
+
+pub fn cmd_report_with_warnings(cfg: &Config, warnings: &[String]) -> i32 {
     let m = collect_metrics();
     let eff = cfg.effective_thresholds((m.mem.total_kb / 1024).max(512));
     let distro = fs::read_to_string("/etc/os-release")
@@ -2536,7 +2624,7 @@ pub fn cmd_report(cfg: &Config) -> i32 {
     );
     println!(
         "- **Config invariants:** `{}`",
-        if cfg.validate().is_empty() {
+        if cfg.validate_with_warnings(warnings).is_ok() {
             "OK"
         } else {
             "INVALID"
@@ -2719,6 +2807,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prev_map_excludes_unenriched_processes() {
+        let head = ProcEntry {
+            pid: 1,
+            enriched: true,
+            ..Default::default()
+        };
+        let tail = ProcEntry {
+            pid: 2,
+            ..Default::default()
+        };
+        let promoted = ProcEntry {
+            read_bytes: 8 * 1_048_576,
+            write_bytes: 4 * 1_048_576,
+            ctxt_switches: 120,
+            enriched: true,
+            ..tail.clone()
+        };
+        let prev = prev_map(&[head.clone(), tail]);
+        assert_eq!(rates(&promoted, &prev, 1.0), (0.0, 0.0, 0.0));
+        assert_eq!(prev.get(&head.key()), Some(&(0, 0, 0)));
+        assert!(!prev.contains_key(&promoted.key()));
+    }
+
+    #[test]
     fn io_fallback_interfaces_require_delegated_app_slice() {
         let root =
             std::env::temp_dir().join(format!("syszen-cli-io-fallback-{}", std::process::id()));
@@ -2787,6 +2899,30 @@ mod tests {
             psi_line("mem", &present),
             "mem: some10=1.23 some60=5.00 full10=0.50 full_total=1234us"
         );
+    }
+
+    #[test]
+    fn doctor_psi_io_warns_at_threshold_and_explains_availability() {
+        let mut psi = PsiStats {
+            present: true,
+            some10: 10.0,
+            ..Default::default()
+        };
+        let (status, detail) = doctor_psi_io(&psi);
+        assert_eq!(status.tag(), "WARN");
+        assert!(
+            detail.contains("some10=10.00") && detail.contains("system-wide"),
+            "{detail}"
+        );
+
+        psi.some10 = 9.99;
+        let (status, detail) = doctor_psi_io(&psi);
+        assert_eq!(status.tag(), "OK");
+        assert!(detail.contains("available"), "{detail}");
+
+        let (status, detail) = doctor_psi_io(&PsiStats::default());
+        assert_eq!(status.tag(), "WARN");
+        assert_eq!(detail, "io: n/a");
     }
 
     #[test]
