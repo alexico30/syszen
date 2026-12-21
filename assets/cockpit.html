@@ -6,13 +6,13 @@
 <title>syszen — Telemetry & Stutter DNA Cockpit</title>
 <style>
   :root {
-    --bg: #070b14;
-    --panel: rgba(15, 23, 42, 0.88);
-    --border: rgba(56, 189, 248, 0.16);
-    --border-bright: rgba(56, 189, 248, 0.42);
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --cyan: #38bdf8;
+    --bg: #08090d;
+    --panel: rgba(22, 22, 27, 0.88);
+    --border: rgba(244, 179, 111, 0.16);
+    --border-bright: rgba(244, 179, 111, 0.42);
+    --text: #faf4e9;
+    --muted: #b9b5b1;
+    --cyan: #ffcb90;
     --green: #34d399;
     --amber: #fbbf24;
     --rose: #fb7185;
@@ -21,8 +21,8 @@
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: radial-gradient(circle at 18% 0%, rgba(56, 189, 248, 0.10), transparent 45%),
-                radial-gradient(circle at 85% 10%, rgba(52, 211, 153, 0.08), transparent 40%),
+    background: radial-gradient(circle at 18% 0%, rgba(244, 179, 111, 0.10), transparent 45%),
+                radial-gradient(circle at 85% 10%, rgba(151, 129, 199, 0.08), transparent 40%),
                 var(--bg);
     color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -107,7 +107,7 @@
   th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid rgba(148, 163, 184, 0.12); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
   tr.inc-row { cursor: pointer; }
-  tr.inc-row:hover { background: rgba(56, 189, 248, 0.08); }
+  tr.inc-row:hover { background: rgba(244, 179, 111, 0.08); }
   .chip {
     font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
     display: inline-block;
@@ -122,11 +122,11 @@
     font-size: 12px; color: var(--text); white-space: pre-wrap;
   }
   .btn-mini {
-    cursor: pointer; background: rgba(56, 189, 248, 0.14); color: var(--cyan);
+    cursor: pointer; background: rgba(244, 179, 111, 0.14); color: var(--cyan);
     border: 1px solid var(--border-bright); border-radius: 999px;
     padding: 4px 12px; font-size: 12px; font-weight: 600;
   }
-  .btn-mini:hover { background: rgba(56, 189, 248, 0.25); }
+  .btn-mini:hover { background: rgba(244, 179, 111, 0.25); }
   body.mini { padding: 10px; }
   body.mini header { padding: 8px 12px; margin-bottom: 8px; }
   body.mini .hide-mini { display: none !important; }
@@ -143,18 +143,11 @@
 <body>
   <header>
     <div class="brand">
-      <svg class="zen-mark" viewBox="0 0 64 64" role="img" aria-label="syszen enso mark">
-        <defs>
-          <linearGradient id="cockpitZen" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="#38bdf8"/>
-            <stop offset="100%" stop-color="#34d399"/>
-          </linearGradient>
-        </defs>
-        <g transform="translate(32,32)">
-          <path d="M 18 -13 A 22 22 0 1 0 22 3" fill="none" stroke="url(#cockpitZen)" stroke-width="4.5" stroke-linecap="round"/>
-          <path d="M -10 2 L -3 2 L 1 -6 L 5 8 L 9 0 L 15 0" fill="none" stroke="#e2e8f0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-        </g>
-      </svg>
+      <svg class="zen-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="syszen">
+<rect width="64" height="64" rx="15" fill="#090a0d"/>
+<g transform="rotate(-17 32 32)" stroke="#ffce96" stroke-width="2.6" fill="none">
+<ellipse cx="32" cy="32" rx="30" ry="7"/><circle cx="32" cy="32" r="16" fill="#050507"/>
+<path d="M2 32a30 7 0 0 0 60 0" stroke="#fff4dd"/></g></svg>
       <div>
         <h1>sys<span>zen</span> Cockpit</h1>
         <div class="sub mono"><span class="logo-dot" id="beacon"></span><span id="source-line">Connecting to telemetry...</span></div>
@@ -271,7 +264,7 @@
 window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
 (() => {
   const CAUSES = [
-    { key: "cpu_runq", name: "CPU Runqueue", color: "#38bdf8" },
+    { key: "cpu_runq", name: "CPU Runqueue", color: "#ffcb90" },
     { key: "reclaim",  name: "Direct Reclaim", color: "#fbbf24" },
     { key: "thrash",   name: "Swap Thrash", color: "#c084fc" },
     { key: "vram_gtt", name: "VRAM -> GTT", color: "#60a5fa" },
@@ -445,7 +438,7 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
       if (Array.isArray(stutter.series) && stutter.series.length) {
         drawChart("chart-stalls", [
           { color: "#fb7185", data: stutter.series.map(p => p.stall_ms || 0) },
-          { color: "#38bdf8", data: stutter.series.map(p => p.runq_ms || 0) },
+          { color: "#ffcb90", data: stutter.series.map(p => p.runq_ms || 0) },
           { color: "#fbbf24", data: stutter.series.map(p => p.mem_full_ms || 0) }
         ], 0);
       }
@@ -460,7 +453,7 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
       setText("experiment-kpi", "no action yet");
       setText("experiment-sub", "syszen acts only on a distinct background scope");
       renderDna(null, 0, 0);
-      drawChart("chart-stalls", [{ color: "#38bdf8", data: histStall }], 0);
+      drawChart("chart-stalls", [{ color: "#ffcb90", data: histStall }], 0);
     }
 
     drawChart("chart-mem", [

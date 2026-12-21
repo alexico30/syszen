@@ -1,3 +1,7 @@
+<img src="../assets/design.svg" width="100%" alt="Architecture">
+
+[← syszen](../README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # syszen — Next-Level Systems Architecture (Big Tech Roadmap)
 
 This document captures the production systems design developed for **syszen** while keeping **zero external Rust crates** (`std`-only + minimal OS FFI) and strict **anti-cheat safety** (never injecting DLLs/`LD_PRELOAD`, Vulkan layers, `ptrace`, or remote memory reads).

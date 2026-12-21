@@ -1,3 +1,7 @@
+<img src="assets/win.svg" width="100%" alt="Windows 10 и 11">
+
+[← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # syszen для Windows 10 и 11
 
 Скачайте ZIP для Windows x86_64 из [релизов](https://github.com/alexico30/syszen/releases). Распакуйте в постоянную папку, например `C:\Users\Имя\syszen`. В этой папке откройте PowerShell. Установка из ZIP не требует Rust.

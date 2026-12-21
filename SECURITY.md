@@ -1,3 +1,7 @@
+<img src="assets/safe.svg" width="100%" alt="Security">
+
+[← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
+
 # Security Policy
 
 ## Threat Model & Hardening Boundaries
