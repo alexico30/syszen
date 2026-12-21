@@ -1,4 +1,4 @@
-<img src="../assets/guide.svg" width="100%" alt="Справочник">
+<img src="../assets/guide.jpg" width="100%" alt="Справочник">
 
 [← syszen](../README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 

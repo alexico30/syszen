@@ -1,4 +1,4 @@
-<img src="assets/release.svg" width="100%" alt="Изменения в 1.3.0">
+<img src="assets/release.jpg" width="100%" alt="Изменения в 1.3.0">
 
 [← syszen](README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 

@@ -1,4 +1,4 @@
-<img src="../assets/data.svg" width="100%" alt="Измерения">
+<img src="../assets/data.jpg" width="100%" alt="Измерения">
 
 [← syszen](../README.md) · [Релизы](https://github.com/alexico30/syszen/releases) · [Issues](https://github.com/alexico30/syszen/issues)
 
