@@ -33,7 +33,7 @@
 - Если задержки выросли, syszen пытается отменить изменение и запоминает результат.
 
 <a id="быстрая-установка"></a>
-<img src="assets/launch.svg" width="100%" alt="Быстрая установка">
+<img src="assets/launch.jpg" width="100%" alt="Быстрая установка">
 
 ### Linux
 
@@ -100,7 +100,7 @@ Start-Sleep -Seconds 5
 [Сборка с MSVC, запуск и удаление](https://github.com/alexico30/syszen/blob/windows/README.windows.md) · [Ветка Windows](https://github.com/alexico30/syszen/tree/windows)
 
 <a id="команды"></a>
-<img src="assets/tools.svg" width="100%" alt="Команды">
+<img src="assets/tools.jpg" width="100%" alt="Команды">
 
 | Команда | Что покажет |
 | --- | --- |
@@ -114,7 +114,7 @@ Start-Sleep -Seconds 5
 Для скриптов есть `syszen status --json` и `syszen history --json`. Полный список доступен через `syszen help`.
 
 <a id="архитектура"></a>
-<img src="assets/core.svg" width="100%" alt="Архитектура">
+<img src="assets/core.jpg" width="100%" alt="Архитектура">
 
 <img src="assets/architecture.svg" width="100%" alt="Замер нагрузки, диагностика, временное ограничение фона, проверка и возможный откат">
 
@@ -122,7 +122,8 @@ Start-Sleep -Seconds 5
 
 [Устройство демона](docs/NEXT_LEVEL_ARCHITECTURE.md) · [Методика измерений](docs/MEASUREMENTS.md) · [Модель безопасности](SECURITY.md)
 
-## Конфигурация
+<a id="конфигурация"></a>
+<img src="assets/options.jpg" width="100%" alt="Настройки">
 
 На Linux можно начать с наблюдения. Выполните `syszen config init`, в созданном файле установите `dry_run = true` и проверьте настройки перед применением.
 
@@ -137,7 +138,8 @@ syszen config check && systemctl --user reload syszen.service
 
 </details>
 
-## Ветки
+<a id="ветки"></a>
+<img src="assets/platform.jpg" width="100%" alt="Платформы">
 
 | Ветка | Для кого |
 | --- | --- |
