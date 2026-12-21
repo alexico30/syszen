@@ -17,7 +17,11 @@ StandardError=journal
 SyslogIdentifier=syszen
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=-/tmp -%h/.cache -%h/.config -%h/.local/share/Trash -%h/.local/state/syszen -%h/.var/app -%t /sys/fs/cgroup
+StateDirectory=syszen
+StateDirectoryMode=0700
+# Use the same state root as StateDirectory.
+Environment=XDG_STATE_HOME=%S
+ReadWritePaths=-/tmp -%h/.cache -%h/.config -%h/.local/share/Trash -%h/.var/app -%t /sys/fs/cgroup
 ProtectHostname=true
 ProtectClock=true
 ProtectKernelTunables=true

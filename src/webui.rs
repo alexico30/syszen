@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const EMBEDDED_COCKPIT_HTML: &str = include_str!("../assets/cockpit.html");
 const MAX_REQ_BYTES: usize = 8192;
 const MAX_HEADERS: usize = 32;
+const MAX_TAIL: u64 = 512 * 1024;
 
 pub fn stutter_state_path() -> PathBuf {
     let sp = state_path();
@@ -258,23 +259,32 @@ fn escape_script_json(json: &str) -> String {
 
 fn read_recent_incidents_json(limit: usize) -> String {
     let path = default_incidents_path();
-    let Ok(mut f) = fs::File::open(path) else {
+    let Ok(f) = fs::File::open(path) else {
         return "[]".to_string();
     };
-    const MAX_TAIL: u64 = 512 * 1024;
-    if let Ok(meta) = f.metadata() {
-        if meta.len() > MAX_TAIL {
-            let _ = f.seek(SeekFrom::End(-(MAX_TAIL as i64)));
-        }
-    }
-    let mut txt = String::new();
-    if f.read_to_string(&mut txt).is_err() {
+    let len = f.metadata().map_or(0, |meta| meta.len());
+    read_incidents_tail(f, len, limit)
+}
+
+fn read_incidents_tail(mut reader: impl Read + Seek, len: u64, limit: usize) -> String {
+    let tail_len = MAX_TAIL + 1;
+    let start = len.saturating_sub(tail_len);
+    if start != 0 && reader.seek(SeekFrom::Start(start)).is_err() {
         return "[]".to_string();
     }
-    let lines: Vec<&str> = txt
-        .lines()
+    let mut bytes = Vec::new();
+    if reader.take(tail_len).read_to_end(&mut bytes).is_err() {
+        return "[]".to_string();
+    }
+    let mut lines = bytes.split(|&byte| byte == b'\n');
+    if start != 0 {
+        // The extra byte can be the LF just before a record at the tail boundary.
+        lines.next();
+    }
+    let lines: Vec<&str> = lines
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
-        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .filter(|l| crate::json::valid_object(l))
         .collect();
     let start = lines.len().saturating_sub(limit);
     let mut out = String::from("[");
@@ -292,14 +302,14 @@ fn read_json_or(path: &Path, fallback: &str) -> String {
     fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with('{') && s.ends_with('}'))
+        .filter(|s| crate::json::valid_object(s))
         .unwrap_or_else(|| fallback.to_string())
 }
 
 pub fn build_policy_payload() -> String {
     if let Ok(s) = fs::read_to_string(policy_state_path()) {
         let t = s.trim();
-        if t.starts_with('{') && t.ends_with('}') {
+        if crate::json::valid_object(t) {
             return t.to_string();
         }
     }
@@ -544,6 +554,37 @@ pub fn serve_cockpit(port: u16) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn incidents_tail(bytes: &[u8], limit: usize) -> String {
+        read_incidents_tail(Cursor::new(bytes), bytes.len() as u64, limit)
+    }
+
+    #[test]
+    fn incidents_tail_recovers_when_offset_splits_utf8() {
+        let mut bytes = "xé\n{\"id\":1}\n".as_bytes().to_vec();
+        bytes.resize(MAX_TAIL as usize + 2, b'\n');
+
+        assert_eq!(incidents_tail(&bytes, 10), r#"[{"id":1}]"#);
+    }
+
+    #[test]
+    fn incidents_tail_preserves_a_record_starting_at_the_limit() {
+        let prefix = b"{\"old\":true}\n";
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(b"{\"id\":1}\n");
+        bytes.resize(prefix.len() + MAX_TAIL as usize, b'\n');
+
+        assert_eq!(incidents_tail(&bytes, 10), r#"[{"id":1}]"#);
+    }
+
+    #[test]
+    fn incidents_tail_skips_only_the_invalid_utf8_record() {
+        let bytes = b"{\"id\":1}\n{\"broken\":\"\xff\"}\n{\"name\":\"\xc3\xa9\"}\r\n";
+
+        assert_eq!(incidents_tail(bytes, 10), r#"[{"id":1},{"name":"é"}]"#);
+        assert_eq!(incidents_tail(bytes, 1), r#"[{"name":"é"}]"#);
+    }
 
     #[test]
     fn constant_time_comparison_fails_on_any_difference() {
@@ -590,8 +631,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         assert_eq!(read_json_or(&path, "\"fallback\""), "\"fallback\"");
-        fs::write(&path, "  {\\\"v\\\":1}  ").unwrap();
-        assert_eq!(read_json_or(&path, "never"), "{\\\"v\\\":1}");
+        fs::write(&path, "  {\"v\":1}  ").unwrap();
+        assert_eq!(read_json_or(&path, "never"), "{\"v\":1}");
+        fs::write(&path, r#"{"v":}"#).unwrap();
+        assert_eq!(read_json_or(&path, "fallback"), "fallback");
+        assert_eq!(incidents_tail(br#"{"v":}"#, 5), "[]");
         fs::write(&path, "not an object").unwrap();
         assert_eq!(read_json_or(&path, "fallback"), "fallback");
         fs::write(&path, "[array]").unwrap();

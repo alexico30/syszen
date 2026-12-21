@@ -44,7 +44,7 @@ jobs:
         run: |
           stage="dist/syszen-${GITHUB_REF_NAME}"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md CHANGELOG.md SECURITY.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}"
 
@@ -53,10 +53,37 @@ jobs:
         run: |
           archive="dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
           tar -tzf "$archive" > dist/linux-contents.txt
-          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html; do
+          for required in syszen syszen-helper syszen-net-helper README.md CHANGELOG.md SECURITY.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html assets/hero.png assets/architecture.svg docs/GUIDE.md; do
             grep -qx "syszen-${GITHUB_REF_NAME}/$required" dist/linux-contents.txt
           done
           "dist/syszen-${GITHUB_REF_NAME}/syszen" --version | grep -F "syszen ${GITHUB_REF_NAME#v}"
+      - name: Smoke-test Linux archive installation
+        shell: bash
+        run: |
+          archive="dist/syszen-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xzf "$archive" -C "$scratch"
+          src="$scratch/syszen-${GITHUB_REF_NAME}"
+          destdir="$scratch/install"
+          make -C "$src" install-system DESTDIR="$destdir"
+          for binary in syszen syszen-helper syszen-net-helper; do
+            test -x "$destdir/usr/local/bin/$binary"
+            cmp "$src/$binary" "$destdir/usr/local/bin/$binary"
+          done
+          for required in \
+            usr/lib/systemd/system/syszen-helper.socket \
+            usr/lib/systemd/system/syszen-helper.service \
+            usr/lib/systemd/system/syszen-net-helper.socket \
+            usr/lib/systemd/system/syszen-net-helper.service \
+            usr/lib/systemd/user/syszen.service \
+            usr/lib/sysusers.d/syszen-net.conf \
+            etc/syszen.conf.example \
+            usr/local/share/licenses/syszen/LICENSE \
+            usr/local/share/doc/syszen/README.md \
+            usr/local/share/doc/syszen/CHANGELOG.md; do
+            test -f "$destdir/$required"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -94,7 +121,7 @@ jobs:
         run: |
           stage="dist/syszen-${GITHUB_REF_NAME}-my-pc"
           mkdir -p "$stage"
-          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile "$stage/"
+          cp target/release/syszen target/release/syszen-helper target/release/syszen-net-helper README.md README.my-pc.md CHANGELOG.md SECURITY.md LICENSE Makefile "$stage/"
           cp -r systemd config assets docs packaging scripts "$stage/"
           tar -czf "dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz" -C dist "syszen-${GITHUB_REF_NAME}-my-pc"
 
@@ -109,8 +136,42 @@ jobs:
           done
           archive="dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz"
           tar -tzf "$archive" > dist/my-pc-contents.txt
-          for required in syszen syszen-helper syszen-net-helper README.md README.my-pc.md CHANGELOG.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html packaging/arch/PKGBUILD scripts/deploy-my-pc.sh packaging/my-pc/systemd/system/user.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user-1000.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user@1000.service.d/60-syszen-memory-low.conf packaging/my-pc/systemd/user/app.slice.d/60-syszen-memory-low.conf; do
+          for required in syszen syszen-helper syszen-net-helper README.md README.my-pc.md CHANGELOG.md SECURITY.md LICENSE Makefile systemd/syszen.service systemd/syszen-helper.socket systemd/syszen-helper.service systemd/syszen-net-helper.socket systemd/syszen-net-helper.service config/syszen.conf.example assets/cockpit.html assets/hero.png assets/architecture.svg docs/GUIDE.md packaging/arch/PKGBUILD scripts/deploy-my-pc.sh packaging/my-pc/systemd/system/user.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user-1000.slice.d/60-syszen-memory-low.conf packaging/my-pc/systemd/system/user@1000.service.d/60-syszen-memory-low.conf packaging/my-pc/systemd/user/app.slice.d/60-syszen-memory-low.conf; do
             grep -qx "syszen-${GITHUB_REF_NAME}-my-pc/$required" dist/my-pc-contents.txt
+          done
+      - name: Smoke-test my-pc archive installation
+        shell: bash
+        run: |
+          archive="dist/syszen-${GITHUB_REF_NAME}-my-pc-znver4-unknown-linux-gnu.tar.gz"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xzf "$archive" -C "$scratch"
+          src="$scratch/syszen-${GITHUB_REF_NAME}-my-pc"
+          destdir="$scratch/install"
+          make -C "$src" install-system DESTDIR="$destdir"
+          for binary in syszen syszen-helper syszen-net-helper; do
+            test -x "$destdir/usr/local/bin/$binary"
+            cmp "$src/$binary" "$destdir/usr/local/bin/$binary"
+          done
+          for required in \
+            usr/lib/systemd/system/syszen-helper.socket \
+            usr/lib/systemd/system/syszen-helper.service \
+            usr/lib/systemd/system/syszen-net-helper.socket \
+            usr/lib/systemd/system/syszen-net-helper.service \
+            usr/lib/systemd/user/syszen.service \
+            usr/lib/sysusers.d/syszen-net.conf \
+            etc/syszen.conf.example \
+            usr/local/share/licenses/syszen/LICENSE \
+            usr/local/share/doc/syszen/README.md \
+            usr/local/share/doc/syszen/CHANGELOG.md; do
+            test -f "$destdir/$required"
+          done
+          for dropin in \
+            system/user.slice.d/60-syszen-memory-low.conf \
+            system/user-1000.slice.d/60-syszen-memory-low.conf \
+            system/user@1000.service.d/60-syszen-memory-low.conf \
+            user/app.slice.d/60-syszen-memory-low.conf; do
+            test -f "$destdir/usr/lib/systemd/$dropin"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -163,11 +224,12 @@ jobs:
           $version = "${{ github.ref_name }}"
           $stage = "dist/syszen-$version-windows"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, LICENSE $stage/
+          Copy-Item target/release/syszen.exe, README.md, README.windows.md, CHANGELOG.md, SECURITY.md, LICENSE $stage/
           Copy-Item config/syszen.conf.example "$stage/syszen.conf.example"
           New-Item -ItemType Directory -Force "$stage/packaging" | Out-Null
           Copy-Item -Recurse packaging/windows "$stage/packaging/windows"
           Copy-Item -Recurse assets "$stage/assets"
+          Copy-Item -Recurse docs "$stage/docs"
           Compress-Archive -Path $stage -DestinationPath "dist/syszen-$version-x86_64-pc-windows-msvc.zip"
 
       - name: Verify Windows archive and overlay
@@ -180,12 +242,17 @@ jobs:
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
           try {
             $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-            foreach ($required in @("syszen-$version-windows/syszen.exe", "syszen-$version-windows/README.windows.md", "syszen-$version-windows/syszen.conf.example", "syszen-$version-windows/packaging/windows/bootstrap.ps1", "syszen-$version-windows/assets/cockpit.html")) {
+            foreach ($required in @("syszen-$version-windows/syszen.exe", "syszen-$version-windows/README.windows.md", "syszen-$version-windows/syszen.conf.example", "syszen-$version-windows/packaging/windows/bootstrap.ps1", "syszen-$version-windows/assets/cockpit.html", "syszen-$version-windows/assets/hero.png", "syszen-$version-windows/assets/architecture.svg", "syszen-$version-windows/docs/GUIDE.md", "syszen-$version-windows/packaging/windows/install-task.ps1", "syszen-$version-windows/packaging/windows/uninstall-task.ps1")) {
               if ($entries -notcontains $required) { throw "Missing $required in $zip" }
             }
           } finally { $archive.Dispose() }
-          $reported = & target/release/syszen.exe --version
-          if ($reported -notlike "*syszen $($version.TrimStart('v'))*") { throw "Unexpected version: $reported" }
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          Expand-Archive -LiteralPath $zip -DestinationPath $scratch
+          $exe = Join-Path $scratch "syszen-$version-windows/syszen.exe"
+          $reported = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $reported -notlike "syszen $($version.TrimStart('v')) *") { throw "Unexpected version: $reported" }
+          $history = & $exe history --json
+          if ($LASTEXITCODE -ne 0 -or $null -eq ($history | ConvertFrom-Json).incidents) { throw "Invalid incident history" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows

@@ -1,12 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+uid=$(id -u)
+if [[ "$uid" != 1000 ]]; then
+  echo "deploy-my-pc requires the desktop user with UID 1000 (current UID: $uid). Run it as that user, without sudo." >&2
+  exit 1
+fi
+
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-make check
-make build
-make install-user
+syszen_version() {
+  local output name version
+  if ! output=$("$1" --version); then
+    echo "Cannot read syszen version from $1" >&2
+    return 1
+  fi
+  read -r name version _ <<< "$output"
+  if [[ "$name" != syszen || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+    echo "Unexpected version output from $1: $output" >&2
+    return 1
+  fi
+  printf '%s\n' "$version"
+}
+
+user_bin="$HOME/.local/bin/syszen"
+if [[ -f Cargo.toml ]]; then
+  expected_version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+  if [[ -z "$expected_version" ]]; then
+    echo "Cannot read syszen version from Cargo.toml" >&2
+    exit 1
+  fi
+  make check
+  make install-user
+else
+  if [[ ! -x ./syszen || ! -f ./syszen ]]; then
+    echo "Missing executable ./syszen. Re-extract the my-pc release archive." >&2
+    exit 1
+  fi
+  expected_version=$(syszen_version ./syszen)
+  install -Dm755 ./syszen "$user_bin"
+  install -Dm644 systemd/syszen.service "$HOME/.config/systemd/user/syszen.service"
+fi
+actual_version=$(syszen_version "$user_bin")
+if [[ "$actual_version" != "$expected_version" ]]; then
+  echo "Unexpected installed version: $actual_version (expected $expected_version)" >&2
+  exit 1
+fi
 
 # One graphical polkit authorization for the whole privileged section:
 # system install, persistent MemoryLow drop-ins, runtime MemoryLow budget,
@@ -68,6 +108,7 @@ else
 fi
 # Stop the socket-activated service before restarting its socket. Restarting
 # both units in one command can fail with "Socket service already active".
+systemctl enable syszen-helper.socket
 systemctl stop syszen-helper.service
 systemctl restart syszen-helper.socket
 systemctl start syszen-helper.service
@@ -88,14 +129,9 @@ if [ "$value" != "12884901888" ]; then
   exit 1
 fi
 echo "MemoryLow=12G app.slice runtime budget verified"
+systemctl --user enable syszen.service
 systemctl --user restart syszen.service
 systemctl --user is-active --quiet syszen.service
 sleep 2
-expected_version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-actual_version=$("$HOME/.local/bin/syszen" --version)
-case "$actual_version" in
-  *"syszen $expected_version"*) ;;
-  *) echo "Unexpected installed version: $actual_version" >&2; exit 1 ;;
-esac
-"$HOME/.local/bin/syszen" doctor
-"$HOME/.local/bin/syszen" status | grep -E '^(Daemon:|Helper:|Telemetry:)'
+"$user_bin" doctor
+"$user_bin" status | grep -E '^(Daemon:|Helper:|Telemetry:)'

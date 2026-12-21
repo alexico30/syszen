@@ -1,12 +1,56 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn os_pid() -> u32 {
     std::process::id()
+}
+
+// The publisher moves the prepared file into place. On failure, remove the
+// staging name if it still exists.
+pub(crate) fn stage_file(
+    path: &Path,
+    mode: u32,
+    prepare: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".syszen.tmp.{}.{id}", os_pid()));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let prepared = prepare(&mut file);
+    drop(file);
+    prepared
+        .and_then(|()| publish(&tmp))
+        .map_err(|error| remove_failed_stage(&tmp, error))
+}
+
+pub(crate) fn remove_failed_stage(path: &Path, cause: io::Error) -> io::Error {
+    match fs::remove_file(path) {
+        Ok(()) => cause,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => cause,
+        Err(error) => io::Error::new(
+            cause.kind(),
+            format!("{cause}; cannot remove {}: {error}", path.display()),
+        ),
+    }
 }
 
 const MAX_PROFILES: usize = 128;
@@ -450,13 +494,20 @@ impl ProfileStore {
     }
 
     pub fn save_atomic(&mut self, path: &Path) -> io::Result<()> {
+        self.save_atomic_with_sync(path, File::sync_all)
+    }
+
+    fn save_atomic_with_sync(
+        &mut self,
+        path: &Path,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_file_name(format!("profiles.tsv.tmp.{}", os_pid()));
         let mut rows: Vec<&AppProfile> = self.profiles.values().collect();
         rows.sort_by_key(|a| std::cmp::Reverse(a.last_seen_unix));
         let mut content = String::from(
@@ -482,16 +533,15 @@ impl ProfileStore {
             }
             content.push('\n');
         }
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut f = opts.open(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            let _ = f.sync_all();
-        }
-        fs::rename(&tmp, path)?;
+        stage_file(
+            path,
+            0o600,
+            |file| {
+                file.write_all(content.as_bytes())?;
+                sync(file)
+            },
+            |tmp| fs::rename(tmp, path),
+        )?;
         self.dirty = false;
         Ok(())
     }
@@ -801,6 +851,38 @@ mod tests {
         let loaded = ProfileStore::load_from(&path);
         assert_eq!(loaded.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_atomic_preserves_previous_file_on_sync_failure_and_retries() {
+        let dir = std::env::temp_dir().join(format!("syszen-prof-retry-{}", os_pid()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.tsv");
+        let mut store = ProfileStore::default();
+        store.observe("game", 64 * 1024, 1);
+        store.save_atomic(&path).unwrap();
+        let previous = fs::read(&path).unwrap();
+        store.observe("game", 96 * 1024, 2);
+
+        let error = store
+            .save_atomic_with_sync(&path, |_| Err(io::Error::other("injected sync failure")))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected sync failure");
+        assert!(store.is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let blocked = dir.join("blocked.tsv");
+        fs::create_dir(&blocked).unwrap();
+        store.save_atomic(&blocked).unwrap_err();
+        assert!(store.is_dirty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir(blocked).unwrap();
+
+        store.save_atomic(&path).unwrap();
+        assert!(!store.is_dirty());
+        assert_eq!(ProfileStore::load_from(&path).top_profiles(1)[0].samples, 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

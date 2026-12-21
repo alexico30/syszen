@@ -3,6 +3,7 @@ pub mod clean;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+mod json;
 pub mod metrics;
 pub mod net;
 pub mod policy;

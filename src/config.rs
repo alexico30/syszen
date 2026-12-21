@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
+const MIN_COLD_MB: u64 = 512;
+const MAX_COLD_MB: u64 = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Aggressiveness {
     Balanced,
@@ -212,13 +215,12 @@ impl Config {
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
             let trimmed = raw_line.trim();
-            // A '#' starts a comment only at line start or after whitespace,
+            // A '#' starts a comment at line start or after a space or tab,
             // so whitelist values may contain '#'.
-            let line = if trimmed.starts_with('#') {
-                ""
-            } else {
-                trimmed.split(" #").next().unwrap_or("").trim()
-            };
+            let line = trimmed
+                .match_indices('#')
+                .find(|&(idx, _)| idx == 0 || trimmed[..idx].ends_with([' ', '\t']))
+                .map_or(trimmed, |(idx, _)| trimmed[..idx].trim_end());
             if line.is_empty() {
                 continue;
             }
@@ -279,7 +281,7 @@ impl Config {
                 },
                 "low_mem_cold_mb" => match val.parse::<u64>() {
                     Ok(0) => self.low_mem_cold_mb = 0,
-                    Ok(n) if (512..=65536).contains(&n) => self.low_mem_cold_mb = n,
+                    Ok(n) if (MIN_COLD_MB..=MAX_COLD_MB).contains(&n) => self.low_mem_cold_mb = n,
                     _ => bad = true,
                 },
                 "low_mem_pageout_mb" => match val.parse::<u64>() {
@@ -466,7 +468,18 @@ impl Config {
                 Aggressiveness::Aggressive => (40, 28, 50, 16_384, 12_288, 24_576),
                 Aggressiveness::Extreme => (46, 34, 56, 24_576, 16_384, 32_768),
             };
-        let cold = auto(self.low_mem_cold_mb, cold_pct, 768, cold_max, total);
+        let mut cold = auto(self.low_mem_cold_mb, cold_pct, 768, cold_max, total);
+        if self.low_mem_cold_mb == 0 {
+            let min = MIN_COLD_MB.max(self.low_mem_pageout_mb.saturating_add(1));
+            let max = if self.pregame_flush_avail_mb == 0 {
+                MAX_COLD_MB
+            } else {
+                MAX_COLD_MB.min(self.pregame_flush_avail_mb)
+            };
+            if min <= max {
+                cold = cold.clamp(min, max);
+            }
+        }
         let mut pageout = auto(
             self.low_mem_pageout_mb,
             pageout_pct,
@@ -568,6 +581,21 @@ impl Config {
                 self.pregame_flush_avail_mb, self.low_mem_cold_mb
             ));
         }
+        if self.low_mem_cold_mb == 0 {
+            if self.low_mem_pageout_mb >= MAX_COLD_MB {
+                errs.push(format!(
+                    "low_mem_pageout_mb ({}) must be < {MAX_COLD_MB} when low_mem_cold_mb is auto",
+                    self.low_mem_pageout_mb
+                ));
+            } else if self.pregame_flush_avail_mb != 0
+                && self.pregame_flush_avail_mb <= self.low_mem_pageout_mb
+            {
+                errs.push(format!(
+                    "pregame_flush_avail_mb ({}) must be > low_mem_pageout_mb ({}) when low_mem_cold_mb is auto",
+                    self.pregame_flush_avail_mb, self.low_mem_pageout_mb
+                ));
+            }
+        }
         if self.madv_max_mb < self.madv_batch_mb {
             errs.push(format!(
                 "madv_max_mb ({}) must be >= madv_batch_mb ({})",
@@ -596,6 +624,18 @@ impl Config {
             ));
         }
         errs
+    }
+
+    pub(crate) fn validate_with_warnings<'a>(
+        &self,
+        parse_warnings: &'a [String],
+    ) -> Result<(), (&'a [String], Vec<String>)> {
+        let invariant_errors = self.validate();
+        if parse_warnings.is_empty() && invariant_errors.is_empty() {
+            Ok(())
+        } else {
+            Err((parse_warnings, invariant_errors))
+        }
     }
 
     pub fn load_strict() -> Result<(Self, Vec<String>), Vec<String>> {
@@ -830,6 +870,154 @@ mod tests {
         // Default profile is aggressive: earlier reclaim than balanced.
         assert!(e16.low_mem_cold_mb > 6000 && e16.low_mem_cold_mb < 7000);
         assert_eq!(e64.low_mem_cold_mb, 16_384);
+    }
+
+    #[test]
+    fn config_regression_auto_cold_respects_manual_bounds() {
+        for aggressiveness in [
+            Aggressiveness::Balanced,
+            Aggressiveness::Aggressive,
+            Aggressiveness::Extreme,
+        ] {
+            for total_mb in [0, 1, 8_192, 34_085, 65_536, u64::MAX] {
+                let automatic_cold = Config {
+                    aggressiveness,
+                    ..Config::default()
+                }
+                .effective_thresholds(total_mb)
+                .low_mem_cold_mb;
+
+                for (pageout, pregame, cold) in [
+                    (0, 512, 512),
+                    (511, 512, 512),
+                    (512, 513, 513),
+                    (0, 767, 767),
+                    (40_000, 0, 40_001),
+                    (65_535, 0, 65_536),
+                    (65_535, 65_536, 65_536),
+                    (256, 65_536, automatic_cold),
+                ] {
+                    let cfg = Config {
+                        aggressiveness,
+                        low_mem_pageout_mb: pageout,
+                        pregame_flush_avail_mb: pregame,
+                        ..Config::default()
+                    };
+                    assert!(cfg.validate().is_empty(), "{cfg:?}");
+                    let effective = cfg.effective_thresholds(total_mb);
+                    assert_eq!(
+                        effective.low_mem_cold_mb, cold,
+                        "{aggressiveness:?}, {total_mb} MB RAM, pageout={pageout}, pregame={pregame}"
+                    );
+                    if pageout != 0 {
+                        assert_eq!(effective.low_mem_pageout_mb, pageout);
+                    }
+                    if pregame != 0 {
+                        assert_eq!(effective.pregame_flush_avail_mb, pregame);
+                    }
+                    assert!(effective.pregame_flush_avail_mb >= effective.low_mem_cold_mb);
+                    assert!(effective.low_mem_cold_mb > effective.low_mem_pageout_mb);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_regression_impossible_auto_cold_is_invalid() {
+        for (pageout, pregame) in [
+            (65_536, 512),
+            (65_536, 0),
+            (65_537, 65_536),
+            (1_024, 512),
+            (512, 512),
+            (u64::MAX, 0),
+        ] {
+            let cfg = Config {
+                low_mem_pageout_mb: pageout,
+                pregame_flush_avail_mb: pregame,
+                ..Config::default()
+            };
+            let effective = cfg.effective_thresholds(34_085);
+            assert_eq!(effective.low_mem_pageout_mb, pageout);
+            if pregame != 0 {
+                assert_eq!(effective.pregame_flush_avail_mb, pregame);
+            }
+            assert!(
+                !cfg.validate().is_empty(),
+                "pageout={pageout}, pregame={pregame}"
+            );
+        }
+
+        // Direct construction can bypass the parser's pregame minimum.
+        let cfg = Config {
+            pregame_flush_avail_mb: 1,
+            ..Config::default()
+        };
+        assert_eq!(cfg.effective_thresholds(34_085).pregame_flush_avail_mb, 1);
+    }
+
+    #[test]
+    fn config_regression_manual_cold_and_all_auto_keep_existing_thresholds() {
+        for (aggressiveness, expected) in [
+            (Aggressiveness::Balanced, (12_288, 8_192, 16_384)),
+            (Aggressiveness::Aggressive, (16_384, 12_288, 24_576)),
+            (Aggressiveness::Extreme, (24_576, 16_384, 32_768)),
+        ] {
+            let cfg = Config {
+                aggressiveness,
+                ..Config::default()
+            };
+            let effective = cfg.effective_thresholds(65_536);
+            assert_eq!(
+                (
+                    effective.low_mem_cold_mb,
+                    effective.low_mem_pageout_mb,
+                    effective.pregame_flush_avail_mb,
+                ),
+                expected,
+            );
+        }
+
+        for (cold, pageout, pregame, effective_pageout, effective_pregame, valid) in [
+            (512, 0, 0, 384, 1_024, true),
+            (512, 511, 512, 511, 512, true),
+            (512, 512, 512, 512, 512, false),
+            (513, 512, 512, 512, 512, false),
+            (65_536, 65_535, 0, 65_535, 65_536, true),
+        ] {
+            let cfg = Config {
+                low_mem_cold_mb: cold,
+                low_mem_pageout_mb: pageout,
+                pregame_flush_avail_mb: pregame,
+                ..Config::default()
+            };
+            assert_eq!(cfg.validate().is_empty(), valid, "{cfg:?}");
+            assert_eq!(
+                cfg.effective_thresholds(1),
+                EffectiveThresholds {
+                    low_mem_cold_mb: cold,
+                    low_mem_pageout_mb: effective_pageout,
+                    pregame_flush_avail_mb: effective_pregame,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn config_regression_tab_and_space_start_comments() {
+        let mut cfg = Config::default();
+        let mut warnings = Vec::new();
+        cfg.apply_str(
+            "\t# full-line comment\nlow_mem_cold_mb = 512\t# comment\n\
+             low_mem_pageout_mb = 511 # comment\n\
+             game_whitelist = My Game, foo#bar\t# comment",
+            "test.conf",
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.low_mem_cold_mb, 512);
+        assert_eq!(cfg.low_mem_pageout_mb, 511);
+        assert_eq!(cfg.game_whitelist, ["my game", "foo#bar"]);
     }
 
     #[test]

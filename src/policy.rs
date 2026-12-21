@@ -9,10 +9,6 @@ use crate::clean::{
 };
 use crate::config::{Aggressiveness, Config};
 use crate::metrics::SystemMetrics;
-use crate::net::{
-    normalize_user_scope, send_net_guard, NetGuardCommand, NetGuardDesired,
-    NET_GUARD_CLIENT_TIMEOUT_MS, NET_MAX_SCOPES,
-};
 use crate::procfs::{
     list_tids_into, read_proc_exe_into, read_proc_pss_into, ProcEntry, ProcfsScratch,
 };
@@ -36,8 +32,7 @@ use crate::sys::{
     seqpacket_connect, seqpacket_recv_fd, seqpacket_send_fd,
 };
 use crate::topology::{
-    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask,
-    pick_bg_cpumask_with_target, IrqMonitor,
+    cached_topology, format_cpulist, parse_cpulist_mask, pick_bg_cpumask_with_target, IrqMonitor,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -45,6 +40,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod network;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -75,9 +72,6 @@ const PSS_TTL_CALM_MS: u64 = 15_000;
 const PSS_TTL_ACTIVE_MS: u64 = 4_000;
 const PSS_REFRESH_CALM: usize = 8;
 const PSS_REFRESH_ACTIVE: usize = 4;
-const NET_GUARD_DEBOUNCE_MS: u64 = 2_000;
-const NET_GUARD_HEARTBEAT_MS: u64 = 20_000;
-const NET_GUARD_RETRY_MS: u64 = 5_000;
 
 fn janitor_run_due(pending_at_ms: Option<u64>, last_clean_ms: Option<u64>, now_ms: u64) -> bool {
     match pending_at_ms {
@@ -212,6 +206,14 @@ fn attributed_anon_kb(proc_entry: &ProcEntry) -> u64 {
     }
 }
 
+fn helper_dry_run_blocks(
+    request: &HelperRequest,
+    dry_run: bool,
+    shutdown_hw_restore_pending: bool,
+) -> bool {
+    dry_run && !(shutdown_hw_restore_pending && request.is_hw_restore())
+}
+
 fn helper_backoff_blocks(request: &HelperRequest, now_ms: u64, until_ms: u64) -> bool {
     now_ms < until_ms && !request.is_hw_restore()
 }
@@ -318,19 +320,6 @@ struct TopoScopeState {
     next_retry_ms: u64,
     attempts: u8,
     release_pending: bool,
-}
-
-// RULE failure-class-ipc: a transport failure that happened before any
-// mutation was sent must never be reported as applied or unknown. Only a
-// failure after a mutation may leave the guard in a possibly-applied state.
-fn net_guard_error_never_started(kind: std::io::ErrorKind, needs_restore: bool) -> bool {
-    !needs_restore
-        && matches!(
-            kind,
-            std::io::ErrorKind::NotFound
-                | std::io::ErrorKind::PermissionDenied
-                | std::io::ErrorKind::ConnectionRefused
-        )
 }
 
 fn retry_delay_ms(attempts: u8) -> u64 {
@@ -449,6 +438,7 @@ pub struct PolicyEngine {
     net_guard_calls_ok: u64,
     net_guard_calls_err: u64,
     net_guard_last_error: String,
+    net_guard_skip_reason: Option<&'static str>,
     net_guard_backoff_until_ms: u64,
     net_guard_last_heartbeat_ms: u64,
     thermal_throttled: bool,
@@ -592,6 +582,7 @@ impl PolicyEngine {
             net_guard_calls_ok: 0,
             net_guard_calls_err: 0,
             net_guard_last_error: String::new(),
+            net_guard_skip_reason: None,
             net_guard_backoff_until_ms: 0,
             net_guard_last_heartbeat_ms: 0,
             thermal_throttled: false,
@@ -1178,6 +1169,9 @@ impl PolicyEngine {
     pub fn update_config(&mut self, cfg: Config) {
         let was_dry_run = self.cfg.dry_run;
         let freeze_enabled = cfg.enable_cgroup_freeze;
+        if !was_dry_run && cfg.dry_run && self.hardware_applied {
+            self.apply_hardware(false);
+        }
         self.cfg = cfg;
         if (self.cfg.dry_run || !self.cfg.enable_network_guard) && self.net_guard_needs_restore() {
             self.restore_network_guard(now_monotonic_ms(), true);
@@ -2493,328 +2487,6 @@ impl PolicyEngine {
             }
         }
         self.refresh_active_bg_cpuset();
-    }
-
-    fn net_guard_needs_restore(&self) -> bool {
-        self.net_guard_applied || self.net_guard_unknown || !self.net_guard_key.is_empty()
-    }
-
-    fn net_guard_schedule_retry(&mut self, now_ms: u64) -> u64 {
-        let shift = self.net_guard_retry_attempts.min(4);
-        let delay = NET_GUARD_RETRY_MS.saturating_mul(1u64 << shift).min(60_000);
-        self.net_guard_retry_attempts = self.net_guard_retry_attempts.saturating_add(1);
-        self.net_guard_backoff_until_ms = now_ms.saturating_add(delay);
-        delay
-    }
-
-    fn record_net_guard_desired(&mut self, desired: &NetGuardDesired, key: String, now_ms: u64) {
-        self.net_guard_key = key;
-        self.net_guard_key_id = desired.key_id();
-        self.net_guard_pending_key.clear();
-        self.net_guard_interface = desired.interface.clone();
-        self.net_guard_priority = desired.priority;
-        self.net_guard_wifi_latency = desired.wifi_latency;
-        self.net_guard_rps_mask = desired.rps_mask;
-        self.net_guard_bufferbloat_guard = desired.bufferbloat_guard;
-        self.net_guard_scopes = desired.scopes.len();
-        self.net_guard_last_heartbeat_ms = now_ms;
-    }
-
-    fn clear_net_guard_recorded_state(&mut self) {
-        self.net_guard_key.clear();
-        self.net_guard_key_id.clear();
-        self.net_guard_interface.clear();
-        self.net_guard_priority = false;
-        self.net_guard_wifi_latency = false;
-        self.net_guard_rps_mask = 0;
-        self.net_guard_bufferbloat_guard = false;
-        self.net_guard_scopes = 0;
-    }
-
-    fn net_guard_desired(
-        &mut self,
-        metrics: &SystemMetrics,
-        procs: &[ProcEntry],
-        roles: &[Role],
-    ) -> Option<NetGuardDesired> {
-        self.net_guard_scopes_skipped = 0;
-        if !self.cfg.enable_network_guard
-            || self.cfg.dry_run
-            || self.mode != Mode::Gaming
-            || !metrics.net.present
-            || !metrics.net.carrier
-        {
-            return None;
-        }
-        let topo = cached_topology();
-        let fg_hot = self.read_fg_hot_cpumask(procs, roles);
-        let irq_affinity_mask = parse_cpulist_mask(&metrics.net.irq_affinity);
-        let irq_hot = if irq_affinity_mask.count_ones() == 1 {
-            irq_affinity_mask
-        } else {
-            0
-        };
-        let (bg_mask, _) = pick_bg_cpumask(topo, topo.online_mask, fg_hot, irq_hot);
-        let same_interface =
-            self.net_guard_applied && self.net_guard_interface == metrics.net.interface;
-        let rps_mask = if self.cfg.net_rps_steering && metrics.net.rx_queues == 1 {
-            if same_interface && self.net_guard_rps_mask != 0 {
-                self.net_guard_rps_mask
-            } else {
-                bg_mask
-            }
-        } else {
-            0
-        };
-        let uid = current_uid();
-        let mut scopes = Vec::new();
-        let mut scopes_skipped = 0usize;
-        if self.cfg.net_priority {
-            for (scope, role) in &self.active_roles {
-                if matches!(role, Role::Background | Role::Indexer)
-                    && self.deferrable_scopes.contains(scope.as_str())
-                {
-                    match normalize_user_scope(scope, uid) {
-                        Some(full) => scopes.push(full),
-                        None => scopes_skipped = scopes_skipped.saturating_add(1),
-                    }
-                }
-            }
-            scopes.sort();
-            scopes.dedup();
-            if scopes.len() > NET_MAX_SCOPES {
-                scopes_skipped = scopes_skipped.saturating_add(scopes.len() - NET_MAX_SCOPES);
-                scopes.truncate(NET_MAX_SCOPES);
-            }
-        }
-        self.net_guard_scopes_skipped = scopes_skipped;
-        let desired = NetGuardDesired {
-            interface: metrics.net.interface.clone(),
-            ifindex: metrics.net.ifindex,
-            // Reported priority stays honest: CAKE runs for either
-            // priority or bufferbloat shaping, but the flag mirrors config.
-            priority: self.cfg.net_priority,
-            wifi_latency: self.cfg.net_wifi_latency && metrics.net.wireless,
-            rps_mask,
-            bufferbloat_guard: self.cfg.net_bufferbloat_guard,
-            up_mbps: self.cfg.net_up_mbps,
-            down_mbps: self.cfg.net_down_mbps,
-            scopes,
-        };
-        if !desired.priority
-            && !desired.wifi_latency
-            && desired.rps_mask == 0
-            && !desired.bufferbloat_guard
-        {
-            return None;
-        }
-        desired.validate().then_some(desired)
-    }
-
-    fn update_network_guard(
-        &mut self,
-        now_ms: u64,
-        metrics: &SystemMetrics,
-        procs: &[ProcEntry],
-        roles: &[Role],
-    ) {
-        let Some(desired) = self.net_guard_desired(metrics, procs, roles) else {
-            self.net_guard_pending_key.clear();
-            if self.net_guard_needs_restore() {
-                self.restore_network_guard(now_ms, false);
-            }
-            return;
-        };
-        let key = desired.canonical_key();
-        if (self.net_guard_applied || self.net_guard_unknown) && self.net_guard_key == key {
-            self.net_guard_pending_key.clear();
-            if (self.net_guard_unknown
-                || self.net_guard_degraded
-                || now_ms.saturating_sub(self.net_guard_last_heartbeat_ms)
-                    >= NET_GUARD_HEARTBEAT_MS)
-                && now_ms >= self.net_guard_backoff_until_ms
-            {
-                self.apply_network_guard(now_ms, desired, key);
-            }
-            return;
-        }
-        if self.net_guard_pending_key != key {
-            self.net_guard_pending_key = key;
-            self.net_guard_pending_since_ms = now_ms;
-            return;
-        }
-        if now_ms.saturating_sub(self.net_guard_pending_since_ms) < NET_GUARD_DEBOUNCE_MS
-            || now_ms < self.net_guard_backoff_until_ms
-        {
-            return;
-        }
-        self.apply_network_guard(now_ms, desired, key);
-    }
-
-    fn apply_network_guard(&mut self, now_ms: u64, desired: NetGuardDesired, key: String) {
-        // The helper bounds one apply/restore with NET_HELPER_REQUEST_BUDGET_MS
-        // across all of its external commands; the client deadline is derived
-        // from that same budget plus a margin. A shorter client timeout would
-        // give up while the helper is still mutating and drop the reply after
-        // the fact (RULE failure-class-ipc).
-        let timeout = Duration::from_millis(NET_GUARD_CLIENT_TIMEOUT_MS);
-        let desired_key_id = desired.key_id();
-        match send_net_guard(&NetGuardCommand::Apply(desired.clone()), timeout) {
-            Ok(response) => {
-                self.net_guard_connected = true;
-                let held_desired = response.key_id == desired_key_id;
-                let held_previous =
-                    !response.key_id.is_empty() && response.key_id == self.net_guard_key_id;
-                if response.ok && response.applied && held_desired {
-                    self.net_guard_applied = true;
-                    self.net_guard_degraded = response.degraded;
-                    self.net_guard_unknown = false;
-                    self.net_guard_calls_ok = self.net_guard_calls_ok.saturating_add(1);
-                    if response.degraded {
-                        self.net_guard_last_error = response.message.clone();
-                        let delay = self.net_guard_schedule_retry(now_ms);
-                        self.record_net_guard_desired(&desired, key, now_ms);
-                        self.net_guard_last_heartbeat_ms =
-                            now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
-                    } else {
-                        self.net_guard_last_error.clear();
-                        self.net_guard_retry_attempts = 0;
-                        self.net_guard_backoff_until_ms = 0;
-                        self.record_net_guard_desired(&desired, key, now_ms);
-                    }
-                    return;
-                }
-                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
-                self.net_guard_last_error = if response.applied && !held_desired && !held_previous {
-                    "owner_conflict".to_string()
-                } else if response.ok {
-                    "unexpected_response".to_string()
-                } else {
-                    response.message.clone()
-                };
-                if held_desired {
-                    self.record_net_guard_desired(&desired, key, now_ms);
-                    self.net_guard_applied = response.applied;
-                    self.net_guard_degraded = true;
-                    self.net_guard_unknown = !response.applied;
-                } else if held_previous {
-                    self.net_guard_applied = response.applied;
-                    self.net_guard_degraded = true;
-                    self.net_guard_unknown = !response.applied;
-                } else {
-                    self.net_guard_applied = false;
-                    self.net_guard_degraded = response.degraded || response.applied;
-                    self.net_guard_unknown = false;
-                    self.clear_net_guard_recorded_state();
-                }
-                let delay = self.net_guard_schedule_retry(now_ms);
-                if self.net_guard_applied || self.net_guard_unknown {
-                    self.net_guard_last_heartbeat_ms =
-                        now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
-                }
-            }
-            Err(error) => {
-                self.net_guard_connected = false;
-                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
-                self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
-                self.note_net_guard_transport_error(error.kind(), &desired, key, now_ms);
-            }
-        }
-    }
-
-    // A transport failure that arrives before any mutation must not leave an
-    // intent behind: recording the desired key first would make
-    // `net_guard_needs_restore()` true on its own and trick the guard into a
-    // restore of objects it never created. The outstanding-state test therefore
-    // runs strictly before `record_net_guard_desired`.
-    fn note_net_guard_transport_error(
-        &mut self,
-        kind: std::io::ErrorKind,
-        desired: &NetGuardDesired,
-        key: String,
-        now_ms: u64,
-    ) {
-        let never_started = net_guard_error_never_started(kind, self.net_guard_needs_restore());
-        if never_started {
-            self.net_guard_applied = false;
-            self.net_guard_unknown = false;
-        } else {
-            self.record_net_guard_desired(desired, key, now_ms);
-            self.net_guard_applied = true;
-            self.net_guard_unknown = true;
-        }
-        self.net_guard_degraded = self.net_guard_needs_restore();
-        let delay = self.net_guard_schedule_retry(now_ms);
-        self.net_guard_last_heartbeat_ms =
-            now_ms.saturating_sub(NET_GUARD_HEARTBEAT_MS.saturating_sub(delay));
-    }
-
-    fn restore_network_guard(&mut self, now_ms: u64, force: bool) -> bool {
-        if !self.net_guard_needs_restore() {
-            return true;
-        }
-        if !force && now_ms < self.net_guard_backoff_until_ms {
-            return false;
-        }
-        // The helper bounds one apply/restore with NET_HELPER_REQUEST_BUDGET_MS
-        // across all of its external commands; the client deadline is derived
-        // from that same budget plus a margin. A shorter client timeout would
-        // give up while the helper is still mutating and drop the reply after
-        // the fact (RULE failure-class-ipc).
-        let timeout = Duration::from_millis(NET_GUARD_CLIENT_TIMEOUT_MS);
-        match send_net_guard(&NetGuardCommand::Restore, timeout) {
-            Ok(response)
-                if response.ok
-                    && !response.applied
-                    && !response.degraded
-                    && response.key_id.is_empty() =>
-            {
-                self.net_guard_connected = true;
-                self.net_guard_applied = false;
-                self.net_guard_degraded = false;
-                self.net_guard_unknown = false;
-                self.net_guard_scopes_skipped = 0;
-                self.clear_net_guard_recorded_state();
-                self.net_guard_pending_key.clear();
-                self.net_guard_calls_ok = self.net_guard_calls_ok.saturating_add(1);
-                self.net_guard_last_error.clear();
-                self.net_guard_retry_attempts = 0;
-                self.net_guard_backoff_until_ms = 0;
-                true
-            }
-            Ok(response) => {
-                self.net_guard_connected = true;
-                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
-                self.net_guard_last_error = response.message.clone();
-                let held_ours =
-                    !response.key_id.is_empty() && response.key_id == self.net_guard_key_id;
-                if held_ours || (response.applied && response.key_id.is_empty()) {
-                    self.net_guard_applied = response.applied;
-                    self.net_guard_degraded = true;
-                    self.net_guard_unknown = !response.applied;
-                } else {
-                    self.net_guard_applied = false;
-                    self.net_guard_degraded = response.degraded || response.applied;
-                    self.net_guard_unknown = false;
-                    self.clear_net_guard_recorded_state();
-                    self.net_guard_pending_key.clear();
-                }
-                self.net_guard_schedule_retry(now_ms);
-                false
-            }
-            Err(error) => {
-                self.net_guard_connected = false;
-                self.net_guard_calls_err = self.net_guard_calls_err.saturating_add(1);
-                self.net_guard_last_error = format!("net_helper_{:?}", error.kind()).to_lowercase();
-                if !self.net_guard_key.is_empty() {
-                    self.net_guard_applied = true;
-                }
-                self.net_guard_degraded = true;
-                self.net_guard_unknown = true;
-                self.net_guard_schedule_retry(now_ms);
-                false
-            }
-        }
     }
 
     pub fn shutdown(&mut self) {
@@ -4854,8 +4526,11 @@ impl PolicyEngine {
     ) -> Option<HelperResponse> {
         // Restore bypasses the client backoff: rollback must not wait
         // out a cooldown from an earlier failed or rate-limited call.
-        if self.cfg.dry_run
-            || helper_backoff_blocks(&request, self.current_now_ms, self.helper_backoff_until_ms)
+        if helper_dry_run_blocks(
+            &request,
+            self.cfg.dry_run,
+            self.shutdown_done && self.hardware_applied,
+        ) || helper_backoff_blocks(&request, self.current_now_ms, self.helper_backoff_until_ms)
         {
             return None;
         }
@@ -5906,7 +5581,9 @@ fn desired_oom_score_adj_values(
 
 #[cfg(test)]
 mod tests {
+    use super::network::net_guard_error_never_started;
     use super::*;
+    use crate::net::NetGuardDesired;
 
     fn test_cfg() -> Config {
         Config {
@@ -5995,21 +5672,27 @@ mod tests {
         engine.active_roles.push((scope.clone(), Role::Background));
         engine.deferrable_scopes.insert(scope.clone());
         let metrics = net_metrics();
-        assert!(engine.net_guard_desired(&metrics, &[], &[]).is_some());
+        assert!(engine.net_guard_desired(&metrics, &[], &[]).is_ok());
 
         // Desktop mode: nothing to guard.
         let mut desktop = gaming_engine();
         desktop.mode = Mode::Desktop;
         desktop.active_roles.push((scope.clone(), Role::Background));
         desktop.deferrable_scopes.insert(scope.clone());
-        assert!(desktop.net_guard_desired(&metrics, &[], &[]).is_none());
+        assert_eq!(
+            desktop.net_guard_desired(&metrics, &[], &[]).unwrap_err(),
+            "outside_gaming"
+        );
 
         // Dry run must never build a desired state.
         let mut dry = gaming_engine();
         dry.cfg.dry_run = true;
         dry.active_roles.push((scope.clone(), Role::Background));
         dry.deferrable_scopes.insert(scope.clone());
-        assert!(dry.net_guard_desired(&metrics, &[], &[]).is_none());
+        assert_eq!(
+            dry.net_guard_desired(&metrics, &[], &[]).unwrap_err(),
+            "dry_run"
+        );
 
         // No interface or no carrier: no guard.
         let mut no_link = gaming_engine();
@@ -6017,10 +5700,16 @@ mod tests {
         no_link.deferrable_scopes.insert(scope.clone());
         let mut absent = net_metrics();
         absent.net.present = false;
-        assert!(no_link.net_guard_desired(&absent, &[], &[]).is_none());
+        assert_eq!(
+            no_link.net_guard_desired(&absent, &[], &[]).unwrap_err(),
+            "no_default_interface"
+        );
         let mut down = net_metrics();
         down.net.carrier = false;
-        assert!(no_link.net_guard_desired(&down, &[], &[]).is_none());
+        assert_eq!(
+            no_link.net_guard_desired(&down, &[], &[]).unwrap_err(),
+            "link_down"
+        );
 
         // Feature disabled in config: no guard at all.
         let mut disabled = gaming_engine();
@@ -6029,7 +5718,43 @@ mod tests {
             .active_roles
             .push((scope.clone(), Role::Background));
         disabled.deferrable_scopes.insert(scope.clone());
-        assert!(disabled.net_guard_desired(&metrics, &[], &[]).is_none());
+        assert_eq!(
+            disabled.net_guard_desired(&metrics, &[], &[]).unwrap_err(),
+            "disabled"
+        );
+    }
+
+    #[test]
+    fn net_guard_virtual_interface_reports_skip_without_helper_calls() {
+        let mut engine = gaming_engine();
+        engine.shutdown_done = true;
+        engine.cfg.net_priority = false;
+        engine.net_guard_calls_err = 1;
+        engine.net_guard_last_error = "net_helper_timedout".to_string();
+
+        let mut metrics = net_metrics();
+        metrics.net.interface = "veth-test".to_string();
+        metrics.net.driver = "veth".to_string();
+        metrics.net.rx_queues = 2;
+
+        engine.update_network_guard(1_000, &metrics, &[], &[]);
+        assert_eq!(engine.net_guard_skip_reason, Some("no_mechanism"));
+
+        engine.cfg.net_priority = true;
+        engine.update_network_guard(1_001, &metrics, &[], &[]);
+        assert_eq!(engine.net_guard_skip_reason, None);
+        assert!(!engine.net_guard_pending_key.is_empty());
+
+        metrics.net.carrier = false;
+        engine.update_network_guard(1_002, &metrics, &[], &[]);
+        assert_eq!(engine.net_guard_skip_reason, Some("link_down"));
+        assert!(engine.net_guard_pending_key.is_empty());
+        assert!(!engine.net_guard_needs_restore());
+
+        let snapshot = engine.snapshot(&metrics, 1_002, 0).net;
+        assert_eq!(snapshot.calls_ok, 0);
+        assert_eq!(snapshot.calls_err, 1);
+        assert_eq!(snapshot.last_error, "net_helper_timedout");
     }
 
     #[test]
@@ -6100,7 +5825,11 @@ mod tests {
         idle.cfg.net_rps_steering = false;
         idle.cfg.net_wifi_latency = false;
         idle.active_roles.push((scope, Role::Background));
-        assert!(idle.net_guard_desired(&net_metrics(), &[], &[]).is_none());
+        assert_eq!(
+            idle.net_guard_desired(&net_metrics(), &[], &[])
+                .unwrap_err(),
+            "no_mechanism"
+        );
     }
 
     #[test]
@@ -6273,6 +6002,27 @@ mod tests {
         active.flags = HW_FLAG_ACTIVE;
         active.watermark_scale = 50;
         assert!(helper_backoff_blocks(&active, 100, 200));
+    }
+
+    #[test]
+    fn helper_dry_run_allows_only_pending_shutdown_hw_restore() {
+        let restore = HelperRequest::new(HelperCmd::SetGamingHw);
+        let mut boost = restore;
+        boost.flags = HW_FLAG_ACTIVE;
+        let mut malformed_restore = restore;
+        malformed_restore.arg0 = 1;
+        let madv = HelperRequest::new(HelperCmd::MadvCold);
+
+        // A failed live rollback remains pending as dry-run begins.
+        assert!(!helper_dry_run_blocks(&restore, false, false));
+        assert!(helper_dry_run_blocks(&restore, true, false));
+        // Shutdown can retry the pending restore, even during backoff.
+        assert!(!helper_dry_run_blocks(&restore, true, true));
+        assert!(!helper_backoff_blocks(&restore, 100, 200));
+
+        assert!(helper_dry_run_blocks(&boost, true, true));
+        assert!(helper_dry_run_blocks(&malformed_restore, true, true));
+        assert!(helper_dry_run_blocks(&madv, true, true));
     }
 
     #[test]

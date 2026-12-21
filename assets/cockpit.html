@@ -285,13 +285,7 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
   const histPsi = [];
   const histStall = [];
 
-  // Token handling for live localhost server mode
-  let token = sessionStorage.getItem("syszen_token") || "";
-  if (location.hash && location.hash.startsWith("#token=")) {
-    token = location.hash.slice(7);
-    sessionStorage.setItem("syszen_token", token);
-    try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
-  }
+  let token = "";
 
   function el(id) { return document.getElementById(id); }
   function setText(id, txt) { const n = el(id); if (n) n.textContent = txt; }
@@ -543,6 +537,14 @@ window.__SYSZEN_EXPORT__ = /*__SYSZEN_EXPORT_JSON__*/null;
     setText("source-line", "Offline Flight Recorder Export (v" + (exp.version || "1.2.1") + ")");
     applyState(exp.state, exp.stutter, exp.incidents, exp.policy, exp.telemetry);
     return;
+  }
+
+  if (location.hash && location.hash.startsWith("#token=")) {
+    token = location.hash.slice(7);
+    try { sessionStorage.setItem("syszen_token", token); } catch (_) {}
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+  } else {
+    try { token = sessionStorage.getItem("syszen_token") || ""; } catch (_) {}
   }
 
   let delay = 500;
