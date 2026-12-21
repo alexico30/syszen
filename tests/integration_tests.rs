@@ -311,9 +311,15 @@ fn malformed_external_inputs_do_not_panic() {
 // binary the way a user does, so argument parsing, rendering and exit codes
 // are pinned end to end.
 fn run_cli_in(config_home: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    // Isolate the state directory too: the CLI reads incidents/profiles from
+    // XDG_STATE_HOME, and a developer's real ~/.local/state/syszen may contain a
+    // torn record after a crash. Without this the check depends on the host.
+    let state_home = config_home.join("state");
+    let _ = std::fs::create_dir_all(&state_home);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_syszen"))
         .args(args)
         .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_STATE_HOME", &state_home)
         .output()
         .expect("run syszen binary");
     (
